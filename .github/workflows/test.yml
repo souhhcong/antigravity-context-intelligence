@@ -10,10 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: [20, 22]
+        node-version: [22, 24]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
       - name: Syntax check
@@ -21,5 +21,15 @@ jobs:
           node --check sidecars/context_monitor/parser.mjs
           node --check sidecars/context_monitor/main.mjs
           node --check sidecars/context_monitor/app.js
-      - name: Run unit tests
+          node --check vscode-extension/extension.cjs
+          node --check vscode-extension/scripts/package-vsix.mjs
+          node --check vscode-extension/scripts/sync-shared.mjs
+      - name: Extension copies match the sidecar
+        run: |
+          node vscode-extension/scripts/sync-shared.mjs
+          if ! git diff --exit-code -- vscode-extension; then
+            echo "::error::vscode-extension/ is out of sync with sidecars/context_monitor. Run 'node vscode-extension/scripts/sync-shared.mjs' and commit the result."
+            exit 1
+          fi
+      - name: Run unit tests (includes building and checking the .vsix)
         run: node --test
