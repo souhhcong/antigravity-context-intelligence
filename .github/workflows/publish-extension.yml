@@ -1,7 +1,9 @@
 name: Publish Extension
 
-# Runs on every push to main. Publishes only when vscode-extension/package.json
-# has a version that is not on Open VSX yet; otherwise it just builds and skips.
+# Runs on every push to main. Publishes vscode-extension/package.json's version
+# to each registry (Open VSX, VS Code Marketplace) that doesn't have it yet;
+# otherwise it just builds and skips. The Marketplace step is skipped with a
+# warning until the VSCE_PAT secret exists.
 on:
   push:
     branches: [main]
@@ -62,6 +64,33 @@ jobs:
             exit 1
           fi
           npx --yes ovsx@1 publish --packagePath "${{ steps.pkg.outputs.vsix }}"
+
+      - name: Check whether this version is on the VS Code Marketplace
+        id: check_vsce
+        run: |
+          id="${{ steps.pkg.outputs.publisher }}.${{ steps.pkg.outputs.name }}"
+          versions=$(curl -s -X POST https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json;api-version=7.2-preview.1' \
+            -d "{\"filters\":[{\"criteria\":[{\"filterType\":7,\"value\":\"$id\"}]}],\"flags\":1}" \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const e=JSON.parse(s).results[0].extensions;console.log(e.length?e[0].versions.map(v=>v.version).join(" "):"")})')
+          if printf ' %s ' "$versions" | grep -qF " ${{ steps.pkg.outputs.version }} "; then
+            echo "Version ${{ steps.pkg.outputs.version }} already on the VS Code Marketplace; skipping."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to VS Code Marketplace
+        if: steps.check_vsce.outputs.publish == 'true'
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "$VSCE_PAT" ]; then
+            echo "::warning::VSCE_PAT secret is not set, so the VS Code Marketplace publish was skipped. Add it under Settings → Secrets and variables → Actions, then re-run this workflow."
+            exit 0
+          fi
+          npx --yes @vscode/vsce@3 publish --packagePath "${{ steps.pkg.outputs.vsix }}"
 
       - name: Attach .vsix to GitHub release
         if: steps.check.outputs.publish == 'true'
