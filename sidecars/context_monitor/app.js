@@ -29,6 +29,7 @@
     { dataKey: 'web', cat: 'web', label: 'Web' },
     { dataKey: 'mcpTools', cat: 'mcp', label: 'MCP tools' },
     { dataKey: 'systemPrompt', cat: 'system', label: 'System prompt' },
+    { dataKey: 'summary', cat: 'summary', label: 'Summary' },
     { dataKey: 'thinking', cat: 'thinking', label: 'Thinking' },
     { dataKey: 'assistant', cat: 'assistant', label: 'Assistant' },
     { dataKey: 'userMessages', cat: 'user', label: 'User messages' },
@@ -48,6 +49,7 @@
     limitSetting: loadLimitSetting(),
     compactSetting: loadCompactSetting(),
     hoverTurnIdx: null,
+    chartModelFilter: null,
     chartPoints: [],
     chartWidth: 320,
     pollTimer: null,
@@ -114,7 +116,10 @@
   syncScheme();
   new MutationObserver(() => {
     syncScheme();
-    if (state.snapshot?.hasData) renderChart(state.snapshot);
+    if (state.snapshot?.hasData) {
+      renderCacheSection(state.snapshot);
+      renderChart(state.snapshot);
+    }
   }).observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['style'],
@@ -247,15 +252,20 @@
     }
 
     const reached = ctx >= target;
-    const rem = Math.max(0, target - ctx);
-    statusEl.textContent = reached ? 'Compact ready' : `${fmtTok(rem)} left`;
-    statusEl.classList.remove('hidden');
-    statusEl.classList.toggle('reached', reached);
+    if (reached) {
+      statusEl.textContent = 'Compact ready';
+      statusEl.classList.remove('hidden');
+      statusEl.classList.add('reached');
+    } else {
+      statusEl.textContent = '';
+      statusEl.classList.add('hidden');
+      statusEl.classList.remove('reached');
+    }
 
     if (limit > 0 && target < limit) {
       const pct = Math.min(100, Math.max(0, (target / limit) * 100));
       marker.style.left = `${pct.toFixed(2)}%`;
-      marker.title = `Autocompact at ${fmtTok(target)} (${Math.round(pct)}%)`;
+      marker.title = `Compact alert at ${fmtTok(target)} (${Math.round(pct)}%)`;
       marker.classList.remove('hidden');
       marker.classList.toggle('reached', reached);
     } else {
@@ -346,7 +356,55 @@
     breakdownEl.appendChild(freeRow);
   }
 
+  function formatTTLState({ compacted, turnCount, cachedPrefix, lastTurnMs, allowWarming }) {
+    if (compacted) {
+      return { dotClass: 'ttl-dot cold', text: 'Reset' };
+    }
+    if (allowWarming && (turnCount || 0) <= 1 && (cachedPrefix || 0) === 0) {
+      return { dotClass: 'ttl-dot warm', text: 'Warming' };
+    }
+    const ts = Number(lastTurnMs || 0);
+    if (!ts) {
+      return { dotClass: 'ttl-dot', text: '—' };
+    }
+    const elapsedMs = Math.max(0, Date.now() - ts);
+    const remMs = CACHE_TTL_MS - elapsedMs;
+    if (remMs > 0) {
+      const totalSec = Math.ceil(remMs / 1000);
+      const mins = Math.floor(totalSec / 60);
+      const secs = String(totalSec % 60).padStart(2, '0');
+      return {
+        dotClass: remMs > 60_000 ? 'ttl-dot warm' : 'ttl-dot expiring',
+        text: `~${mins}:${secs} left`,
+      };
+    }
+    const agoMin = Math.max(1, Math.floor(elapsedMs / 60_000));
+    return { dotClass: 'ttl-dot cold', text: `Cold · ${agoMin}m ago` };
+  }
+
   function renderCacheTTL(snap = state.snapshot) {
+    const models = Array.isArray(snap?.cache?.models) ? snap.cache.models : [];
+    if (models.length > 1) {
+      const container = $('cache-models');
+      if (!container) return;
+      for (let i = 0; i < models.length; i++) {
+        const m = models[i];
+        const dotEl = container.querySelector(`[data-model-ttl-dot="${i}"]`);
+        const textEl = container.querySelector(`[data-model-ttl-text="${i}"]`);
+        if (!dotEl || !textEl) continue;
+        const { dotClass, text } = formatTTLState({
+          compacted: m.compacted,
+          turnCount: m.turnCount,
+          cachedPrefix: m.cachedPrefix,
+          lastTurnMs: m.lastTurnMs,
+          allowWarming: false,
+        });
+        dotEl.className = dotClass;
+        textEl.textContent = text;
+      }
+      return;
+    }
+
     const dotEl = $('kv-ttl-dot');
     const textEl = $('kv-ttl');
     if (!dotEl || !textEl) return;
@@ -358,32 +416,86 @@
     }
 
     const cache = snap.cache || {};
-    if ((snap.turnCount || 0) <= 1 && (cache.cachedPrefix || 0) === 0) {
-      dotEl.className = 'ttl-dot warm';
-      textEl.textContent = 'Warming';
-      return;
-    }
+    const { dotClass, text } = formatTTLState({
+      compacted: cache.compacted,
+      turnCount: snap.turnCount,
+      cachedPrefix: cache.cachedPrefix,
+      lastTurnMs: cache.lastTurnMs,
+      allowWarming: true,
+    });
+    dotEl.className = dotClass;
+    textEl.textContent = text;
+  }
 
-    const lastMs = Number(cache.lastTurnMs || 0);
-    if (!lastMs) {
-      dotEl.className = 'ttl-dot';
-      textEl.textContent = '—';
-      return;
-    }
+  function renderCacheSection(snap) {
+    const cache = snap?.cache || {};
+    const models = Array.isArray(cache.models) ? cache.models : [];
+    const singleEl = $('cache-single');
+    const modelsEl = $('cache-models');
 
-    const elapsedMs = Math.max(0, Date.now() - lastMs);
-    const remMs = CACHE_TTL_MS - elapsedMs;
-    if (remMs > 0) {
-      const totalSec = Math.ceil(remMs / 1000);
-      const mins = Math.floor(totalSec / 60);
-      const secs = String(totalSec % 60).padStart(2, '0');
-      dotEl.className = remMs > 60_000 ? 'ttl-dot warm' : 'ttl-dot expiring';
-      textEl.textContent = `~${mins}:${secs} left`;
+    $('cache-rate').textContent = `${Math.round((cache.cacheRate || 0) * 100)}% cached`;
+    $('kv-last-out').textContent = fmtTok(cache.lastOutput);
+    $('kv-total-out').textContent = fmtTok(cache.totalOutput);
+
+    if (models.length > 1) {
+      singleEl.classList.add('hidden');
+      modelsEl.classList.remove('hidden');
+      modelsEl.innerHTML = '';
+
+      const colorMap = buildModelColorMap(snap);
+      const fallbackColor = colorMap.values().next().value || '#4c8bf5';
+
+      models.forEach((m, idx) => {
+        const block = document.createElement('div');
+        block.className = 'cache-model';
+
+        const head = document.createElement('div');
+        head.className = 'cache-model-head';
+
+        const nameWrap = document.createElement('span');
+        nameWrap.className = 'cache-model-name';
+
+        const modelDot = document.createElement('span');
+        modelDot.className = 'cache-model-dot';
+        modelDot.style.background = colorMap.get(m.modelName) || fallbackColor;
+
+        const nameText = document.createElement('span');
+        nameText.textContent = m.modelName || 'Model';
+        nameWrap.append(modelDot, nameText);
+
+        const ttlVal = document.createElement('span');
+        ttlVal.className = 'kv-val ttl-val num';
+
+        const ttlDot = document.createElement('span');
+        ttlDot.className = 'ttl-dot';
+        ttlDot.setAttribute('aria-hidden', 'true');
+        ttlDot.dataset.modelTtlDot = String(idx);
+
+        const ttlText = document.createElement('span');
+        ttlText.dataset.modelTtlText = String(idx);
+        ttlText.textContent = '—';
+
+        ttlVal.append(ttlDot, ttlText);
+        head.append(nameWrap, ttlVal);
+
+        const sub = document.createElement('div');
+        sub.className = 'cache-model-sub';
+        sub.textContent = m.compacted
+          ? 'Reset after compact'
+          : `${fmtTok(m.cachedPrefix)} cached (${Math.round((m.cacheRate || 0) * 100)}%) · ${fmtTok(m.newInput)} new`;
+
+        block.append(head, sub);
+        modelsEl.appendChild(block);
+      });
     } else {
-      const agoMin = Math.max(1, Math.floor(elapsedMs / 60_000));
-      dotEl.className = 'ttl-dot cold';
-      textEl.textContent = `Cold · ${agoMin}m ago`;
+      modelsEl.classList.add('hidden');
+      modelsEl.innerHTML = '';
+      singleEl.classList.remove('hidden');
+      $('kv-cached').textContent = fmtTok(cache.cachedPrefix);
+      $('kv-new').textContent = fmtTok(cache.newInput);
     }
+
+    renderCacheTTL(snap);
   }
 
   function renderHogs(snap) {
@@ -448,19 +560,47 @@
     const legendEl = $('chart-legend');
     legendEl.innerHTML = '';
     if (colorMap.size <= 1) {
+      state.chartModelFilter = null;
       legendEl.classList.add('hidden');
       return;
     }
+    if (state.chartModelFilter && !colorMap.has(state.chartModelFilter)) {
+      state.chartModelFilter = null;
+    }
     legendEl.classList.remove('hidden');
     for (const [name, color] of colorMap.entries()) {
-      const item = document.createElement('span');
+      const isActive = state.chartModelFilter === name;
+      const isDimmed = Boolean(state.chartModelFilter && !isActive);
+
+      const item = document.createElement('button');
+      item.type = 'button';
       item.className = 'legend-item';
+      if (isActive) item.classList.add('is-active');
+      if (isDimmed) item.classList.add('is-dimmed');
+      item.setAttribute('aria-pressed', String(isActive));
+      item.title = isActive ? 'Click to show all models' : 'Click to isolate this model';
+
       const dot = document.createElement('span');
       dot.className = 'legend-dot';
       dot.style.background = color;
       const text = document.createElement('span');
       text.textContent = name;
       item.append(dot, text);
+
+      item.addEventListener('click', () => {
+        state.chartModelFilter = isActive ? null : name;
+        if (state.hoverTurnIdx != null && state.chartModelFilter) {
+          const hovered = state.snapshot?.turns?.[state.hoverTurnIdx];
+          if (hovered && !hovered.isCheckpoint && hovered.modelName !== state.chartModelFilter) {
+            state.hoverTurnIdx = null;
+          }
+        }
+        if (state.snapshot) {
+          renderTurnDetail(state.snapshot);
+          renderChart(state.snapshot);
+        }
+      });
+
       legendEl.appendChild(item);
     }
   }
@@ -479,6 +619,16 @@
       return;
     }
     const t = turns[state.hoverTurnIdx];
+    const limit = resolveLimit(snap);
+    const pct = limit > 0 ? ((t.contextTokens / limit) * 100).toFixed(1) : '0.0';
+    const deltaPrefix = t.deltaTokens >= 0 ? '+' : '';
+    if (t.isCheckpoint) {
+      dotEl.classList.add('hidden');
+      titleEl.textContent = 'Compacted';
+      secondary.textContent = `~${fmtTok(t.contextTokens)} (${pct}%) · ${deltaPrefix}${fmtTok(t.deltaTokens)} · summary ${fmtTok(t.outputTokens)}`;
+      box.classList.add('active');
+      return;
+    }
     const colorMap = buildModelColorMap(snap);
     if (colorMap.size > 1 && t.modelName && colorMap.has(t.modelName)) {
       dotEl.style.background = colorMap.get(t.modelName);
@@ -487,13 +637,30 @@
       dotEl.classList.add('hidden');
     }
 
-    const limit = resolveLimit(snap);
-    const pct = limit > 0 ? ((t.contextTokens / limit) * 100).toFixed(1) : '0.0';
-    const deltaPrefix = t.deltaTokens >= 0 ? '+' : '';
+    let deltaPart = `${deltaPrefix}${fmtTok(t.deltaTokens)}`;
+    if (colorMap.size > 1 && t.modelName) {
+      let prevSame = null;
+      for (let j = state.hoverTurnIdx - 1; j >= 0; j--) {
+        if (!turns[j].isCheckpoint && turns[j].modelName === t.modelName) {
+          prevSame = turns[j];
+          break;
+        }
+      }
+      if (prevSame) {
+        const d = t.contextTokens - prevSame.contextTokens;
+        deltaPart = `${d >= 0 ? '+' : ''}${fmtTok(d)}`;
+      } else if (state.hoverTurnIdx > 0) {
+        deltaPart = '';
+      }
+    }
+
     const cachePct = Math.round((t.cacheRate || 0) * 100);
     const compactTag = t.compacted ? ' · compacted' : '';
     titleEl.textContent = `Turn ${t.turn}${t.modelName ? ` · ${t.modelName}` : ''}`;
-    secondary.textContent = `${fmtTok(t.contextTokens)} (${pct}%) · ${deltaPrefix}${fmtTok(t.deltaTokens)} · ${cachePct}% cached · ${fmtTok(t.outputTokens)} out${compactTag}`;
+    secondary.textContent =
+      [`${fmtTok(t.contextTokens)} (${pct}%)`, deltaPart, `${cachePct}% cached`, `${fmtTok(t.outputTokens)} out`]
+        .filter(Boolean)
+        .join(' · ') + compactTag;
     box.classList.add('active');
   }
 
@@ -514,7 +681,12 @@
     const colorMap = buildModelColorMap(snap);
     renderChartLegend(colorMap);
     const fallbackColor = colorMap.values().next().value || '#4c8bf5';
-    const colorOf = (t) => (t?.modelName && colorMap.get(t.modelName)) || fallbackColor;
+    const colorOf = (t) => {
+      if (t?.isCheckpoint) {
+        return document.documentElement.dataset.theme === 'light' ? '#d97706' : '#f59e0b';
+      }
+      return (t?.modelName && colorMap.get(t.modelName)) || fallbackColor;
+    };
 
     if (!turns.length) {
       areaEl.setAttribute('d', '');
@@ -536,31 +708,75 @@
     const usableW = W - padX * 2;
     const usableH = H - padTop - padBottom;
 
+    const allItems = turns.map((t, i) => ({
+      idx: i,
+      x: turns.length === 1 ? padX + usableW : padX + (i / (turns.length - 1)) * usableW,
+      turn: t,
+      modelName: t.modelName || '',
+      isCheckpoint: Boolean(t.isCheckpoint),
+      color: colorOf(t),
+    }));
+
+    const visibleItems = state.chartModelFilter
+      ? allItems.filter((it) => it.isCheckpoint || it.modelName === state.chartModelFilter)
+      : allItems;
+
+    if (!visibleItems.length) {
+      areaEl.setAttribute('d', '');
+      compactLineEl.classList.add('hidden');
+      activeDot.classList.add('hidden');
+      crosshair.classList.add('hidden');
+      return;
+    }
+
     let maxVal = 1;
     let minVal = Infinity;
-    for (const t of turns) {
-      if (t.contextTokens > maxVal) maxVal = t.contextTokens;
-      if (t.contextTokens < minVal) minVal = t.contextTokens;
+    for (const it of visibleItems) {
+      const v = it.turn.contextTokens;
+      if (v > maxVal) maxVal = v;
+      if (v < minVal) minVal = v;
     }
     const yTop = maxVal * 1.08;
-    const yBottom = turns.length > 1 && minVal > maxVal * 0.7 ? Math.max(0, minVal * 0.85) : 0;
+    const yBottom = visibleItems.length > 1 && minVal > maxVal * 0.7 ? Math.max(0, minVal * 0.85) : 0;
     const span = Math.max(yTop - yBottom, 1);
 
-    const pts = turns.map((t, i) => {
-      const x = turns.length === 1 ? padX + usableW : padX + (i / (turns.length - 1)) * usableW;
-      const ratio = Math.min(1, Math.max(0, (t.contextTokens - yBottom) / span));
+    const pts = visibleItems.map((it) => {
+      const ratio = Math.min(1, Math.max(0, (it.turn.contextTokens - yBottom) / span));
       const y = padTop + (1 - ratio) * usableH;
-      return { x: Number(x.toFixed(2)), y: Number(y.toFixed(2)), idx: i, color: colorOf(t) };
+      return {
+        idx: it.idx,
+        x: Number(it.x.toFixed(2)),
+        y: Number(y.toFixed(2)),
+        modelName: it.modelName,
+        isCheckpoint: it.isCheckpoint,
+        color: it.color,
+      };
     });
     state.chartPoints = pts;
 
-    const lineCmds = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x} ${p.y}`).join(' ');
+    const seriesMap = new Map();
+    for (const p of pts) {
+      if (p.isCheckpoint) continue;
+      const key = p.modelName || '__default__';
+      let arr = seriesMap.get(key);
+      if (!arr) {
+        arr = [];
+        seriesMap.set(key, arr);
+      }
+      arr.push(p);
+    }
+
     const baseY = H - padBottom;
-    const areaCmds =
-      pts.length === 1
-        ? `M${padX} ${pts[0].y} L${pts[0].x} ${pts[0].y} L${pts[0].x} ${baseY} L${padX} ${baseY} Z`
-        : `${lineCmds} L${pts[pts.length - 1].x} ${baseY} L${pts[0].x} ${baseY} Z`;
-    areaEl.setAttribute('d', areaCmds);
+    if (seriesMap.size <= 1) {
+      const lineCmds = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x} ${p.y}`).join(' ');
+      const areaCmds =
+        pts.length === 1
+          ? `M${padX} ${pts[0].y} L${pts[0].x} ${pts[0].y} L${pts[0].x} ${baseY} L${padX} ${baseY} Z`
+          : `${lineCmds} L${pts[pts.length - 1].x} ${baseY} L${pts[0].x} ${baseY} Z`;
+      areaEl.setAttribute('d', areaCmds);
+    } else {
+      areaEl.setAttribute('d', '');
+    }
 
     const limit = resolveLimit(snap);
     const compactTarget = resolveCompactTarget(limit);
@@ -576,28 +792,43 @@
       compactLineEl.classList.add('hidden');
     }
 
-    if (pts.length === 1) {
-      const seg = document.createElementNS(SVG_NS, 'line');
-      seg.setAttribute('class', 'chart-seg');
-      seg.setAttribute('x1', String(padX));
-      seg.setAttribute('y1', String(pts[0].y));
-      seg.setAttribute('x2', String(pts[0].x));
-      seg.setAttribute('y2', String(pts[0].y));
-      seg.setAttribute('stroke', pts[0].color);
-      segsEl.appendChild(seg);
-    } else {
-      for (let i = 1; i < pts.length; i++) {
-        const a = pts[i - 1];
-        const b = pts[i];
+    for (const seriesPts of seriesMap.values()) {
+      if (seriesPts.length === 1 && pts.length === 1) {
         const seg = document.createElementNS(SVG_NS, 'line');
         seg.setAttribute('class', 'chart-seg');
-        seg.setAttribute('x1', String(a.x));
-        seg.setAttribute('y1', String(a.y));
-        seg.setAttribute('x2', String(b.x));
-        seg.setAttribute('y2', String(b.y));
-        seg.setAttribute('stroke', b.color);
+        seg.setAttribute('x1', String(padX));
+        seg.setAttribute('y1', String(seriesPts[0].y));
+        seg.setAttribute('x2', String(seriesPts[0].x));
+        seg.setAttribute('y2', String(seriesPts[0].y));
+        seg.setAttribute('stroke', seriesPts[0].color);
         segsEl.appendChild(seg);
+      } else {
+        for (let j = 1; j < seriesPts.length; j++) {
+          const a = seriesPts[j - 1];
+          const b = seriesPts[j];
+          const seg = document.createElementNS(SVG_NS, 'line');
+          seg.setAttribute('class', 'chart-seg');
+          seg.setAttribute('x1', String(a.x));
+          seg.setAttribute('y1', String(a.y));
+          seg.setAttribute('x2', String(b.x));
+          seg.setAttribute('y2', String(b.y));
+          seg.setAttribute('stroke', b.color);
+          segsEl.appendChild(seg);
+        }
       }
+    }
+
+    const lastPt = pts[pts.length - 1];
+    if (lastPt.isCheckpoint && pts.length > 1) {
+      const prevPt = pts[pts.length - 2];
+      const seg = document.createElementNS(SVG_NS, 'line');
+      seg.setAttribute('class', 'chart-seg chart-seg-compact');
+      seg.setAttribute('x1', String(prevPt.x));
+      seg.setAttribute('y1', String(prevPt.y));
+      seg.setAttribute('x2', String(lastPt.x));
+      seg.setAttribute('y2', String(lastPt.y));
+      seg.setAttribute('stroke', lastPt.color);
+      segsEl.appendChild(seg);
     }
 
     const dotR = pts.length <= 24 ? 2.4 : pts.length <= 45 ? 1.9 : 1.5;
@@ -612,8 +843,8 @@
       dotsEl.appendChild(c);
     }
 
-    const focusIdx = state.hoverTurnIdx != null && pts[state.hoverTurnIdx] ? state.hoverTurnIdx : pts.length - 1;
-    const fp = pts[focusIdx];
+    const hoveredPt = state.hoverTurnIdx != null ? pts.find((p) => p.idx === state.hoverTurnIdx) : null;
+    const fp = hoveredPt || pts[pts.length - 1];
     activeDot.setAttribute('cx', String(fp.x));
     activeDot.setAttribute('cy', String(fp.y));
     activeDot.setAttribute('r', '4');
@@ -621,7 +852,7 @@
     activeDot.style.filter = `drop-shadow(0 0 4px ${fp.color})`;
     activeDot.classList.remove('hidden');
 
-    if (state.hoverTurnIdx != null && pts[state.hoverTurnIdx]) {
+    if (hoveredPt) {
       crosshair.setAttribute('x1', String(fp.x));
       crosshair.setAttribute('x2', String(fp.x));
       crosshair.classList.remove('hidden');
@@ -658,6 +889,9 @@
     const usedPct = limit > 0 ? Math.round((ctx / limit) * 100) : 0;
     $('used-pct').textContent = `${usedPct}% used`;
     $('used-tokens').textContent = fmtTok(ctx);
+    $('used-tokens').title = snap.compactedPending
+      ? 'Estimated after compaction (exact on next turn)'
+      : '';
     const limitBtn = $('limit-btn');
     limitBtn.textContent = fmtLimit(limit);
     limitBtn.title =
@@ -668,15 +902,7 @@
 
     renderBreakdown(bd, limit, free);
     renderCompactControl(ctx, limit);
-
-    const cache = snap.cache || {};
-    $('cache-rate').textContent = `${Math.round((cache.cacheRate || 0) * 100)}% cached`;
-    $('kv-cached').textContent = fmtTok(cache.cachedPrefix);
-    renderCacheTTL(snap);
-    $('kv-new').textContent = fmtTok(cache.newInput);
-    $('kv-last-out').textContent = fmtTok(cache.lastOutput);
-    $('kv-total-out').textContent = fmtTok(cache.totalOutput);
-
+    renderCacheSection(snap);
     renderHogs(snap);
 
     const turnStr = String(snap.turnCount || 0);
@@ -698,6 +924,7 @@
       state.convId = convId;
       state.etag = '';
       state.hoverTurnIdx = null;
+      state.chartModelFilter = null;
     }
     if (!convId) {
       render(null);
@@ -808,17 +1035,17 @@
     const rect = chart.getBoundingClientRect();
     if (!rect.width) return;
     const relX = ((e.clientX - rect.left) / rect.width) * state.chartWidth;
-    let bestIdx = 0;
+    let bestPt = pts[0];
     let bestDist = Infinity;
     for (let i = 0; i < pts.length; i++) {
       const d = Math.abs(pts[i].x - relX);
       if (d < bestDist) {
         bestDist = d;
-        bestIdx = i;
+        bestPt = pts[i];
       }
     }
-    if (state.hoverTurnIdx !== bestIdx) {
-      state.hoverTurnIdx = bestIdx;
+    if (state.hoverTurnIdx !== bestPt.idx) {
+      state.hoverTurnIdx = bestPt.idx;
       renderTurnDetail(state.snapshot);
       renderChart(state.snapshot);
     }

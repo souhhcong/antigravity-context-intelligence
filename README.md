@@ -23,11 +23,11 @@
 ## Features
 
 - **Clean 2-Tab Layout (`Overview` / `History`)** — Keeps your main space focused on active context and cache stats while moving **Turn history** and **Top context hogs** to a dedicated **History** tab.
-- **Clean Category Breakdown** — Automatically sorts active categories largest-first across **Assistant**, **Thinking**, **Files**, **Terminal**, **Skills**, **Web**, **MCP tools**, **System prompt**, **User messages**, and **Free space** with linked hover highlighting.
-- **Early `Autocompact at` Threshold** — Set a token (`128K`–`512K`) or percentage (`75%`–`85%`) target to show a marker on the usage bar and a live `left` / `Compact ready` countdown.
-- **Multi-Model Turn History** — Interactive SVG sparkline with per-model color segments and legend in Orchestrator sessions, plus zero-shift hover inspection.
+- **Clean Category Breakdown** — Automatically sorts active categories largest-first across **Assistant**, **Thinking**, **Files**, **Terminal**, **Skills**, **Web**, **MCP tools**, **System prompt**, **Summary** (after `/compact`), **User messages**, and **Free space** with linked hover highlighting.
+- **`Compact alert` Threshold** — Set a token (`128K`–`512K`) or percentage (`75%`–`85%`) reminder to show a marker on the usage bar, a reference line in Turn history, and a `Compact ready` indicator when reached.
+- **Multi-Model Turn History** — Interactive SVG sparkline with separate per-model series lines and a clickable legend to isolate models in Orchestrator sessions, plus zero-shift hover inspection.
 - **Top Context Hogs** — Ranks up to 8 largest individual file reads, shell outputs, web searches, edits, and plans in the session.
-- **Live Cache Telemetry** — Tracks prompt cache hit rate, cached prefix, 5-minute **Cache TTL** countdown, new input, last output, and total output using **0 extra LLM tokens**.
+- **Live Cache Telemetry** — Tracks prompt cache hit rate, cached prefix, 5-minute **Cache TTL** countdowns (split per model in Orchestrator / multi-model sessions), new input, last output, and total output using **0 extra LLM tokens**.
 - **Configurable Context Ceiling** — Click the window limit (e.g. `1M`) to switch between **Auto** (model maximum) and fixed ceilings (`128K`, `200K`, `256K`, `400K`, `512K`, `1M`, `2M`).
 - **Native Antigravity Theme** — Adapts seamlessly to Antigravity's light/dark theme tokens and typography (`Google Sans Flex`).
 
@@ -55,6 +55,24 @@ Antigravity Context Monitor runs a lightweight, read-only local Node sidecar (`s
 2. Parses step-level token counts (`input_tokens`, `cache_read_tokens`, `output_tokens`) and attributes context growth across categories while preserving exact token sums and handling compaction drops.
 3. Caches parsed snapshots by file stat ETag so polling stays fast and lightweight.
 4. Makes **zero** outbound network requests and **zero** LLM calls.
+
+## FAQ
+
+### If conversation context is shared between models in Orchestrator mode, why are there separate prompt caches?
+
+The **conversation text** is shared, while the **server-side prompt cache (KV cache)** is separate per model. Think of context as one shared notebook on the table—both models read from and write to the same conversation history—whereas prompt caching is each model's own 5-minute short-term memory of the internal neural-network state (KV tensors) from pages it already processed. Because different models have different weights, one model cannot reuse another model's KV cache, so each model keeps its own cached prefix and independent ~5-minute TTL.
+
+### Why do context tokens spike on the planning model and drop on the execution model?
+
+During plan-execute handoffs, the planning model keeps its own prior thinking/thought-signature blocks intact so its prefix cache stays hot across switches. The execution model cannot consume another model's thought blocks and strips them (alongside minor differences in plan vs. execution tool/system prompts), so its input count drops on handoff and rises again when switching back. That gap grows as thinking accumulates and resets after `/compact`.
+
+### Does Cache TTL reset on every message turn?
+
+Yes. Provider prompt caches use a sliding ~5-minute TTL, so each new turn for a model refreshes that model's timer (and `/compact` resets caches to `Reset`). Because transcripts do not record exact server-side cache expiry timestamps, the countdown is an estimate based on the standard 5-minute window.
+
+### Does `Compact alert` trigger `/compact` automatically?
+
+No—it is a visual threshold and reminder only (showing a marker on the usage bar, a reference line in **Turn history**, and a `Compact ready` badge when reached). Antigravity's plugin and sidecar APIs do not currently allow plugins to invoke `/compact` or override the built-in compaction threshold programmatically.
 
 ## Development & Testing
 

@@ -18,6 +18,7 @@ function sumBreakdown(bd) {
     bd.web +
     bd.mcpTools +
     bd.systemPrompt +
+    bd.summary +
     bd.thinking +
     bd.assistant +
     bd.userMessages
@@ -25,7 +26,7 @@ function sumBreakdown(bd) {
 }
 
 test('formatModelName formats common model identifiers cleanly', () => {
-  assert.equal(formatModelName('gemini-4-neon-high'), 'Gemini 4 Neon');
+  assert.equal(formatModelName('gemini-4-neon-high'), 'Orchestrator');
   assert.equal(formatModelName('gemini-4-hydrogen-high'), 'Gemini 4 Hydrogen');
   assert.equal(formatModelName('gemini-2.5-pro'), 'Gemini 2.5 Pro');
   assert.equal(formatModelName('claude-sonnet-4-5'), 'Claude Sonnet 4.5');
@@ -36,15 +37,15 @@ test('formatModelName formats common model identifiers cleanly', () => {
 test('formatHeaderModelName handles single-model and orchestrator pairs', () => {
   assert.equal(
     formatHeaderModelName('gemini-4-neon-high', 'gemini-4-hydrogen-high'),
-    'Gemini 4 Neon · Hydrogen',
+    'Orchestrator · Gemini 4 Hydrogen',
   );
   assert.equal(
     formatHeaderModelName('gemini-4-neon-high', 'claude-sonnet-4-5'),
-    'Gemini 4 Neon · Claude Sonnet 4.5',
+    'Orchestrator · Claude Sonnet 4.5',
   );
   assert.equal(
     formatHeaderModelName('gemini-4-neon-high', 'gemini-4-neon-high'),
-    'Gemini 4 Neon',
+    'Orchestrator',
   );
 });
 
@@ -111,7 +112,7 @@ test('parseTranscript handles single turn with torn trailing line', () => {
   );
   assert.equal(res.hasData, true);
   assert.equal(res.turnCount, 1);
-  assert.equal(res.modelName, 'Gemini 4 Neon');
+  assert.equal(res.modelName, 'Orchestrator');
   assert.equal(res.currentContext, 18500);
   assert.equal(res.cache.lastTurnAt, '2026-12-03T15:04:10Z');
   assert.equal(res.cache.lastTurnMs, Date.parse('2026-12-03T15:04:10Z'));
@@ -168,8 +169,8 @@ test('parseTranscript pairs tool calls into 9 categories, ranks topHogs, and pre
   );
 
   assert.equal(res.turnCount, 3);
-  assert.equal(res.modelName, 'Gemini 4 Neon · Hydrogen');
-  assert.equal(res.turns[0].modelName, 'Gemini 4 Neon');
+  assert.equal(res.modelName, 'Orchestrator · Gemini 4 Hydrogen');
+  assert.equal(res.turns[0].modelName, 'Orchestrator');
   assert.equal(res.turns[1].modelName, 'Gemini 4 Hydrogen');
   assert.equal(res.turns[2].compacted, true);
   assert.equal(res.currentContext, 25000);
@@ -271,4 +272,297 @@ test('parseTranscript sets modelContextLimit for single and mixed orchestrator m
     200,
   );
   assert.equal(mixed.modelContextLimit, 200_000);
+});
+
+test('parseTranscript handles CHECKPOINT immediately and reconciles cleanly on next turn', () => {
+  const preCompactAndCheckpoint = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T16:00:00Z',
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 18500,
+      cache_read_tokens: 0,
+      output_tokens: 400,
+      tool_calls: [
+        { name: 'read_file', args: { Path: '"/skills/plugin/SKILL.md"' } },
+        { name: 'search_web', args: { query: '"antigravity"' } },
+      ],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', content: 's'.repeat(16000) }),
+    JSON.stringify({ step_index: 3, type: 'GENERIC', content: 'w'.repeat(8000) }),
+    JSON.stringify({
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T16:01:00Z',
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 15000,
+      cache_read_tokens: 18500,
+      output_tokens: 300,
+    }),
+    JSON.stringify({ step_index: 5, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '/compact' }),
+    JSON.stringify({
+      step_index: 6,
+      source: 'SYSTEM',
+      type: 'CHECKPOINT',
+      status: 'DONE',
+      created_at: '2026-12-03T16:01:30Z',
+      input_tokens: 40000,
+      cache_read_tokens: 0,
+      output_tokens: 3800,
+      content: 'Summary of conversation so far',
+    }),
+  ];
+
+  const immediate = parseTranscript(preCompactAndCheckpoint.join('\n'), 30000);
+  const expectedSys = immediate.breakdown.systemPrompt;
+  assert.equal(immediate.compactedPending, true);
+  assert.equal(immediate.cache.compacted, true);
+  assert.equal(immediate.breakdown.summary, 3800);
+  assert.equal(immediate.currentContext, expectedSys + 3800);
+  assert.equal(sumBreakdown(immediate.breakdown), immediate.currentContext);
+  assert.equal(immediate.breakdown.skills, 0);
+  assert.equal(immediate.breakdown.web, 0);
+  assert.equal(immediate.breakdown.assistant, 0);
+  assert.equal(immediate.breakdown.terminal, 0);
+  assert.equal(immediate.breakdown.mcpTools, 0);
+  assert.equal(immediate.topHogs.length, 1);
+  assert.equal(immediate.topHogs[0].label, 'Compaction summary');
+  assert.equal(immediate.topHogs[0].category, 'summary');
+  assert.equal(immediate.topHogs[0].tokens, 3800);
+  assert.equal(immediate.turnCount, 2);
+  assert.equal(immediate.turns.length, 3);
+  assert.equal(immediate.turns[2].isCheckpoint, true);
+  assert.equal(immediate.turns[2].compacted, true);
+  assert.equal(immediate.turns[2].deltaTokens, immediate.currentContext - 33500);
+
+  const afterNextTurn = parseTranscript(
+    [
+      ...preCompactAndCheckpoint,
+      JSON.stringify({ step_index: 7, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'continue work' }),
+      JSON.stringify({
+        step_index: 8,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T16:02:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 23000,
+        cache_read_tokens: 0,
+        output_tokens: 250,
+        tool_calls: [{ name: 'read_file', args: { Path: '"/src/index.js"' } }],
+      }),
+    ].join('\n'),
+    32000,
+  );
+
+  assert.equal(afterNextTurn.compactedPending, false);
+  assert.equal(afterNextTurn.cache.compacted, false);
+  assert.equal(afterNextTurn.currentContext, 23000);
+  assert.equal(sumBreakdown(afterNextTurn.breakdown), 23000);
+  assert.equal(afterNextTurn.breakdown.skills, 0);
+  assert.equal(afterNextTurn.breakdown.web, 0);
+  assert.equal(afterNextTurn.breakdown.mcpTools, 0);
+  assert.equal(afterNextTurn.breakdown.assistant, 0);
+  assert.equal(afterNextTurn.breakdown.thinking, 0);
+  assert.ok(afterNextTurn.breakdown.userMessages > 0);
+  assert.ok(afterNextTurn.breakdown.summary >= 3800);
+  assert.equal(afterNextTurn.turnCount, 3);
+  assert.equal(afterNextTurn.turns.length, 3);
+  assert.equal(afterNextTurn.turns[2].compacted, true);
+  assert.equal(afterNextTurn.turns[2].isCheckpoint, undefined);
+  assert.equal(afterNextTurn.turns[2].deltaTokens, 23000 - 33500);
+
+  const subsequentTurn = parseTranscript(
+    [
+      ...preCompactAndCheckpoint,
+      JSON.stringify({ step_index: 7, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'continue work' }),
+      JSON.stringify({
+        step_index: 8,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T16:02:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 23000,
+        cache_read_tokens: 0,
+        output_tokens: 250,
+        tool_calls: [{ name: 'read_file', args: { Path: '"/src/index.js"' } }],
+      }),
+      JSON.stringify({ step_index: 9, type: 'GENERIC', content: 'f'.repeat(16000) }),
+      JSON.stringify({
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T16:03:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 6000,
+        cache_read_tokens: 23000,
+        output_tokens: 150,
+      }),
+    ].join('\n'),
+    50000,
+  );
+  assert.equal(subsequentTurn.currentContext, 29000);
+  assert.equal(sumBreakdown(subsequentTurn.breakdown), 29000);
+  assert.ok(subsequentTurn.breakdown.files > 0);
+  assert.equal(subsequentTurn.breakdown.summary, afterNextTurn.breakdown.summary);
+});
+
+test('parseTranscript skips SYSTEM_MESSAGE and ERROR_MESSAGE without misaligning tool pairing', () => {
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 18500,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+        tool_calls: [{ name: 'read_file', args: { Path: '"/src/main.js"' } }],
+      }),
+      JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: 'sys'.repeat(2000) }),
+      JSON.stringify({ step_index: 3, source: 'SYSTEM', type: 'ERROR_MESSAGE', content: 'err'.repeat(500) }),
+      JSON.stringify({ step_index: 4, type: 'GENERIC', content: 'code'.repeat(4000) }),
+      JSON.stringify({
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 6000,
+        cache_read_tokens: 18500,
+        output_tokens: 150,
+      }),
+    ].join('\n'),
+    10000,
+  );
+  assert.equal(sumBreakdown(res.breakdown), 24500);
+  assert.ok(res.breakdown.files > 0);
+  assert.equal(res.breakdown.mcpTools, 0);
+  assert.equal(res.turns[1].toolCount, 1);
+});
+
+test('parseTranscript ignores incomplete CHECKPOINT and preserves preCompactCtx across back-to-back CHECKPOINTs', () => {
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 50000,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+      }),
+      JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'CHECKPOINT', status: 'RUNNING' }),
+      JSON.stringify({
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        output_tokens: 3200,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        output_tokens: 3500,
+      }),
+    ].join('\n'),
+    2000,
+  );
+  assert.equal(res.compactedPending, true);
+  assert.equal(res.breakdown.summary, 3500);
+  assert.equal(res.turns[1].isCheckpoint, true);
+  assert.equal(res.turns[1].deltaTokens, res.currentContext - 50000);
+});
+
+test('parseTranscript tracks per-model cache.models in planner->executor order and invalidates on CHECKPOINT', () => {
+  const preCheckpoint = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'build it' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T18:00:00Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 10000,
+      cache_read_tokens: 50000,
+      output_tokens: 300,
+      tool_calls: [{ name: 'exit_plan_mode' }],
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T18:02:00Z',
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 5000,
+      cache_read_tokens: 45000,
+      output_tokens: 400,
+    }),
+  ];
+
+  const before = parseTranscript(preCheckpoint.join('\n'), 2000);
+  assert.equal(before.cache.models.length, 2);
+  assert.equal(before.cache.models[0].modelName, 'Orchestrator');
+  assert.equal(before.cache.models[0].cachedPrefix, 50000);
+  assert.equal(before.cache.models[0].newInput, 10000);
+  assert.equal(before.cache.models[0].lastTurnMs, Date.parse('2026-12-03T18:00:00Z'));
+  assert.equal(before.cache.models[0].compacted, false);
+  assert.equal(before.cache.models[1].modelName, 'Gemini 4 Hydrogen');
+  assert.equal(before.cache.models[1].cachedPrefix, 45000);
+  assert.equal(before.cache.models[1].newInput, 5000);
+  assert.equal(before.cache.models[1].lastTurnMs, Date.parse('2026-12-03T18:02:00Z'));
+  assert.equal(before.cache.models[1].compacted, false);
+
+  const atCheckpoint = parseTranscript(
+    [
+      ...preCheckpoint,
+      JSON.stringify({
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: '2026-12-03T18:03:00Z',
+        output_tokens: 3500,
+      }),
+    ].join('\n'),
+    3000,
+  );
+  assert.equal(atCheckpoint.cache.models.length, 2);
+  for (const m of atCheckpoint.cache.models) {
+    assert.equal(m.cachedPrefix, 0);
+    assert.equal(m.newInput, 0);
+    assert.equal(m.cacheRate, 0);
+    assert.equal(m.compacted, true);
+  }
+
+  const afterOneModel = parseTranscript(
+    [
+      ...preCheckpoint,
+      JSON.stringify({
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: '2026-12-03T18:03:00Z',
+        output_tokens: 3500,
+      }),
+      JSON.stringify({ step_index: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'next' }),
+      JSON.stringify({
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T18:04:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 22000,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+      }),
+    ].join('\n'),
+    4000,
+  );
+  assert.equal(afterOneModel.cache.models.length, 2);
+  assert.equal(afterOneModel.cache.models[0].modelName, 'Orchestrator');
+  assert.equal(afterOneModel.cache.models[0].compacted, false);
+  assert.equal(afterOneModel.cache.models[0].newInput, 22000);
+  assert.equal(afterOneModel.cache.models[0].lastTurnMs, Date.parse('2026-12-03T18:04:00Z'));
+  assert.equal(afterOneModel.cache.models[1].modelName, 'Gemini 4 Hydrogen');
+  assert.equal(afterOneModel.cache.models[1].compacted, true);
+  assert.equal(afterOneModel.cache.models[1].cachedPrefix, 0);
 });

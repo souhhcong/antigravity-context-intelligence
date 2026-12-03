@@ -54,20 +54,20 @@
 
           <div class="seg-bar-wrap">
             <div id="seg-bar" class="seg-bar" role="img" aria-label="Context token distribution"></div>
-            <div id="compact-marker" class="compact-marker hidden" title="Autocompact threshold"></div>
+            <div id="compact-marker" class="compact-marker hidden" title="Compact alert threshold"></div>
           </div>
         </section>
 
         <section id="breakdown" class="breakdown" aria-label="Token breakdown"></section>
 
-        <section class="compact-row" aria-label="Autocompact threshold">
+        <section class="compact-row" aria-label="Compact alert threshold">
           <span class="compact-left">
-            <span class="compact-label">Autocompact at</span>
+            <span class="compact-label">Compact alert</span>
             <span id="compact-status" class="compact-status num hidden"></span>
           </span>
           <span class="limit-wrap">
-            <button id="compact-btn" type="button" class="limit-btn" aria-haspopup="menu" aria-expanded="false" title="Set early autocompact target">Off</button>
-            <div id="compact-menu" class="limit-menu hidden" role="menu" aria-label="Autocompact threshold">
+            <button id="compact-btn" type="button" class="limit-btn" aria-haspopup="menu" aria-expanded="false" title="Set compact alert threshold">Off</button>
+            <div id="compact-menu" class="limit-menu hidden" role="menu" aria-label="Compact alert threshold">
               <button type="button" class="limit-opt" role="menuitemradio" data-compact="off">Off</button>
               <button type="button" class="limit-opt" role="menuitemradio" data-compact="128000">128K</button>
               <button type="button" class="limit-opt" role="menuitemradio" data-compact="150000">150K</button>
@@ -91,21 +91,24 @@
             <span id="cache-rate" class="sec-meta num">0% cached</span>
           </button>
           <div id="sec-cache-body" class="sec-body">
-            <div class="kv-row">
-              <span class="kv-label">Cached prefix</span>
-              <span id="kv-cached" class="kv-val num">0</span>
+            <div id="cache-single">
+              <div class="kv-row">
+                <span class="kv-label">Cached prefix</span>
+                <span id="kv-cached" class="kv-val num">0</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Cache TTL</span>
+                <span class="kv-val ttl-val num">
+                  <span id="kv-ttl-dot" class="ttl-dot" aria-hidden="true"></span>
+                  <span id="kv-ttl">—</span>
+                </span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">New input</span>
+                <span id="kv-new" class="kv-val num">0</span>
+              </div>
             </div>
-            <div class="kv-row">
-              <span class="kv-label">Cache TTL</span>
-              <span class="kv-val ttl-val num">
-                <span id="kv-ttl-dot" class="ttl-dot" aria-hidden="true"></span>
-                <span id="kv-ttl">—</span>
-              </span>
-            </div>
-            <div class="kv-row">
-              <span class="kv-label">New input</span>
-              <span id="kv-new" class="kv-val num">0</span>
-            </div>
+            <div id="cache-models" class="cache-models hidden"></div>
             <div class="kv-row">
               <span class="kv-label">Last output</span>
               <span id="kv-last-out" class="kv-val num">0</span>

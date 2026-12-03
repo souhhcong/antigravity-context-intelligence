@@ -4,6 +4,7 @@ import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
+const PARSER_VERSION = 4;
 const snapshotCache = new Map();
 const MAX_CACHE_ENTRIES = 64;
 
@@ -48,6 +49,8 @@ const DYNAMIC_KEYS = [
   'assistant',
   'userMessages',
 ];
+
+const SCALABLE_KEYS = [...DYNAMIC_KEYS, 'summary'];
 
 /**
  * Locate Antigravity app data directories containing a `brain/` folder.
@@ -103,6 +106,7 @@ export function formatModelName(rawModel) {
   if (!rawModel || typeof rawModel !== 'string') return '';
   const stripped = rawModel.trim().replace(/-(high|medium|low|minimal|max)$/i, '');
   if (!stripped) return '';
+  if (/(?:^|[-_])neon(?:$|[-_])/i.test(stripped)) return 'Orchestrator';
   const rawParts = stripped.split(/[-_]+/).filter(Boolean);
   const merged = [];
   for (const part of rawParts) {
@@ -285,13 +289,13 @@ export function describeToolCall(tc) {
   return { label: tool, detail: tool, tool };
 }
 
-function allocateProportionally(total, weights, fallbackKey) {
+function allocateProportionally(total, weights, fallbackKey, keys = DYNAMIC_KEYS) {
   const out = {};
   let sumWeights = 0;
   let maxKey = fallbackKey;
   let maxWeight = -1;
 
-  for (const k of DYNAMIC_KEYS) {
+  for (const k of keys) {
     const w = Math.max(0, weights[k] || 0);
     sumWeights += w;
     if (w > maxWeight) {
@@ -308,7 +312,7 @@ function allocateProportionally(total, weights, fallbackKey) {
   }
 
   let allocated = 0;
-  for (const k of DYNAMIC_KEYS) {
+  for (const k of keys) {
     const w = Math.max(0, weights[k] || 0);
     const share = Math.floor((total * w) / sumWeights);
     out[k] = share;
@@ -341,6 +345,7 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     web: 0,
     mcpTools: 0,
     systemPrompt: 0,
+    summary: 0,
     thinking: 0,
     assistant: 0,
     userMessages: 0,
@@ -357,14 +362,57 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
   let usedPlanExecute = false;
   let plannerModel = '';
   let executorModel = '';
+  let pendingCheckpoint = null;
 
   const turns = [];
   const allHogs = [];
+  const modelCaches = new Map();
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     if (step.type === 'USER_INPUT' || step.source === 'USER_EXPLICIT') {
       inExecutionPhase = false;
+      continue;
+    }
+    if (step.type === 'CHECKPOINT') {
+      const done =
+        step.status === 'DONE' ||
+        (typeof step.output_tokens === 'number' && step.output_tokens > 0) ||
+        (typeof step.content === 'string' && step.content.length > 0);
+      if (!done) continue;
+      inExecutionPhase = false;
+      const summaryTokens =
+        typeof step.output_tokens === 'number' && step.output_tokens > 0
+          ? Math.max(0, step.output_tokens)
+          : Math.ceil((typeof step.content === 'string' ? step.content.length : 0) / 3.8);
+      for (const k of DYNAMIC_KEYS) {
+        buckets[k] = 0;
+      }
+      buckets.summary = summaryTokens;
+      for (const entry of modelCaches.values()) {
+        entry.cachedPrefix = 0;
+        entry.newInput = 0;
+        entry.cacheRate = 0;
+        entry.compacted = true;
+      }
+      allHogs.length = 0;
+      if (summaryTokens >= 50) {
+        allHogs.push({
+          label: 'Compaction summary',
+          detail: 'Compacted conversation context summary',
+          tool: 'CHECKPOINT',
+          category: 'summary',
+          tokens: summaryTokens,
+          turn: turns.length + 1,
+        });
+      }
+      pendingCheckpoint = {
+        stepIndex: typeof step.step_index === 'number' ? step.step_index : i,
+        createdAt: step.created_at || null,
+        summaryTokens,
+        preCompactCtx: pendingCheckpoint ? pendingCheckpoint.preCompactCtx : prevCtx,
+        index: i,
+      };
       continue;
     }
     if (
@@ -391,10 +439,11 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
       }
     }
 
-    const prevStep = prevTurnIdx >= 0 ? steps[prevTurnIdx] : null;
+    const prevStep = !pendingCheckpoint && prevTurnIdx >= 0 ? steps[prevTurnIdx] : null;
     const prevToolCalls = Array.isArray(prevStep?.tool_calls) ? prevStep.tool_calls : [];
 
-    const between = steps.slice(prevTurnIdx + 1, i);
+    const betweenStart = pendingCheckpoint ? pendingCheckpoint.index + 1 : prevTurnIdx + 1;
+    const between = steps.slice(betweenStart, i);
     const est = {
       files: 0,
       skills: 0,
@@ -415,7 +464,12 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
       if (isUser) {
         const mediaCount = Array.isArray(s.media) ? s.media.length : 0;
         est.userMessages += Math.ceil(contentLen / 3.5) + mediaCount * 258;
-      } else if (s.type !== 'PLANNER_RESPONSE') {
+      } else if (
+        s.type !== 'PLANNER_RESPONSE' &&
+        s.type !== 'SYSTEM_MESSAGE' &&
+        s.type !== 'ERROR_MESSAGE' &&
+        s.type !== 'CHECKPOINT'
+      ) {
         const tc = prevToolCalls[toolResultIdx];
         toolResultIdx += 1;
         toolCount += 1;
@@ -489,9 +543,68 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     }
 
     let compacted = false;
-    const delta = prevTurnIdx === -1 ? ctx : ctx - prevCtx;
+    let delta = prevTurnIdx === -1 ? ctx : ctx - prevCtx;
 
-    if (prevTurnIdx === -1) {
+    if (pendingCheckpoint) {
+      compacted = true;
+      delta = ctx - pendingCheckpoint.preCompactCtx;
+      buckets.systemPrompt = Math.min(buckets.systemPrompt, ctx);
+      const remAfterSys = Math.max(0, ctx - buckets.systemPrompt);
+      for (const k of DYNAMIC_KEYS) {
+        buckets[k] = 0;
+      }
+      if (remAfterSys <= buckets.summary) {
+        buckets.summary = remAfterSys;
+      } else {
+        const extra = remAfterSys - buckets.summary;
+        const nonSummaryEst = DYNAMIC_KEYS.reduce((acc, k) => acc + est[k], 0);
+        if (nonSummaryEst > 0) {
+          const dynamicShare = Math.min(extra, nonSummaryEst);
+          const additions = allocateProportionally(dynamicShare, est, 'userMessages');
+          for (const k of DYNAMIC_KEYS) {
+            buckets[k] = additions[k];
+          }
+          buckets.summary += extra - dynamicShare;
+          const scale = dynamicShare / nonSummaryEst;
+          for (const hog of pendingHogs) {
+            const tokens = Math.round(hog.estTokens * scale);
+            if (tokens >= 50) {
+              allHogs.push({
+                label: hog.label,
+                detail: hog.detail,
+                tool: hog.tool,
+                category: hog.category,
+                tokens,
+                turn: hog.turn,
+              });
+            }
+          }
+        } else {
+          buckets.summary += extra;
+        }
+      }
+      const summaryIdx = allHogs.findIndex(
+        (h) => h.tool === 'CHECKPOINT' && h.category === 'summary',
+      );
+      if (buckets.summary >= 50) {
+        if (summaryIdx >= 0) {
+          allHogs[summaryIdx].tokens = buckets.summary;
+          allHogs[summaryIdx].turn = turnNumber;
+        } else {
+          allHogs.push({
+            label: 'Compaction summary',
+            detail: 'Compacted conversation context summary',
+            tool: 'CHECKPOINT',
+            category: 'summary',
+            tokens: buckets.summary,
+            turn: turnNumber,
+          });
+        }
+      } else if (summaryIdx >= 0) {
+        allHogs.splice(summaryIdx, 1);
+      }
+      pendingCheckpoint = null;
+    } else if (prevTurnIdx === -1) {
       buckets.userMessages = Math.min(ctx, est.userMessages);
       buckets.systemPrompt = Math.max(0, ctx - buckets.userMessages);
     } else if (delta >= 0) {
@@ -519,10 +632,10 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
       compacted = sameModel || ctx < prevCtx * 0.7;
       buckets.systemPrompt = Math.min(buckets.systemPrompt, ctx);
       const rem = Math.max(0, ctx - buckets.systemPrompt);
-      const priorNonSys = DYNAMIC_KEYS.reduce((acc, k) => acc + buckets[k], 0);
-      const nextDynamic = allocateProportionally(rem, buckets, 'thinking');
-      for (const k of DYNAMIC_KEYS) {
-        buckets[k] = nextDynamic[k];
+      const priorNonSys = SCALABLE_KEYS.reduce((acc, k) => acc + buckets[k], 0);
+      const nextScaled = allocateProportionally(rem, buckets, 'thinking', SCALABLE_KEYS);
+      for (const k of SCALABLE_KEYS) {
+        buckets[k] = nextScaled[k];
       }
       if (compacted && priorNonSys > 0) {
         const ratio = rem / priorNonSys;
@@ -534,6 +647,25 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
 
     const turnModel = step.model || rawModel;
     const turnModelName = formatModelName(turnModel);
+    if (turnModelName) {
+      const turnTs = step.created_at ? Date.parse(step.created_at) : NaN;
+      const turnMs = Number.isFinite(turnTs) ? turnTs : fallbackMtimeMs || 0;
+      const prevEntry = modelCaches.get(turnModelName);
+      modelCaches.set(turnModelName, {
+        model: turnModel,
+        modelName: turnModelName,
+        cachedPrefix: cacheRead,
+        newInput,
+        contextTokens: ctx,
+        cacheRate: ctx > 0 ? cacheRead / ctx : 0,
+        lastOutput: output,
+        totalOutput: (prevEntry?.totalOutput || 0) + output,
+        turnCount: (prevEntry?.turnCount || 0) + 1,
+        lastTurnAt: step.created_at || null,
+        lastTurnMs: turnMs,
+        compacted: false,
+      });
+    }
 
     turns.push({
       turn: turnNumber,
@@ -568,6 +700,28 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     prevTurnIdx = i;
   }
 
+  const realTurnCount = turns.length;
+  const compactedPending = Boolean(pendingCheckpoint);
+  if (pendingCheckpoint) {
+    const compactedCtx = buckets.systemPrompt + buckets.summary;
+    turns.push({
+      turn: turns.length + 1,
+      stepIndex: pendingCheckpoint.stepIndex,
+      createdAt: pendingCheckpoint.createdAt,
+      model: '',
+      modelName: '',
+      contextTokens: compactedCtx,
+      cacheReadTokens: 0,
+      newInputTokens: compactedCtx,
+      outputTokens: pendingCheckpoint.summaryTokens,
+      deltaTokens: compactedCtx - pendingCheckpoint.preCompactCtx,
+      cacheRate: 0,
+      toolCount: 0,
+      compacted: true,
+      isCheckpoint: true,
+    });
+  }
+
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
   const currentContext = lastTurn ? lastTurn.contextTokens : 0;
   const plannerModelName = formatModelName(plannerModel);
@@ -589,6 +743,21 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     .sort((a, b) => b.tokens - a.tokens)
     .slice(0, 8);
 
+  const cacheModels = [];
+  const seenCacheModels = new Set();
+  const pushCacheModel = (name) => {
+    if (!name || seenCacheModels.has(name)) return;
+    const entry = modelCaches.get(name);
+    if (!entry) return;
+    seenCacheModels.add(name);
+    cacheModels.push(entry);
+  };
+  pushCacheModel(plannerModelName);
+  pushCacheModel(executorModelName);
+  for (const name of modelCaches.keys()) {
+    pushCacheModel(name);
+  }
+
   return {
     hasData: turns.length > 0,
     rawModel,
@@ -597,6 +766,7 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     executorModelName,
     modelContextLimit,
     currentContext,
+    compactedPending,
     breakdown: { ...buckets },
     cache: {
       cachedPrefix: lastTurn ? lastTurn.cacheReadTokens : 0,
@@ -608,9 +778,11 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
       transcriptBytes: fileSizeBytes,
       lastTurnAt,
       lastTurnMs,
+      compacted: compactedPending,
+      models: cacheModels,
     },
     topHogs,
-    turnCount: turns.length,
+    turnCount: realTurnCount,
     turns,
   };
 }
@@ -627,7 +799,7 @@ export function readContextSnapshot(conversationId, { etag = '', appDataDirs } =
   }
 
   const { path, stat } = found;
-  const key = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  const key = `v${PARSER_VERSION}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
   if (etag && etag === key) {
     return { conversationId, unchanged: true, etag: key };
   }
