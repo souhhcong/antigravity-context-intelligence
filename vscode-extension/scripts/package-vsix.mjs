@@ -96,7 +96,7 @@ try {
   writeFileSync(join(stageDir, 'extension.vsixmanifest'), vsixManifest);
 
   rmSync(outPath, { force: true });
-  execFileSync('zip', ['-rq', outPath, '[Content_Types].xml', 'extension.vsixmanifest', 'extension'], {
+  execFileSync('zip', ['-rqXD', outPath, '[Content_Types].xml', 'extension.vsixmanifest', 'extension'], {
     cwd: stageDir,
     stdio: 'inherit',
   });
