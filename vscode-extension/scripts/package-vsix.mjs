@@ -47,6 +47,7 @@ const vsixManifest = `<?xml version="1.0" encoding="utf-8"?>
     <Description xml:space="preserve">${escXml(pkg.description)}</Description>
     <Tags>${escXml((pkg.keywords || []).join(','))}</Tags>
     <Categories>${escXml((pkg.categories || []).join(','))}</Categories>
+    <GalleryFlags>${pkg.preview ? 'Public Preview' : 'Public'}</GalleryFlags>
     <License>extension/LICENSE.txt</License>
     ${pkg.icon ? `<Icon>extension/${escXml(pkg.icon)}</Icon>
     ` : ''}<Properties>

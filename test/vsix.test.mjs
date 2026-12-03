@@ -50,6 +50,9 @@ test('packaged .vsix meets Open VSX and VS Code Marketplace requirements', () =>
     assert.ok(byName.has(ref), `manifest references ${ref}, which is not in the package`);
   }
 
+  // Without GalleryFlags=Public the VS Code Marketplace lists the extension as private.
+  assert.match(xml, /<GalleryFlags>Public( Preview)?<\/GalleryFlags>/, 'manifest marks the extension Public');
+
   // Identity matches package.json.
   assert.match(xml, new RegExp(`Id="${pkg.name}" Version="${pkg.version.replace(/\./g, '\\.')}" Publisher="${pkg.publisher}"`));
   assert.ok(byName.has(`extension/${pkg.main.replace(/^\.\//, '')}`), 'main entry point missing');
