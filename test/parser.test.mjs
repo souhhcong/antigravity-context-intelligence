@@ -118,3 +118,40 @@ test('parseTranscript preserves exact sum on multi-turn growth and compaction', 
     assert.ok(v >= 0);
   }
 });
+
+test('parseTranscript does not flag minor cross-model drop as compaction', () => {
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 41000,
+        cache_read_tokens: 102000,
+        output_tokens: 300,
+        tool_calls: [{ name: 'exit_plan_mode' }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 112000,
+        cache_read_tokens: 18000,
+        output_tokens: 200,
+      }),
+    ].join('\n'),
+    1024,
+  );
+
+  assert.equal(res.turnCount, 2);
+  assert.equal(res.turns[1].compacted, false);
+  assert.equal(res.currentContext, 130000);
+  assert.equal(
+    res.breakdown.toolResults +
+      res.breakdown.systemAndTools +
+      res.breakdown.modelAndThinking +
+      res.breakdown.userMessages,
+    130000,
+  );
+});

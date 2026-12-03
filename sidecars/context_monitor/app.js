@@ -15,6 +15,7 @@
     limitSetting: loadLimitSetting(),
     hoverTurnIdx: null,
     chartPoints: [],
+    chartWidth: 320,
     pollTimer: null,
   };
 
@@ -157,7 +158,7 @@
 
   function renderChart(snap) {
     const turns = snap?.turns || [];
-    const limit = resolveLimit(snap);
+    const chartEl = $('history-chart');
     const areaEl = $('chart-area');
     const lineEl = $('chart-line');
     const dotsEl = $('chart-dots');
@@ -175,18 +176,31 @@
       return;
     }
 
-    const W = 360;
-    const H = 72;
-    const padX = 8;
+    const W = Math.max(180, Math.round(chartEl.clientWidth || state.chartWidth || 320));
+    const H = 88;
+    state.chartWidth = W;
+    chartEl.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    crosshair.setAttribute('y2', String(H - 6));
+
+    const padX = 6;
     const padTop = 8;
     const padBottom = 6;
     const usableW = W - padX * 2;
     const usableH = H - padTop - padBottom;
-    const maxY = Math.max(limit, snap?.cache?.peakContext || 1, 1);
+
+    let maxVal = 1;
+    let minVal = Infinity;
+    for (const t of turns) {
+      if (t.contextTokens > maxVal) maxVal = t.contextTokens;
+      if (t.contextTokens < minVal) minVal = t.contextTokens;
+    }
+    const yTop = maxVal * 1.08;
+    const yBottom = turns.length > 1 && minVal > maxVal * 0.7 ? Math.max(0, minVal * 0.85) : 0;
+    const span = Math.max(yTop - yBottom, 1);
 
     const pts = turns.map((t, i) => {
       const x = turns.length === 1 ? padX + usableW : padX + (i / (turns.length - 1)) * usableW;
-      const ratio = Math.min(1, Math.max(0, t.contextTokens / maxY));
+      const ratio = Math.min(1, Math.max(0, (t.contextTokens - yBottom) / span));
       const y = padTop + (1 - ratio) * usableH;
       return { x: Number(x.toFixed(2)), y: Number(y.toFixed(2)), idx: i };
     });
@@ -202,15 +216,14 @@
     lineEl.setAttribute('d', pts.length === 1 ? `M${padX} ${pts[0].y} L${pts[0].x} ${pts[0].y}` : lineCmds);
     areaEl.setAttribute('d', areaCmds);
 
-    const showAllDots = pts.length <= 45;
+    const dotR = pts.length <= 24 ? 2.4 : pts.length <= 45 ? 1.9 : 1.5;
     for (let i = 0; i < pts.length; i++) {
-      if (!showAllDots && i !== pts.length - 1 && i !== state.hoverTurnIdx) continue;
       const p = pts[i];
       const c = document.createElementNS(SVG_NS, 'circle');
       c.setAttribute('class', 'chart-dot');
       c.setAttribute('cx', String(p.x));
       c.setAttribute('cy', String(p.y));
-      c.setAttribute('r', '1.8');
+      c.setAttribute('r', String(dotR));
       dotsEl.appendChild(c);
     }
 
@@ -218,6 +231,7 @@
     const fp = pts[focusIdx];
     activeDot.setAttribute('cx', String(fp.x));
     activeDot.setAttribute('cy', String(fp.y));
+    activeDot.setAttribute('r', '4');
     activeDot.classList.remove('hidden');
 
     if (state.hoverTurnIdx != null && pts[state.hoverTurnIdx]) {
@@ -388,14 +402,22 @@
     }
   });
 
-  // Interactive sparkline hover
+  // Interactive sparkline hover & responsive resize
   const chart = $('history-chart');
+  const chartWrap = chart.parentElement;
+  if (typeof ResizeObserver !== 'undefined' && chartWrap) {
+    new ResizeObserver(() => {
+      if (!state.snapshot) return;
+      const w = Math.max(180, Math.round(chart.clientWidth || 0));
+      if (w && w !== state.chartWidth) renderChart(state.snapshot);
+    }).observe(chartWrap);
+  }
   chart.addEventListener('pointermove', (e) => {
     const pts = state.chartPoints;
     if (!pts.length || !state.snapshot) return;
     const rect = chart.getBoundingClientRect();
     if (!rect.width) return;
-    const relX = ((e.clientX - rect.left) / rect.width) * 360;
+    const relX = ((e.clientX - rect.left) / rect.width) * state.chartWidth;
     let bestIdx = 0;
     let bestDist = Infinity;
     for (let i = 0; i < pts.length; i++) {

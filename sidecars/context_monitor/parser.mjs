@@ -141,6 +141,7 @@ export function parseTranscript(text, fileSizeBytes = 0) {
 
   let prevCtx = 0;
   let prevOutput = 0;
+  let prevModel = '';
   let prevTurnIdx = -1;
   let totalOutput = 0;
   let peakContext = 0;
@@ -224,7 +225,8 @@ export function parseTranscript(text, fileSizeBytes = 0) {
         }
       }
     } else {
-      compacted = true;
+      const sameModel = !prevModel || (step.model || rawModel) === prevModel;
+      compacted = sameModel || ctx < prevCtx * 0.7;
       systemTokens = Math.min(systemTokens, ctx);
       const rem = Math.max(0, ctx - systemTokens);
       const priorNonSys = toolTokens + userTokens + modelTokens;
@@ -274,6 +276,7 @@ export function parseTranscript(text, fileSizeBytes = 0) {
 
     prevCtx = ctx;
     prevOutput = output;
+    prevModel = turnModel || prevModel;
     prevTurnIdx = i;
   }
 
