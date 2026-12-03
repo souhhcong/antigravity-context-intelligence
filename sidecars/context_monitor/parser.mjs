@@ -15,8 +15,6 @@ const FILE_READ_TOOLS = new Set([
   'list_dir',
   'find_by_name',
   'grep_search',
-  'read_resource',
-  'list_resources',
 ]);
 
 const SHELL_TOOLS = new Set([
@@ -27,6 +25,12 @@ const SHELL_TOOLS = new Set([
   'manage_task',
 ]);
 
+const WEB_TOOLS = new Set([
+  'search_web',
+  'read_url_content',
+  'browser',
+]);
+
 const EDIT_TOOLS = new Set([
   'write_file',
   'edit_file',
@@ -35,11 +39,13 @@ const EDIT_TOOLS = new Set([
 ]);
 
 const DYNAMIC_KEYS = [
-  'fileReads',
-  'shellCommands',
-  'webAndMcp',
-  'thinkingAndPlans',
-  'modelAndEdits',
+  'files',
+  'skills',
+  'terminal',
+  'web',
+  'mcpTools',
+  'thinking',
+  'assistant',
   'userMessages',
 ];
 
@@ -174,12 +180,21 @@ export function unquoteArg(val) {
 }
 
 /**
- * Classify a tool name into one of the three tool-result context buckets.
+ * Classify a tool name and its arguments into one of the clean tool-result buckets.
  */
-export function classifyTool(toolName) {
-  if (FILE_READ_TOOLS.has(toolName)) return 'fileReads';
-  if (SHELL_TOOLS.has(toolName)) return 'shellCommands';
-  return 'webAndMcp';
+export function classifyTool(toolName, args = {}) {
+  if (FILE_READ_TOOLS.has(toolName)) {
+    const rawPath = unquoteArg(
+      args?.Path || args?.AbsolutePath || args?.File || args?.TargetFile || args?.DirectoryPath || args?.SearchPath,
+    );
+    if (/\/skills\//i.test(rawPath) || /\\skills\\/i.test(rawPath) || /SKILL\.md$/i.test(rawPath)) {
+      return 'skills';
+    }
+    return 'files';
+  }
+  if (SHELL_TOOLS.has(toolName)) return 'terminal';
+  if (WEB_TOOLS.has(toolName)) return 'web';
+  return 'mcpTools';
 }
 
 function truncateText(str, maxLen = 36) {
@@ -200,7 +215,13 @@ export function describeToolCall(tc) {
       args.Path || args.AbsolutePath || args.File || args.TargetFile || args.DirectoryPath || args.SearchPath,
     );
     if (rawPath) {
-      const base = basename(rawPath) || rawPath;
+      let base = basename(rawPath) || rawPath;
+      if (/^skill\.md$/i.test(base)) {
+        const parent = basename(dirname(rawPath));
+        if (parent && parent !== '.' && parent !== '/') {
+          base = `${parent}/${base}`;
+        }
+      }
       const start = unquoteArg(args.StartLine);
       const end = unquoteArg(args.EndLine);
       const range = start && end ? `:${start}-${end}` : start ? `:${start}` : '';
@@ -210,8 +231,6 @@ export function describeToolCall(tc) {
     if (query) {
       return { label: `${tool}: ${truncateText(query, 28)}`, detail: query, tool };
     }
-    const uri = unquoteArg(args.Uri);
-    if (uri) return { label: truncateText(uri, 34), detail: uri, tool };
     return { label: tool, detail: tool, tool };
   }
 
@@ -252,6 +271,11 @@ export function describeToolCall(tc) {
     const fn = unquoteArg(args.ToolName);
     const combined = srv && fn ? `${srv}/${fn}` : fn || srv || 'MCP call';
     return { label: truncateText(combined, 38), detail: combined, tool };
+  }
+
+  if (tool === 'read_resource' || tool === 'list_resources') {
+    const uri = unquoteArg(args.Uri || args.ServerName);
+    return { label: uri ? truncateText(uri, 34) : tool, detail: uri || tool, tool };
   }
 
   if (tool === 'exit_plan_mode') {
@@ -311,12 +335,14 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
   }
 
   const buckets = {
-    fileReads: 0,
-    shellCommands: 0,
-    webAndMcp: 0,
-    systemAndTools: 0,
-    thinkingAndPlans: 0,
-    modelAndEdits: 0,
+    files: 0,
+    skills: 0,
+    terminal: 0,
+    web: 0,
+    mcpTools: 0,
+    systemPrompt: 0,
+    thinking: 0,
+    assistant: 0,
     userMessages: 0,
   };
 
@@ -370,11 +396,13 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
 
     const between = steps.slice(prevTurnIdx + 1, i);
     const est = {
-      fileReads: 0,
-      shellCommands: 0,
-      webAndMcp: 0,
-      thinkingAndPlans: 0,
-      modelAndEdits: 0,
+      files: 0,
+      skills: 0,
+      terminal: 0,
+      web: 0,
+      mcpTools: 0,
+      thinking: 0,
+      assistant: 0,
       userMessages: 0,
     };
     const pendingHogs = [];
@@ -391,7 +419,7 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
         const tc = prevToolCalls[toolResultIdx];
         toolResultIdx += 1;
         toolCount += 1;
-        const cat = classifyTool(tc?.name);
+        const cat = classifyTool(tc?.name, tc?.args);
         const estTok = Math.ceil(contentLen / 3.2);
         est[cat] += estTok;
         if (estTok >= 40) {
@@ -411,7 +439,7 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     if (prevStep) {
       const rawThinkingLen = typeof prevStep.thinking === 'string' ? prevStep.thinking.length : 0;
       const contentLen = typeof prevStep.content === 'string' ? prevStep.content.length : 0;
-      let editsChars = 0;
+      let assistantCallChars = 0;
       let planChars = 0;
 
       for (const tc of prevToolCalls) {
@@ -429,13 +457,13 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
               label: 'Execution plan',
               detail: 'exit_plan_mode plan',
               tool: 'exit_plan_mode',
-              category: 'thinkingAndPlans',
+              category: 'thinking',
               estTokens: planEst,
               turn: turnNumber,
             });
           }
         } else {
-          editsChars += tcLen;
+          assistantCallChars += tcLen;
           if (EDIT_TOOLS.has(tc?.name)) {
             const editEst = Math.ceil(tcLen / 3.5);
             if (editEst >= 50) {
@@ -444,7 +472,7 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
                 label: desc.label,
                 detail: desc.detail,
                 tool: desc.tool,
-                category: 'modelAndEdits',
+                category: 'assistant',
                 estTokens: editEst,
                 turn: turnNumber,
               });
@@ -453,11 +481,11 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
         }
       }
 
-      const estEdits = Math.ceil((contentLen + editsChars) / 3.5);
+      const estAssistant = Math.ceil((contentLen + assistantCallChars) / 3.5);
       const estThinkingRaw = Math.ceil((rawThinkingLen + planChars) / 3.5);
-      const unprintedGap = Math.max(0, prevOutput - estEdits - estThinkingRaw);
-      est.modelAndEdits = estEdits;
-      est.thinkingAndPlans = estThinkingRaw + unprintedGap;
+      const unprintedGap = Math.max(0, prevOutput - estAssistant - estThinkingRaw);
+      est.assistant = estAssistant;
+      est.thinking = estThinkingRaw + unprintedGap;
     }
 
     let compacted = false;
@@ -465,10 +493,10 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
 
     if (prevTurnIdx === -1) {
       buckets.userMessages = Math.min(ctx, est.userMessages);
-      buckets.systemAndTools = Math.max(0, ctx - buckets.userMessages);
+      buckets.systemPrompt = Math.max(0, ctx - buckets.userMessages);
     } else if (delta >= 0) {
       const totalEst = DYNAMIC_KEYS.reduce((acc, k) => acc + est[k], 0);
-      const additions = allocateProportionally(delta, est, 'thinkingAndPlans');
+      const additions = allocateProportionally(delta, est, 'thinking');
       for (const k of DYNAMIC_KEYS) {
         buckets[k] += additions[k];
       }
@@ -489,10 +517,10 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     } else {
       const sameModel = !prevModel || (step.model || rawModel) === prevModel;
       compacted = sameModel || ctx < prevCtx * 0.7;
-      buckets.systemAndTools = Math.min(buckets.systemAndTools, ctx);
-      const rem = Math.max(0, ctx - buckets.systemAndTools);
+      buckets.systemPrompt = Math.min(buckets.systemPrompt, ctx);
+      const rem = Math.max(0, ctx - buckets.systemPrompt);
       const priorNonSys = DYNAMIC_KEYS.reduce((acc, k) => acc + buckets[k], 0);
-      const nextDynamic = allocateProportionally(rem, buckets, 'thinkingAndPlans');
+      const nextDynamic = allocateProportionally(rem, buckets, 'thinking');
       for (const k of DYNAMIC_KEYS) {
         buckets[k] = nextDynamic[k];
       }

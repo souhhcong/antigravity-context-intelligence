@@ -47,67 +47,10 @@
           </span>
         </div>
 
-        <div id="seg-bar" class="seg-bar" role="img" aria-label="Context token distribution">
-          <div class="seg seg-files" data-cat="files"></div>
-          <div class="seg seg-shell" data-cat="shell"></div>
-          <div class="seg seg-web" data-cat="web"></div>
-          <div class="seg seg-system" data-cat="system"></div>
-          <div class="seg seg-thinking" data-cat="thinking"></div>
-          <div class="seg seg-edits" data-cat="edits"></div>
-          <div class="seg seg-user" data-cat="user"></div>
-        </div>
+        <div id="seg-bar" class="seg-bar" role="img" aria-label="Context token distribution"></div>
       </section>
 
-      <section class="breakdown" aria-label="Token breakdown">
-        <div class="bd-row" data-cat="files">
-          <span class="swatch swatch-files"></span>
-          <span class="bd-label">Files &amp; reads</span>
-          <span id="val-files" class="bd-val num">0</span>
-          <span id="pct-files" class="bd-pct num">0.0%</span>
-        </div>
-        <div class="bd-row" data-cat="shell">
-          <span class="swatch swatch-shell"></span>
-          <span class="bd-label">Shell &amp; commands</span>
-          <span id="val-shell" class="bd-val num">0</span>
-          <span id="pct-shell" class="bd-pct num">0.0%</span>
-        </div>
-        <div class="bd-row" data-cat="web">
-          <span class="swatch swatch-web"></span>
-          <span class="bd-label">Web &amp; MCP</span>
-          <span id="val-web" class="bd-val num">0</span>
-          <span id="pct-web" class="bd-pct num">0.0%</span>
-        </div>
-        <div class="bd-row" data-cat="system">
-          <span class="swatch swatch-system"></span>
-          <span class="bd-label">System &amp; tools</span>
-          <span id="val-system" class="bd-val num">0</span>
-          <span id="pct-system" class="bd-pct num">0.0%</span>
-        </div>
-        <div class="bd-row" data-cat="thinking">
-          <span class="swatch swatch-thinking"></span>
-          <span class="bd-label">Thinking &amp; plans</span>
-          <span id="val-thinking" class="bd-val num">0</span>
-          <span id="pct-thinking" class="bd-pct num">0.0%</span>
-        </div>
-        <div class="bd-row" data-cat="edits">
-          <span class="swatch swatch-edits"></span>
-          <span class="bd-label">Model &amp; edits</span>
-          <span id="val-edits" class="bd-val num">0</span>
-          <span id="pct-edits" class="bd-pct num">0.0%</span>
-        </div>
-        <div class="bd-row" data-cat="user">
-          <span class="swatch swatch-user"></span>
-          <span class="bd-label">User messages</span>
-          <span id="val-user" class="bd-val num">0</span>
-          <span id="pct-user" class="bd-pct num">0.0%</span>
-        </div>
-        <div class="bd-row bd-row-free" data-cat="free">
-          <span class="swatch swatch-free"></span>
-          <span class="bd-label">Free space</span>
-          <span id="val-free" class="bd-val num">0</span>
-          <span id="pct-free" class="bd-pct num">0.0%</span>
-        </div>
-      </section>
+      <section id="breakdown" class="breakdown" aria-label="Token breakdown"></section>
 
       <section class="collapsible" data-section="cache">
         <button type="button" class="sec-toggle" aria-expanded="true" aria-controls="sec-cache-body">

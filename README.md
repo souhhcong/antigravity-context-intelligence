@@ -22,7 +22,7 @@
 ## Features
 
 - **Real-time Context Meter (0 Token Overhead)** — Reads Antigravity's local session transcript directly on disk instead of burning model turns.
-- **7-Category Breakdown** — Breaks down active context across **Files & reads**, **Shell & commands**, **Web & MCP**, **System & tools**, **Thinking & plans**, **Model & edits**, **User messages**, and **Free space** with linked hover highlighting.
+- **Clean Category Breakdown** — Automatically sorts active categories largest-first across **Assistant**, **Thinking**, **Files**, **Terminal**, **Skills**, **Web**, **MCP tools**, **System prompt**, **User messages**, and **Free space** with linked hover highlighting.
 - **Top Context Hogs** — Ranks the largest individual file reads, shell outputs, web searches, edits, and plans in the session so you can see exactly what inflated context.
 - **Live Prompt Cache TTL** — Tracks a live 5-minute countdown since the last model turn alongside prompt cache hit rate, cached prefix, new input, output totals, peak context, and transcript size.
 - **Orchestrator Model Tracking** — Automatically detects plan-execute sessions (e.g. `Gemini 4 Neon · Hydrogen`) and shows which model ran each individual turn.

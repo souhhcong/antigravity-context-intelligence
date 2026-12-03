@@ -7,25 +7,19 @@
   const AUTO_TIERS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
-  const CATEGORY_MAP = [
-    ['files', 'fileReads'],
-    ['shell', 'shellCommands'],
-    ['web', 'webAndMcp'],
-    ['system', 'systemAndTools'],
-    ['thinking', 'thinkingAndPlans'],
-    ['edits', 'modelAndEdits'],
-    ['user', 'userMessages'],
+  const CATEGORIES = [
+    { dataKey: 'files', cat: 'files', label: 'Files' },
+    { dataKey: 'skills', cat: 'skills', label: 'Skills' },
+    { dataKey: 'terminal', cat: 'terminal', label: 'Terminal' },
+    { dataKey: 'web', cat: 'web', label: 'Web' },
+    { dataKey: 'mcpTools', cat: 'mcp', label: 'MCP tools' },
+    { dataKey: 'systemPrompt', cat: 'system', label: 'System prompt' },
+    { dataKey: 'thinking', cat: 'thinking', label: 'Thinking' },
+    { dataKey: 'assistant', cat: 'assistant', label: 'Assistant' },
+    { dataKey: 'userMessages', cat: 'user', label: 'User messages' },
   ];
 
-  const CAT_SHORT = {
-    fileReads: 'files',
-    shellCommands: 'shell',
-    webAndMcp: 'web',
-    systemAndTools: 'system',
-    thinkingAndPlans: 'thinking',
-    modelAndEdits: 'edits',
-    userMessages: 'user',
-  };
+  const CAT_SHORT = Object.fromEntries(CATEGORIES.map((c) => [c.dataKey, c.cat]));
 
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
@@ -156,17 +150,86 @@
     }
   }
 
-  function setBarSegment(selector, tokens, limit) {
-    const el = document.querySelector(selector);
-    if (!el) return;
-    if (!tokens || tokens <= 0 || !limit || limit <= 0) {
-      el.style.width = '0%';
-      el.classList.add('hidden');
-      return;
+  function renderBreakdown(bd, limit, free) {
+    const segBar = $('seg-bar');
+    const breakdownEl = $('breakdown');
+    segBar.innerHTML = '';
+    breakdownEl.innerHTML = '';
+    delete segBar.dataset.hover;
+
+    const active = CATEGORIES
+      .map((meta) => ({ ...meta, tokens: bd[meta.dataKey] || 0 }))
+      .filter((item) => item.tokens > 0)
+      .sort((a, b) => b.tokens - a.tokens);
+
+    for (const item of active) {
+      const seg = document.createElement('div');
+      seg.className = 'seg';
+      seg.dataset.cat = item.cat;
+      const pct = limit > 0 ? Math.min(100, (item.tokens / limit) * 100) : 0;
+      seg.style.width = `${pct.toFixed(3)}%`;
+
+      const row = document.createElement('div');
+      row.className = 'bd-row';
+      row.dataset.cat = item.cat;
+
+      const swatch = document.createElement('span');
+      swatch.className = 'swatch';
+      swatch.dataset.cat = item.cat;
+
+      const label = document.createElement('span');
+      label.className = 'bd-label';
+      label.textContent = item.label;
+
+      const val = document.createElement('span');
+      val.className = 'bd-val num';
+      val.textContent = fmtTok(item.tokens);
+
+      const pctEl = document.createElement('span');
+      pctEl.className = 'bd-pct num';
+      pctEl.textContent = fmtPct(item.tokens, limit);
+
+      row.append(swatch, label, val, pctEl);
+
+      const onEnter = () => {
+        segBar.dataset.hover = item.cat;
+        row.classList.add('is-hover');
+      };
+      const onLeave = () => {
+        delete segBar.dataset.hover;
+        row.classList.remove('is-hover');
+      };
+      row.addEventListener('mouseenter', onEnter);
+      row.addEventListener('mouseleave', onLeave);
+      seg.addEventListener('mouseenter', onEnter);
+      seg.addEventListener('mouseleave', onLeave);
+
+      segBar.appendChild(seg);
+      breakdownEl.appendChild(row);
     }
-    el.classList.remove('hidden');
-    const pct = Math.min(100, (tokens / limit) * 100);
-    el.style.width = `${pct.toFixed(3)}%`;
+
+    const freeRow = document.createElement('div');
+    freeRow.className = 'bd-row bd-row-free';
+    freeRow.dataset.cat = 'free';
+
+    const freeSwatch = document.createElement('span');
+    freeSwatch.className = 'swatch';
+    freeSwatch.dataset.cat = 'free';
+
+    const freeLabel = document.createElement('span');
+    freeLabel.className = 'bd-label';
+    freeLabel.textContent = 'Free space';
+
+    const freeVal = document.createElement('span');
+    freeVal.className = 'bd-val num';
+    freeVal.textContent = fmtTok(free);
+
+    const freePct = document.createElement('span');
+    freePct.className = 'bd-pct num';
+    freePct.textContent = fmtPct(free, limit);
+
+    freeRow.append(freeSwatch, freeLabel, freeVal, freePct);
+    breakdownEl.appendChild(freeRow);
   }
 
   function renderCacheTTL(snap = state.snapshot) {
@@ -397,14 +460,7 @@
           : `Custom limit (${fmtLimit(limit)}) · Click to change`;
     updateLimitMenuUI(snap);
 
-    for (const [shortKey, dataKey] of CATEGORY_MAP) {
-      const val = bd[dataKey] || 0;
-      setBarSegment(`.seg-${shortKey}`, val, limit);
-      $(`val-${shortKey}`).textContent = fmtTok(val);
-      $(`pct-${shortKey}`).textContent = fmtPct(val, limit);
-    }
-    $('val-free').textContent = fmtTok(free);
-    $('pct-free').textContent = fmtPct(free, limit);
+    renderBreakdown(bd, limit, free);
 
     const cache = snap.cache || {};
     $('cache-rate').textContent = `${Math.round((cache.cacheRate || 0) * 100)}% cached`;
@@ -454,32 +510,6 @@
       await poll();
       schedulePoll();
     }, delay);
-  }
-
-  // Breakdown <-> segment bar linked hover
-  const segBar = $('seg-bar');
-  for (const row of document.querySelectorAll('.bd-row[data-cat]')) {
-    const cat = row.dataset.cat;
-    if (cat === 'free') continue;
-    row.addEventListener('mouseenter', () => {
-      segBar.dataset.hover = cat;
-      row.classList.add('is-hover');
-    });
-    row.addEventListener('mouseleave', () => {
-      delete segBar.dataset.hover;
-      row.classList.remove('is-hover');
-    });
-  }
-  for (const seg of document.querySelectorAll('.seg[data-cat]')) {
-    const cat = seg.dataset.cat;
-    seg.addEventListener('mouseenter', () => {
-      segBar.dataset.hover = cat;
-      document.querySelector(`.bd-row[data-cat="${cat}"]`)?.classList.add('is-hover');
-    });
-    seg.addEventListener('mouseleave', () => {
-      delete segBar.dataset.hover;
-      document.querySelector(`.bd-row[data-cat="${cat}"]`)?.classList.remove('is-hover');
-    });
   }
 
   // Collapsible sections

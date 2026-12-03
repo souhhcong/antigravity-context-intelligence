@@ -14,11 +14,13 @@
   --cm-mono: var(--editor-font-family, "Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace);
 
   --c-files: #3b82f6;
-  --c-shell: #0891b2;
-  --c-web: #9333ea;
+  --c-skills: #7c3aed;
+  --c-terminal: #0891b2;
+  --c-web: #0d9488;
+  --c-mcp: #9333ea;
   --c-system: #16a34a;
   --c-thinking: #ea580c;
-  --c-edits: #db2777;
+  --c-assistant: #db2777;
   --c-user: #ca8a04;
   --c-free: var(--secondary, #e6e7e9);
   --c-ttl-warm: #16a34a;
@@ -37,11 +39,13 @@
   --cm-hover: color-mix(in srgb, var(--cm-fg) 6%, transparent);
 
   --c-files: #4c8bf5;
-  --c-shell: #06b6d4;
-  --c-web: #a855f7;
+  --c-skills: #8b5cf6;
+  --c-terminal: #06b6d4;
+  --c-web: #14b8a6;
+  --c-mcp: #a855f7;
   --c-system: #22c55e;
   --c-thinking: #f97316;
-  --c-edits: #ec4899;
+  --c-assistant: #ec4899;
   --c-user: #facc15;
   --c-free: var(--secondary, #3f3f46);
   --c-ttl-warm: #22c55e;
@@ -271,25 +275,29 @@ html, body {
   transition: width 180ms ease, opacity 120ms ease, filter 120ms ease;
 }
 
-.seg-files { background: var(--c-files); }
-.seg-shell { background: var(--c-shell); }
-.seg-web { background: var(--c-web); }
-.seg-system { background: var(--c-system); }
-.seg-thinking { background: var(--c-thinking); }
-.seg-edits { background: var(--c-edits); }
-.seg-user { background: var(--c-user); }
+.seg[data-cat="files"] { background: var(--c-files); }
+.seg[data-cat="skills"] { background: var(--c-skills); }
+.seg[data-cat="terminal"] { background: var(--c-terminal); }
+.seg[data-cat="web"] { background: var(--c-web); }
+.seg[data-cat="mcp"] { background: var(--c-mcp); }
+.seg[data-cat="system"] { background: var(--c-system); }
+.seg[data-cat="thinking"] { background: var(--c-thinking); }
+.seg[data-cat="assistant"] { background: var(--c-assistant); }
+.seg[data-cat="user"] { background: var(--c-user); }
 
 .seg-bar[data-hover] .seg {
   opacity: 0.35;
 }
 
-.seg-bar[data-hover="files"] .seg-files,
-.seg-bar[data-hover="shell"] .seg-shell,
-.seg-bar[data-hover="web"] .seg-web,
-.seg-bar[data-hover="system"] .seg-system,
-.seg-bar[data-hover="thinking"] .seg-thinking,
-.seg-bar[data-hover="edits"] .seg-edits,
-.seg-bar[data-hover="user"] .seg-user {
+.seg-bar[data-hover="files"] .seg[data-cat="files"],
+.seg-bar[data-hover="skills"] .seg[data-cat="skills"],
+.seg-bar[data-hover="terminal"] .seg[data-cat="terminal"],
+.seg-bar[data-hover="web"] .seg[data-cat="web"],
+.seg-bar[data-hover="mcp"] .seg[data-cat="mcp"],
+.seg-bar[data-hover="system"] .seg[data-cat="system"],
+.seg-bar[data-hover="thinking"] .seg[data-cat="thinking"],
+.seg-bar[data-hover="assistant"] .seg[data-cat="assistant"],
+.seg-bar[data-hover="user"] .seg[data-cat="user"] {
   opacity: 1;
   filter: brightness(1.12);
 }
@@ -328,14 +336,16 @@ html, body {
   display: inline-block;
 }
 
-.swatch-files { background: var(--c-files); }
-.swatch-shell { background: var(--c-shell); }
-.swatch-web { background: var(--c-web); }
-.swatch-system { background: var(--c-system); }
-.swatch-thinking { background: var(--c-thinking); }
-.swatch-edits { background: var(--c-edits); }
-.swatch-user { background: var(--c-user); }
-.swatch-free { background: var(--c-free); }
+.swatch[data-cat="files"] { background: var(--c-files); }
+.swatch[data-cat="skills"] { background: var(--c-skills); }
+.swatch[data-cat="terminal"] { background: var(--c-terminal); }
+.swatch[data-cat="web"] { background: var(--c-web); }
+.swatch[data-cat="mcp"] { background: var(--c-mcp); }
+.swatch[data-cat="system"] { background: var(--c-system); }
+.swatch[data-cat="thinking"] { background: var(--c-thinking); }
+.swatch[data-cat="assistant"] { background: var(--c-assistant); }
+.swatch[data-cat="user"] { background: var(--c-user); }
+.swatch[data-cat="free"] { background: var(--c-free); }
 
 .bd-label {
   color: var(--cm-fg-2);
@@ -484,11 +494,13 @@ html, body {
 }
 
 .hog-dot[data-cat="files"] { background: var(--c-files); }
-.hog-dot[data-cat="shell"] { background: var(--c-shell); }
+.hog-dot[data-cat="skills"] { background: var(--c-skills); }
+.hog-dot[data-cat="terminal"] { background: var(--c-terminal); }
 .hog-dot[data-cat="web"] { background: var(--c-web); }
+.hog-dot[data-cat="mcp"] { background: var(--c-mcp); }
 .hog-dot[data-cat="system"] { background: var(--c-system); }
 .hog-dot[data-cat="thinking"] { background: var(--c-thinking); }
-.hog-dot[data-cat="edits"] { background: var(--c-edits); }
+.hog-dot[data-cat="assistant"] { background: var(--c-assistant); }
 .hog-dot[data-cat="user"] { background: var(--c-user); }
 
 .hog-label {

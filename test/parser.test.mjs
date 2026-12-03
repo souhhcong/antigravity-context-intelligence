@@ -12,12 +12,14 @@ import {
 
 function sumBreakdown(bd) {
   return (
-    bd.fileReads +
-    bd.shellCommands +
-    bd.webAndMcp +
-    bd.systemAndTools +
-    bd.thinkingAndPlans +
-    bd.modelAndEdits +
+    bd.files +
+    bd.skills +
+    bd.terminal +
+    bd.web +
+    bd.mcpTools +
+    bd.systemPrompt +
+    bd.thinking +
+    bd.assistant +
     bd.userMessages
   );
 }
@@ -46,14 +48,20 @@ test('formatHeaderModelName handles single-model and orchestrator pairs', () => 
   );
 });
 
-test('unquoteArg, classifyTool, and describeToolCall handle transcript args', () => {
+test('unquoteArg, classifyTool, and describeToolCall handle transcript args and skills', () => {
   assert.equal(unquoteArg('"/tmp/foo/bar.mjs"'), '/tmp/foo/bar.mjs');
   assert.equal(unquoteArg('/tmp/foo/bar.mjs'), '/tmp/foo/bar.mjs');
 
-  assert.equal(classifyTool('read_file'), 'fileReads');
-  assert.equal(classifyTool('run_command'), 'shellCommands');
-  assert.equal(classifyTool('search_web'), 'webAndMcp');
-  assert.equal(classifyTool('call_mcp_tool'), 'webAndMcp');
+  assert.equal(classifyTool('read_file', { Path: '/src/app.js' }), 'files');
+  assert.equal(
+    classifyTool('read_file', { Path: '"/Users/dev/.gemini/antigravity/builtin/skills/plugin/SKILL.md"' }),
+    'skills',
+  );
+  assert.equal(classifyTool('run_command', {}), 'terminal');
+  assert.equal(classifyTool('search_web', {}), 'web');
+  assert.equal(classifyTool('read_url_content', {}), 'web');
+  assert.equal(classifyTool('call_mcp_tool', {}), 'mcpTools');
+  assert.equal(classifyTool('read_resource', {}), 'mcpTools');
 
   const readDesc = describeToolCall({
     name: 'read_file',
@@ -61,6 +69,12 @@ test('unquoteArg, classifyTool, and describeToolCall handle transcript args', ()
   });
   assert.equal(readDesc.label, 'parser.mjs:10-80');
   assert.equal(readDesc.detail, '/Users/dev/app/parser.mjs');
+
+  const skillDesc = describeToolCall({
+    name: 'read_file',
+    args: { Path: '"/Users/dev/.gemini/antigravity/builtin/skills/plugin/SKILL.md"' },
+  });
+  assert.equal(skillDesc.label, 'plugin/SKILL.md');
 
   const cmdDesc = describeToolCall({
     name: 'run_command',
@@ -104,7 +118,7 @@ test('parseTranscript handles single turn with torn trailing line', () => {
   assert.equal(sumBreakdown(res.breakdown), res.currentContext);
 });
 
-test('parseTranscript pairs tool calls into 7 categories, ranks topHogs, and preserves sum on compaction', () => {
+test('parseTranscript pairs tool calls into 9 categories, ranks topHogs, and preserves sum on compaction', () => {
   const res = parseTranscript(
     [
       JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' }),
@@ -119,16 +133,20 @@ test('parseTranscript pairs tool calls into 7 categories, ranks topHogs, and pre
         thinking: 'p'.repeat(1400),
         tool_calls: [
           { name: 'read_file', args: { Path: '"/src/huge_file.ts"' } },
+          { name: 'read_file', args: { Path: '"/skills/plugin/SKILL.md"' } },
           { name: 'run_command', args: { toolSummary: '"Run test suite"', CommandLine: '"npm test"' } },
           { name: 'search_web', args: { query: '"antigravity sidecar sdk"' } },
+          { name: 'call_mcp_tool', args: { ServerName: '"supabase_mcp"', ToolName: '"list_projects"' } },
           { name: 'exit_plan_mode', args: { plan: 'z'.repeat(1000) } },
         ],
       }),
       JSON.stringify({ step_index: 2, type: 'GENERIC', content: 'a'.repeat(32000) }),
-      JSON.stringify({ step_index: 3, type: 'GENERIC', content: 'b'.repeat(9600) }),
-      JSON.stringify({ step_index: 4, type: 'GENERIC', content: 'c'.repeat(3200) }),
+      JSON.stringify({ step_index: 3, type: 'GENERIC', content: 's'.repeat(16000) }),
+      JSON.stringify({ step_index: 4, type: 'GENERIC', content: 'b'.repeat(9600) }),
+      JSON.stringify({ step_index: 5, type: 'GENERIC', content: 'w'.repeat(4800) }),
+      JSON.stringify({ step_index: 6, type: 'GENERIC', content: 'm'.repeat(3200) }),
       JSON.stringify({
-        step_index: 5,
+        step_index: 7,
         type: 'PLANNER_RESPONSE',
         created_at: '2026-12-03T15:06:00Z',
         model: 'gemini-4-hydrogen-high',
@@ -137,7 +155,7 @@ test('parseTranscript pairs tool calls into 7 categories, ranks topHogs, and pre
         output_tokens: 400,
       }),
       JSON.stringify({
-        step_index: 6,
+        step_index: 8,
         type: 'PLANNER_RESPONSE',
         created_at: '2026-12-03T15:07:00Z',
         model: 'gemini-4-hydrogen-high',
@@ -158,16 +176,20 @@ test('parseTranscript pairs tool calls into 7 categories, ranks topHogs, and pre
   assert.equal(res.cache.peakContext, 100000);
   assert.equal(res.cache.lastTurnMs, Date.parse('2026-12-03T15:07:00Z'));
 
-  assert.ok(res.breakdown.fileReads > res.breakdown.shellCommands);
-  assert.ok(res.breakdown.shellCommands > res.breakdown.webAndMcp);
+  assert.ok(res.breakdown.files > res.breakdown.skills);
+  assert.ok(res.breakdown.skills > res.breakdown.terminal);
+  assert.ok(res.breakdown.terminal > res.breakdown.web);
+  assert.ok(res.breakdown.web > res.breakdown.mcpTools);
   assert.equal(sumBreakdown(res.breakdown), 25000);
   for (const v of Object.values(res.breakdown)) {
     assert.ok(v >= 0);
   }
 
-  assert.ok(res.topHogs.length >= 3);
+  assert.ok(res.topHogs.length >= 4);
   assert.equal(res.topHogs[0].label, 'huge_file.ts');
-  assert.equal(res.topHogs[0].category, 'fileReads');
+  assert.equal(res.topHogs[0].category, 'files');
+  assert.equal(res.topHogs[1].label, 'plugin/SKILL.md');
+  assert.equal(res.topHogs[1].category, 'skills');
   assert.ok(res.topHogs[0].tokens > res.topHogs[1].tokens);
 });
 
