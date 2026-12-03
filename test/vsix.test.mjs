@@ -1,0 +1,56 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { extname } from 'node:path';
+import { buildVsix, readZip } from './helpers/zip.mjs';
+
+// Builds the real .vsix and checks the things Open VSX and the VS Code
+// Marketplace have rejected before: zip extra fields, hidden files, and
+// manifest assets that are missing or have no content type.
+
+test('packaged .vsix meets Open VSX and VS Code Marketplace requirements', () => {
+  const { pkg, vsixPath } = buildVsix();
+  const entries = readZip(readFileSync(vsixPath));
+  const byName = new Map(entries.map((e) => [e.name, e]));
+
+  // Open VSX: "zip entries with potentially harmful extra fields".
+  for (const e of entries) {
+    assert.equal(e.centralExtraLen, 0, `${e.name} has a central-directory extra field`);
+    assert.equal(e.localExtraLen, 0, `${e.name} has a local extra field`);
+  }
+
+  // No directory entries, hidden files, or build-only files.
+  for (const e of entries) {
+    assert.ok(!e.name.endsWith('/'), `directory entry ${e.name}`);
+    assert.ok(!e.name.split('/').some((part) => part.startsWith('.')), `hidden file ${e.name}`);
+    assert.ok(!e.name.startsWith('extension/scripts/'), `build script ${e.name}`);
+    assert.ok(!e.name.endsWith('.vsix'), `nested package ${e.name}`);
+  }
+
+  // Every file needs a content type, or the Marketplace treats it as missing.
+  const types = byName.get('[Content_Types].xml');
+  assert.ok(types, '[Content_Types].xml missing');
+  const typed = new Set([...types.read().matchAll(/Extension="\.?([^"]*)"/g)].map((m) => m[1]));
+  for (const e of entries) {
+    if (e.name === '[Content_Types].xml') continue;
+    const ext = extname(e.name).slice(1);
+    assert.ok(ext && typed.has(ext), `${e.name} has no content type`);
+  }
+
+  // Every path the manifest points to must be in the package.
+  const manifest = byName.get('extension.vsixmanifest');
+  assert.ok(manifest, 'extension.vsixmanifest missing');
+  const xml = manifest.read();
+  const refs = [
+    ...[...xml.matchAll(/Path="([^"]+)"/g)].map((m) => m[1]),
+    ...[...xml.matchAll(/<(?:Icon|License)>([^<]+)</g)].map((m) => m[1]),
+  ];
+  assert.ok(refs.includes('extension/package.json'), 'manifest asset missing');
+  for (const ref of refs) {
+    assert.ok(byName.has(ref), `manifest references ${ref}, which is not in the package`);
+  }
+
+  // Identity matches package.json.
+  assert.match(xml, new RegExp(`Id="${pkg.name}" Version="${pkg.version.replace(/\./g, '\\.')}" Publisher="${pkg.publisher}"`));
+  assert.ok(byName.has(`extension/${pkg.main.replace(/^\.\//, '')}`), 'main entry point missing');
+});

@@ -2,6 +2,8 @@
 
 Live session context window breakdown, prompt cache hit rates & 5-minute TTLs, and turn history for **Google Antigravity** inside VS Code — using **0 extra LLM tokens** and **zero npm dependencies**.
 
+[![VS Code Marketplace](https://vsmarketplacebadges.dev/version-short/souhhcong.antigravity-context-monitor.svg?label=VS%20Code%20Marketplace&colorB=4c8bf5)](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor)
+[![VS Code Installs](https://vsmarketplacebadges.dev/installs-short/souhhcong.antigravity-context-monitor.svg?colorB=22c55e)](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor)
 [![Open VSX Version](https://img.shields.io/open-vsx/v/souhhcong/antigravity-context-monitor?label=Open%20VSX&color=4c8bf5)](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)
 [![Open VSX Downloads](https://img.shields.io/open-vsx/dt/souhhcong/antigravity-context-monitor?color=22c55e)](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)
 
@@ -15,21 +17,24 @@ Live session context window breakdown, prompt cache hit rates & 5-minute TTLs, a
 - **Activity Bar / Secondary Side Bar View** — Click the **Context Monitor** icon in the Activity Bar (or drag the view into your right Secondary Side Bar next to Antigravity).
 - **Status Bar Indicator** — Shows live usage (`24% · 235.6K/1M`) in the bottom status bar; click to jump directly to the monitor.
 - **Auto Session Tracking & Switcher** — Automatically follows the most recently active Antigravity conversation, or use the **Select Antigravity Session** (`$(list-selection)`) toolbar button to pin any conversation.
+- **Windows, macOS, Linux and WSL** — Reads sessions from `~/.gemini` (`%USERPROFILE%\.gemini` on Windows). When the extension runs inside WSL, it also finds the sessions Antigravity writes on the Windows side.
 - **Full Feature Parity** — Includes Overview / History tabs, 10-category breakdown, `Compact alert` threshold, per-model Cache TTLs, and separate per-model Turn history curves.
 
 ## Install
 
-**Antigravity IDE / VSCodium / other Open VSX editors:** open the Extensions view, search for **Antigravity Context & Cache Monitor**, and click Install. Or install from the command line:
+**VS Code:** open the Extensions view and search for **Antigravity Context & Cache Monitor**, or [install from the Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor):
+
+```bash
+code --install-extension souhhcong.antigravity-context-monitor
+```
+
+**Antigravity IDE / VSCodium / Cursor / other Open VSX editors:** search for the same name in the Extensions view, or [install from Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor):
 
 ```bash
 antigravity-ide --install-extension souhhcong.antigravity-context-monitor
 ```
 
-**VS Code:** download the `.vsix` from the [latest release](https://github.com/souhhcong/antigravity-context-monitor/releases/latest), then:
-
-```bash
-code --install-extension antigravity-context-monitor-<version>.vsix --force
-```
+**Offline:** each `.vsix` is also attached to the matching [GitHub release](https://github.com/souhhcong/antigravity-context-monitor/releases/latest); install it with `code --install-extension <file>.vsix`.
 
 ## Install Locally from Source
 
