@@ -1,0 +1,13 @@
+{
+  "name": "context-monitor",
+  "displayName": "Context Monitor",
+  "version": "1.0.0",
+  "description": "Live session context window monitor for Antigravity showing token breakdown, prompt cache hit rate, orchestrator models, and interactive turn history in the side pane.",
+  "author": {
+    "name": "souhhcong",
+    "url": "https://github.com/souhhcong"
+  },
+  "homepage": "https://github.com/souhhcong/antigravity-context-monitor",
+  "repository": "https://github.com/souhhcong/antigravity-context-monitor",
+  "logo": "assets/logo.svg"
+}
