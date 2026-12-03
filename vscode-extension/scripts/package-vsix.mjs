@@ -49,7 +49,7 @@ const vsixManifest = `<?xml version="1.0" encoding="utf-8"?>
     <Description xml:space="preserve">${escXml(pkg.description)}</Description>
     <Tags>${escXml((pkg.keywords || []).join(','))}</Tags>
     <Categories>${escXml((pkg.categories || []).join(','))}</Categories>
-    <License>extension/LICENSE</License>
+    <License>extension/LICENSE.txt</License>
     ${pkg.icon ? `<Icon>extension/${escXml(pkg.icon)}</Icon>
     ` : ''}<Properties>
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="${escXml(pkg.engines?.vscode || '^1.85.0')}" />
@@ -71,7 +71,7 @@ ${repoUrl ? `      <Property Id="Microsoft.VisualStudio.Services.Links.Source" V
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
     <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />
-    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE.txt" Addressable="true" />
 ${pkg.icon ? `    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/${escXml(pkg.icon)}" Addressable="true" />
 ` : ''}  </Assets>
 </PackageManifest>
@@ -90,7 +90,7 @@ try {
       return true;
     },
   });
-  cpSync(join(repoDir, 'LICENSE'), join(extStage, 'LICENSE'));
+  cpSync(join(repoDir, 'LICENSE'), join(extStage, 'LICENSE.txt'));
 
   writeFileSync(join(stageDir, '[Content_Types].xml'), contentTypesXml);
   writeFileSync(join(stageDir, 'extension.vsixmanifest'), vsixManifest);
