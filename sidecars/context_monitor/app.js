@@ -1,10 +1,31 @@
 (() => {
   const POLL_VISIBLE_MS = 1500;
   const POLL_HIDDEN_MS = 5000;
+  const CACHE_TTL_MS = 5 * 60 * 1000;
   const LIMIT_STORAGE_KEY = 'agy-ctx-limit';
   const LIMIT_PRESETS = [128_000, 200_000, 250_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
   const AUTO_TIERS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
   const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  const CATEGORY_MAP = [
+    ['files', 'fileReads'],
+    ['shell', 'shellCommands'],
+    ['web', 'webAndMcp'],
+    ['system', 'systemAndTools'],
+    ['thinking', 'thinkingAndPlans'],
+    ['edits', 'modelAndEdits'],
+    ['user', 'userMessages'],
+  ];
+
+  const CAT_SHORT = {
+    fileReads: 'files',
+    shellCommands: 'shell',
+    webAndMcp: 'web',
+    systemAndTools: 'system',
+    thinkingAndPlans: 'thinking',
+    modelAndEdits: 'edits',
+    userMessages: 'user',
+  };
 
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
@@ -148,12 +169,96 @@
     el.style.width = `${pct.toFixed(3)}%`;
   }
 
+  function renderCacheTTL(snap = state.snapshot) {
+    const dotEl = $('kv-ttl-dot');
+    const textEl = $('kv-ttl');
+    if (!dotEl || !textEl) return;
+
+    if (!snap || !snap.hasData) {
+      dotEl.className = 'ttl-dot';
+      textEl.textContent = '—';
+      return;
+    }
+
+    const cache = snap.cache || {};
+    if ((snap.turnCount || 0) <= 1 && (cache.cachedPrefix || 0) === 0) {
+      dotEl.className = 'ttl-dot warm';
+      textEl.textContent = 'Warming';
+      return;
+    }
+
+    const lastMs = Number(cache.lastTurnMs || 0);
+    if (!lastMs) {
+      dotEl.className = 'ttl-dot';
+      textEl.textContent = '—';
+      return;
+    }
+
+    const elapsedMs = Math.max(0, Date.now() - lastMs);
+    const remMs = CACHE_TTL_MS - elapsedMs;
+    if (remMs > 0) {
+      const totalSec = Math.ceil(remMs / 1000);
+      const mins = Math.floor(totalSec / 60);
+      const secs = String(totalSec % 60).padStart(2, '0');
+      dotEl.className = remMs > 60_000 ? 'ttl-dot warm' : 'ttl-dot expiring';
+      textEl.textContent = `~${mins}:${secs} left`;
+    } else {
+      const agoMin = Math.max(1, Math.floor(elapsedMs / 60_000));
+      dotEl.className = 'ttl-dot cold';
+      textEl.textContent = `Cold · ${agoMin}m ago`;
+    }
+  }
+
+  function renderHogs(snap) {
+    const listEl = $('hogs-list');
+    const metaEl = $('hogs-meta');
+    const hogs = Array.isArray(snap?.topHogs) ? snap.topHogs : [];
+    metaEl.textContent = String(hogs.length);
+    listEl.innerHTML = '';
+
+    if (!hogs.length) {
+      const empty = document.createElement('div');
+      empty.className = 'hog-empty';
+      empty.textContent = 'No large items yet';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const h of hogs) {
+      const row = document.createElement('div');
+      row.className = 'hog-row';
+      if (h.detail) row.title = `${h.detail} (Turn ${h.turn})`;
+
+      const dot = document.createElement('span');
+      dot.className = 'hog-dot';
+      dot.dataset.cat = CAT_SHORT[h.category] || 'files';
+
+      const label = document.createElement('span');
+      label.className = 'hog-label';
+      label.textContent = h.label || h.tool || 'Item';
+
+      const turn = document.createElement('span');
+      turn.className = 'hog-turn num';
+      turn.textContent = `T${h.turn}`;
+
+      const tok = document.createElement('span');
+      tok.className = 'hog-tokens num';
+      tok.textContent = fmtTok(h.tokens);
+
+      row.append(dot, label, turn, tok);
+      listEl.appendChild(row);
+    }
+  }
+
   function renderTurnDetail(snap) {
-    const el = $('turn-detail');
+    const box = $('turn-detail');
+    const primary = $('turn-detail-primary');
+    const secondary = $('turn-detail-secondary');
     const turns = snap?.turns || [];
     if (state.hoverTurnIdx == null || !turns[state.hoverTurnIdx]) {
-      el.textContent = 'Hover a turn for details';
-      el.classList.remove('active');
+      primary.textContent = 'Hover a turn for details';
+      secondary.textContent = '';
+      box.classList.remove('active');
       return;
     }
     const t = turns[state.hoverTurnIdx];
@@ -162,9 +267,9 @@
     const deltaPrefix = t.deltaTokens >= 0 ? '+' : '';
     const cachePct = Math.round((t.cacheRate || 0) * 100);
     const compactTag = t.compacted ? ' · compacted' : '';
-    const modelPart = t.modelName ? ` · ${t.modelName}` : '';
-    el.textContent = `Turn ${t.turn}${modelPart} · ${fmtTok(t.contextTokens)} (${pct}%) · ${deltaPrefix}${fmtTok(t.deltaTokens)} · ${cachePct}% cached · ${fmtTok(t.outputTokens)} out${compactTag}`;
-    el.classList.add('active');
+    primary.textContent = `Turn ${t.turn}${t.modelName ? ` · ${t.modelName}` : ''}`;
+    secondary.textContent = `${fmtTok(t.contextTokens)} (${pct}%) · ${deltaPrefix}${fmtTok(t.deltaTokens)} · ${cachePct}% cached · ${fmtTok(t.outputTokens)} out${compactTag}`;
+    box.classList.add('active');
   }
 
   function renderChart(snap) {
@@ -271,10 +376,6 @@
     const limit = resolveLimit(snap);
     const ctx = snap.currentContext || 0;
     const bd = snap.breakdown || {};
-    const tool = bd.toolResults || 0;
-    const sys = bd.systemAndTools || 0;
-    const model = bd.modelAndThinking || 0;
-    const user = bd.userMessages || 0;
     const free = Math.max(0, limit - ctx);
 
     modelEl.textContent = snap.modelName || snap.rawModel || '';
@@ -296,30 +397,26 @@
           : `Custom limit (${fmtLimit(limit)}) · Click to change`;
     updateLimitMenuUI(snap);
 
-    setBarSegment('.seg-tool', tool, limit);
-    setBarSegment('.seg-system', sys, limit);
-    setBarSegment('.seg-model', model, limit);
-    setBarSegment('.seg-user', user, limit);
-
-    $('val-tool').textContent = fmtTok(tool);
-    $('pct-tool').textContent = fmtPct(tool, limit);
-    $('val-system').textContent = fmtTok(sys);
-    $('pct-system').textContent = fmtPct(sys, limit);
-    $('val-model').textContent = fmtTok(model);
-    $('pct-model').textContent = fmtPct(model, limit);
-    $('val-user').textContent = fmtTok(user);
-    $('pct-user').textContent = fmtPct(user, limit);
+    for (const [shortKey, dataKey] of CATEGORY_MAP) {
+      const val = bd[dataKey] || 0;
+      setBarSegment(`.seg-${shortKey}`, val, limit);
+      $(`val-${shortKey}`).textContent = fmtTok(val);
+      $(`pct-${shortKey}`).textContent = fmtPct(val, limit);
+    }
     $('val-free').textContent = fmtTok(free);
     $('pct-free').textContent = fmtPct(free, limit);
 
     const cache = snap.cache || {};
     $('cache-rate').textContent = `${Math.round((cache.cacheRate || 0) * 100)}% cached`;
     $('kv-cached').textContent = fmtTok(cache.cachedPrefix);
+    renderCacheTTL(snap);
     $('kv-new').textContent = fmtTok(cache.newInput);
     $('kv-last-out').textContent = fmtTok(cache.lastOutput);
     $('kv-peak').textContent = `${fmtTok(cache.peakContext)} (${fmtPct(cache.peakContext, limit)})`;
     $('kv-total-out').textContent = fmtTok(cache.totalOutput);
     $('kv-transcript').textContent = fmtBytes(cache.transcriptBytes);
+
+    renderHogs(snap);
 
     $('turn-count').textContent = String(snap.turnCount || 0);
     if (state.hoverTurnIdx != null && state.hoverTurnIdx >= (snap.turns?.length || 0)) {
@@ -461,8 +558,17 @@
     }
   });
 
+  setInterval(() => {
+    if (!document.hidden && state.snapshot?.hasData) {
+      renderCacheTTL(state.snapshot);
+    }
+  }, 1000).unref?.();
+
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) poll();
+    if (!document.hidden) {
+      renderCacheTTL(state.snapshot);
+      poll();
+    }
     schedulePoll();
   });
 

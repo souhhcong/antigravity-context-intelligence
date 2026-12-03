@@ -22,9 +22,10 @@
 ## Features
 
 - **Real-time Context Meter (0 Token Overhead)** — Reads Antigravity's local session transcript directly on disk instead of burning model turns.
-- **Segmented Category Breakdown** — Breaks down active context across **Tool results**, **System & tools**, **Model & thinking**, **User messages**, and **Free space** with linked hover highlighting.
+- **7-Category Breakdown** — Breaks down active context across **Files & reads**, **Shell & commands**, **Web & MCP**, **System & tools**, **Thinking & plans**, **Model & edits**, **User messages**, and **Free space** with linked hover highlighting.
+- **Top Context Hogs** — Ranks the largest individual file reads, shell outputs, web searches, edits, and plans in the session so you can see exactly what inflated context.
+- **Live Prompt Cache TTL** — Tracks a live 5-minute countdown since the last model turn alongside prompt cache hit rate, cached prefix, new input, output totals, peak context, and transcript size.
 - **Orchestrator Model Tracking** — Automatically detects plan-execute sessions (e.g. `Gemini 4 Neon · Hydrogen`) and shows which model ran each individual turn.
-- **Cache & Turn Telemetry** — Displays prompt cache hit rate, cached prefix, new input, last output, peak context, total output, and transcript file size.
 - **Interactive Turn History Sparkline** — Hover any turn along the timeline to inspect its exact token count, delta, cache rate, output tokens, and compaction events.
 - **Configurable Context Ceiling** — Click the window limit (e.g. `1M`) to switch between **Auto** (model maximum) and fixed ceilings (`128K`, `200K`, `250K · Compact`, `256K`, `400K`, `512K`, `1M`, `2M`).
 - **Native Antigravity Theme** — Adapts seamlessly to Antigravity's light/dark theme tokens and typography (`Google Sans Flex`).

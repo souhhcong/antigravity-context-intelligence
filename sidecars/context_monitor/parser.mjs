@@ -7,6 +7,42 @@ export const ID_RE = /^[0-9a-f-]{8,}$/i;
 const snapshotCache = new Map();
 const MAX_CACHE_ENTRIES = 64;
 
+const FILE_READ_TOOLS = new Set([
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'list_dir',
+  'find_by_name',
+  'grep_search',
+  'read_resource',
+  'list_resources',
+]);
+
+const SHELL_TOOLS = new Set([
+  'run_command',
+  'command_status',
+  'send_command_input',
+  'read_terminal',
+  'manage_task',
+]);
+
+const EDIT_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+
+const DYNAMIC_KEYS = [
+  'fileReads',
+  'shellCommands',
+  'webAndMcp',
+  'thinkingAndPlans',
+  'modelAndEdits',
+  'userMessages',
+];
+
 /**
  * Locate Antigravity app data directories containing a `brain/` folder.
  */
@@ -119,25 +155,149 @@ export function inferModelContextLimit(rawModel) {
   return 200_000;
 }
 
-function estimateModelStepTokens(step, fallbackOutput) {
-  if (!step) return fallbackOutput;
-  const thinkingLen = typeof step.thinking === 'string' ? step.thinking.length : 0;
-  const contentLen = typeof step.content === 'string' ? step.content.length : 0;
-  let toolCallsLen = 0;
-  if (Array.isArray(step.tool_calls) && step.tool_calls.length > 0) {
+/**
+ * Safely unwrap JSON-quoted string arguments stored in transcript tool_calls.
+ */
+export function unquoteArg(val) {
+  if (val == null) return '';
+  if (typeof val !== 'string') return String(val);
+  const trimmed = val.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
     try {
-      toolCallsLen = JSON.stringify(step.tool_calls).length;
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') return parsed;
     } catch {
-      toolCallsLen = 0;
+      return trimmed.slice(1, -1);
     }
   }
-  return Math.max(fallbackOutput, Math.ceil((thinkingLen + contentLen + toolCallsLen) / 3.5));
+  return val;
 }
 
 /**
- * Parse a transcript JSONL string into context breakdown, cache metrics, and turn history.
+ * Classify a tool name into one of the three tool-result context buckets.
  */
-export function parseTranscript(text, fileSizeBytes = 0) {
+export function classifyTool(toolName) {
+  if (FILE_READ_TOOLS.has(toolName)) return 'fileReads';
+  if (SHELL_TOOLS.has(toolName)) return 'shellCommands';
+  return 'webAndMcp';
+}
+
+function truncateText(str, maxLen = 36) {
+  const clean = String(str || '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+/**
+ * Produce a concise human-readable label and detail string for a transcript tool call.
+ */
+export function describeToolCall(tc) {
+  const tool = tc?.name || 'tool';
+  const args = tc?.args && typeof tc.args === 'object' ? tc.args : {};
+
+  if (FILE_READ_TOOLS.has(tool)) {
+    const rawPath = unquoteArg(
+      args.Path || args.AbsolutePath || args.File || args.TargetFile || args.DirectoryPath || args.SearchPath,
+    );
+    if (rawPath) {
+      const base = basename(rawPath) || rawPath;
+      const start = unquoteArg(args.StartLine);
+      const end = unquoteArg(args.EndLine);
+      const range = start && end ? `:${start}-${end}` : start ? `:${start}` : '';
+      return { label: `${base}${range}`, detail: rawPath, tool };
+    }
+    const query = unquoteArg(args.Query || args.Pattern);
+    if (query) {
+      return { label: `${tool}: ${truncateText(query, 28)}`, detail: query, tool };
+    }
+    const uri = unquoteArg(args.Uri);
+    if (uri) return { label: truncateText(uri, 34), detail: uri, tool };
+    return { label: tool, detail: tool, tool };
+  }
+
+  if (tool === 'run_command') {
+    const summary = unquoteArg(args.toolSummary);
+    const cmd = unquoteArg(args.CommandLine);
+    const label = summary ? truncateText(summary, 38) : truncateText(cmd, 38) || 'Command';
+    return { label, detail: cmd || label, tool };
+  }
+
+  if (tool === 'search_web') {
+    const query = unquoteArg(args.query);
+    return {
+      label: query ? `Web: ${truncateText(query, 32)}` : 'Web search',
+      detail: query || 'search_web',
+      tool,
+    };
+  }
+
+  if (tool === 'read_url_content') {
+    const url = unquoteArg(args.Url || args.url);
+    return { label: truncateText(url, 36) || 'Read URL', detail: url || 'read_url_content', tool };
+  }
+
+  if (EDIT_TOOLS.has(tool)) {
+    const rawPath = unquoteArg(args.Path || args.TargetFile || args.AbsolutePath);
+    const base = rawPath ? basename(rawPath) || rawPath : '';
+    const verb = tool === 'write_file' ? 'Write' : 'Edit';
+    return {
+      label: base ? `${verb} ${base}` : tool,
+      detail: rawPath || tool,
+      tool,
+    };
+  }
+
+  if (tool === 'call_mcp_tool') {
+    const srv = unquoteArg(args.ServerName);
+    const fn = unquoteArg(args.ToolName);
+    const combined = srv && fn ? `${srv}/${fn}` : fn || srv || 'MCP call';
+    return { label: truncateText(combined, 38), detail: combined, tool };
+  }
+
+  if (tool === 'exit_plan_mode') {
+    return { label: 'Execution plan', detail: 'exit_plan_mode plan', tool };
+  }
+
+  return { label: tool, detail: tool, tool };
+}
+
+function allocateProportionally(total, weights, fallbackKey) {
+  const out = {};
+  let sumWeights = 0;
+  let maxKey = fallbackKey;
+  let maxWeight = -1;
+
+  for (const k of DYNAMIC_KEYS) {
+    const w = Math.max(0, weights[k] || 0);
+    sumWeights += w;
+    if (w > maxWeight) {
+      maxWeight = w;
+      maxKey = k;
+    }
+    out[k] = 0;
+  }
+
+  if (total <= 0) return out;
+  if (sumWeights <= 0) {
+    out[fallbackKey] = total;
+    return out;
+  }
+
+  let allocated = 0;
+  for (const k of DYNAMIC_KEYS) {
+    const w = Math.max(0, weights[k] || 0);
+    const share = Math.floor((total * w) / sumWeights);
+    out[k] = share;
+    allocated += share;
+  }
+  out[maxKey] += total - allocated;
+  return out;
+}
+
+/**
+ * Parse a transcript JSONL string into context breakdown, cache metrics, top hogs, and turn history.
+ */
+export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
   const steps = [];
   for (const line of String(text ?? '').split('\n')) {
     const trimmed = line.trim();
@@ -150,10 +310,15 @@ export function parseTranscript(text, fileSizeBytes = 0) {
     }
   }
 
-  let systemTokens = 0;
-  let toolTokens = 0;
-  let modelTokens = 0;
-  let userTokens = 0;
+  const buckets = {
+    fileReads: 0,
+    shellCommands: 0,
+    webAndMcp: 0,
+    systemAndTools: 0,
+    thinkingAndPlans: 0,
+    modelAndEdits: 0,
+    userMessages: 0,
+  };
 
   let prevCtx = 0;
   let prevOutput = 0;
@@ -168,6 +333,7 @@ export function parseTranscript(text, fileSizeBytes = 0) {
   let executorModel = '';
 
   const turns = [];
+  const allHogs = [];
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
@@ -186,6 +352,7 @@ export function parseTranscript(text, fileSizeBytes = 0) {
     const cacheRead = typeof step.cache_read_tokens === 'number' ? Math.max(0, step.cache_read_tokens) : 0;
     const output = typeof step.output_tokens === 'number' ? Math.max(0, step.output_tokens) : 0;
     const ctx = newInput + cacheRead;
+    const turnNumber = turns.length + 1;
 
     totalOutput += output;
     if (ctx > peakContext) peakContext = ctx;
@@ -198,65 +365,142 @@ export function parseTranscript(text, fileSizeBytes = 0) {
       }
     }
 
+    const prevStep = prevTurnIdx >= 0 ? steps[prevTurnIdx] : null;
+    const prevToolCalls = Array.isArray(prevStep?.tool_calls) ? prevStep.tool_calls : [];
+
     const between = steps.slice(prevTurnIdx + 1, i);
-    let estUser = 0;
-    let estTool = 0;
+    const est = {
+      fileReads: 0,
+      shellCommands: 0,
+      webAndMcp: 0,
+      thinkingAndPlans: 0,
+      modelAndEdits: 0,
+      userMessages: 0,
+    };
+    const pendingHogs = [];
     let toolCount = 0;
+    let toolResultIdx = 0;
 
     for (const s of between) {
       const isUser = s.type === 'USER_INPUT' || s.source === 'USER_EXPLICIT';
       const contentLen = typeof s.content === 'string' ? s.content.length : 0;
       if (isUser) {
         const mediaCount = Array.isArray(s.media) ? s.media.length : 0;
-        estUser += Math.ceil(contentLen / 3.5) + mediaCount * 258;
+        est.userMessages += Math.ceil(contentLen / 3.5) + mediaCount * 258;
       } else if (s.type !== 'PLANNER_RESPONSE') {
+        const tc = prevToolCalls[toolResultIdx];
+        toolResultIdx += 1;
         toolCount += 1;
-        estTool += Math.ceil(contentLen / 3.2);
+        const cat = classifyTool(tc?.name);
+        const estTok = Math.ceil(contentLen / 3.2);
+        est[cat] += estTok;
+        if (estTok >= 40) {
+          const desc = describeToolCall(tc);
+          pendingHogs.push({
+            label: desc.label,
+            detail: desc.detail,
+            tool: desc.tool,
+            category: cat,
+            estTokens: estTok,
+            turn: turnNumber,
+          });
+        }
       }
+    }
+
+    if (prevStep) {
+      const rawThinkingLen = typeof prevStep.thinking === 'string' ? prevStep.thinking.length : 0;
+      const contentLen = typeof prevStep.content === 'string' ? prevStep.content.length : 0;
+      let editsChars = 0;
+      let planChars = 0;
+
+      for (const tc of prevToolCalls) {
+        let tcLen = 0;
+        try {
+          tcLen = JSON.stringify(tc).length;
+        } catch {
+          tcLen = 0;
+        }
+        if (tc?.name === 'exit_plan_mode') {
+          planChars += tcLen;
+          const planEst = Math.ceil(tcLen / 3.5);
+          if (planEst >= 50) {
+            pendingHogs.push({
+              label: 'Execution plan',
+              detail: 'exit_plan_mode plan',
+              tool: 'exit_plan_mode',
+              category: 'thinkingAndPlans',
+              estTokens: planEst,
+              turn: turnNumber,
+            });
+          }
+        } else {
+          editsChars += tcLen;
+          if (EDIT_TOOLS.has(tc?.name)) {
+            const editEst = Math.ceil(tcLen / 3.5);
+            if (editEst >= 50) {
+              const desc = describeToolCall(tc);
+              pendingHogs.push({
+                label: desc.label,
+                detail: desc.detail,
+                tool: desc.tool,
+                category: 'modelAndEdits',
+                estTokens: editEst,
+                turn: turnNumber,
+              });
+            }
+          }
+        }
+      }
+
+      const estEdits = Math.ceil((contentLen + editsChars) / 3.5);
+      const estThinkingRaw = Math.ceil((rawThinkingLen + planChars) / 3.5);
+      const unprintedGap = Math.max(0, prevOutput - estEdits - estThinkingRaw);
+      est.modelAndEdits = estEdits;
+      est.thinkingAndPlans = estThinkingRaw + unprintedGap;
     }
 
     let compacted = false;
     const delta = prevTurnIdx === -1 ? ctx : ctx - prevCtx;
 
     if (prevTurnIdx === -1) {
-      userTokens = Math.min(ctx, estUser);
-      systemTokens = Math.max(0, ctx - userTokens);
-      toolTokens = 0;
-      modelTokens = 0;
+      buckets.userMessages = Math.min(ctx, est.userMessages);
+      buckets.systemAndTools = Math.max(0, ctx - buckets.userMessages);
     } else if (delta >= 0) {
-      if (estUser === 0 && estTool === 0) {
-        modelTokens += delta;
-      } else {
-        const estModel = estimateModelStepTokens(steps[prevTurnIdx], prevOutput);
-        const totalEst = estUser + estTool + estModel;
-        if (totalEst <= 0) {
-          modelTokens += delta;
-        } else {
-          const addUser = Math.floor((delta * estUser) / totalEst);
-          const addTool = Math.floor((delta * estTool) / totalEst);
-          const addModel = delta - addUser - addTool;
-          userTokens += addUser;
-          toolTokens += addTool;
-          modelTokens += addModel;
+      const totalEst = DYNAMIC_KEYS.reduce((acc, k) => acc + est[k], 0);
+      const additions = allocateProportionally(delta, est, 'thinkingAndPlans');
+      for (const k of DYNAMIC_KEYS) {
+        buckets[k] += additions[k];
+      }
+      const scale = totalEst > 0 ? delta / totalEst : 1;
+      for (const hog of pendingHogs) {
+        const tokens = Math.round(hog.estTokens * scale);
+        if (tokens >= 50) {
+          allHogs.push({
+            label: hog.label,
+            detail: hog.detail,
+            tool: hog.tool,
+            category: hog.category,
+            tokens,
+            turn: hog.turn,
+          });
         }
       }
     } else {
       const sameModel = !prevModel || (step.model || rawModel) === prevModel;
       compacted = sameModel || ctx < prevCtx * 0.7;
-      systemTokens = Math.min(systemTokens, ctx);
-      const rem = Math.max(0, ctx - systemTokens);
-      const priorNonSys = toolTokens + userTokens + modelTokens;
-      if (priorNonSys <= 0) {
-        toolTokens = 0;
-        userTokens = 0;
-        modelTokens = rem;
-      } else {
-        const nextTool = Math.floor((rem * toolTokens) / priorNonSys);
-        const nextUser = Math.floor((rem * userTokens) / priorNonSys);
-        const nextModel = rem - nextTool - nextUser;
-        toolTokens = nextTool;
-        userTokens = nextUser;
-        modelTokens = nextModel;
+      buckets.systemAndTools = Math.min(buckets.systemAndTools, ctx);
+      const rem = Math.max(0, ctx - buckets.systemAndTools);
+      const priorNonSys = DYNAMIC_KEYS.reduce((acc, k) => acc + buckets[k], 0);
+      const nextDynamic = allocateProportionally(rem, buckets, 'thinkingAndPlans');
+      for (const k of DYNAMIC_KEYS) {
+        buckets[k] = nextDynamic[k];
+      }
+      if (compacted && priorNonSys > 0) {
+        const ratio = rem / priorNonSys;
+        for (const hog of allHogs) {
+          hog.tokens = Math.round(hog.tokens * ratio);
+        }
       }
     }
 
@@ -264,7 +508,7 @@ export function parseTranscript(text, fileSizeBytes = 0) {
     const turnModelName = formatModelName(turnModel);
 
     turns.push({
-      turn: turns.length + 1,
+      turn: turnNumber,
       stepIndex: typeof step.step_index === 'number' ? step.step_index : i,
       createdAt: step.created_at || null,
       model: turnModel,
@@ -308,6 +552,15 @@ export function parseTranscript(text, fileSizeBytes = 0) {
       ? Math.min(inferModelContextLimit(plannerModel), inferModelContextLimit(executorModel))
       : inferModelContextLimit(rawModel);
 
+  const lastTurnAt = lastTurn?.createdAt || null;
+  const parsedLastMs = lastTurnAt ? Date.parse(lastTurnAt) : NaN;
+  const lastTurnMs = Number.isFinite(parsedLastMs) ? parsedLastMs : fallbackMtimeMs || 0;
+
+  const topHogs = allHogs
+    .filter((h) => h.tokens >= 50)
+    .sort((a, b) => b.tokens - a.tokens)
+    .slice(0, 5);
+
   return {
     hasData: turns.length > 0,
     rawModel,
@@ -316,12 +569,7 @@ export function parseTranscript(text, fileSizeBytes = 0) {
     executorModelName,
     modelContextLimit,
     currentContext,
-    breakdown: {
-      toolResults: toolTokens,
-      systemAndTools: systemTokens,
-      modelAndThinking: modelTokens,
-      userMessages: userTokens,
-    },
+    breakdown: { ...buckets },
     cache: {
       cachedPrefix: lastTurn ? lastTurn.cacheReadTokens : 0,
       newInput: lastTurn ? lastTurn.newInputTokens : 0,
@@ -330,7 +578,10 @@ export function parseTranscript(text, fileSizeBytes = 0) {
       peakContext,
       totalOutput,
       transcriptBytes: fileSizeBytes,
+      lastTurnAt,
+      lastTurnMs,
     },
+    topHogs,
     turnCount: turns.length,
     turns,
   };
@@ -361,7 +612,7 @@ export function readContextSnapshot(conversationId, { etag = '', appDataDirs } =
   }
 
   const text = readFileSync(path, 'utf-8');
-  const snapshot = parseTranscript(text, stat.size);
+  const snapshot = parseTranscript(text, stat.size, stat.mtimeMs);
 
   if (snapshotCache.size >= MAX_CACHE_ENTRIES) {
     const oldestKey = snapshotCache.keys().next().value;

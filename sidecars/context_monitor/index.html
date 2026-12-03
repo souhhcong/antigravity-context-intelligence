@@ -31,7 +31,7 @@
             <span id="used-tokens" class="used-tokens">0</span>
             <span class="usage-sep">/</span>
             <span class="limit-wrap">
-              <button id="limit-btn" type="button" class="limit-btn" aria-haspopup="menu" aria-expanded="false" title="Change context window limit">128K</button>
+              <button id="limit-btn" type="button" class="limit-btn" aria-haspopup="menu" aria-expanded="false" title="Change context window limit">1M</button>
               <div id="limit-menu" class="limit-menu hidden" role="menu" aria-label="Context window limit">
                 <button type="button" class="limit-opt" role="menuitemradio" data-limit="auto">Auto</button>
                 <button type="button" class="limit-opt" role="menuitemradio" data-limit="128000">128K</button>
@@ -48,19 +48,34 @@
         </div>
 
         <div id="seg-bar" class="seg-bar" role="img" aria-label="Context token distribution">
-          <div class="seg seg-tool" data-cat="tool"></div>
+          <div class="seg seg-files" data-cat="files"></div>
+          <div class="seg seg-shell" data-cat="shell"></div>
+          <div class="seg seg-web" data-cat="web"></div>
           <div class="seg seg-system" data-cat="system"></div>
-          <div class="seg seg-model" data-cat="model"></div>
+          <div class="seg seg-thinking" data-cat="thinking"></div>
+          <div class="seg seg-edits" data-cat="edits"></div>
           <div class="seg seg-user" data-cat="user"></div>
         </div>
       </section>
 
       <section class="breakdown" aria-label="Token breakdown">
-        <div class="bd-row" data-cat="tool">
-          <span class="swatch swatch-tool"></span>
-          <span class="bd-label">Tool results</span>
-          <span id="val-tool" class="bd-val num">0</span>
-          <span id="pct-tool" class="bd-pct num">0.0%</span>
+        <div class="bd-row" data-cat="files">
+          <span class="swatch swatch-files"></span>
+          <span class="bd-label">Files &amp; reads</span>
+          <span id="val-files" class="bd-val num">0</span>
+          <span id="pct-files" class="bd-pct num">0.0%</span>
+        </div>
+        <div class="bd-row" data-cat="shell">
+          <span class="swatch swatch-shell"></span>
+          <span class="bd-label">Shell &amp; commands</span>
+          <span id="val-shell" class="bd-val num">0</span>
+          <span id="pct-shell" class="bd-pct num">0.0%</span>
+        </div>
+        <div class="bd-row" data-cat="web">
+          <span class="swatch swatch-web"></span>
+          <span class="bd-label">Web &amp; MCP</span>
+          <span id="val-web" class="bd-val num">0</span>
+          <span id="pct-web" class="bd-pct num">0.0%</span>
         </div>
         <div class="bd-row" data-cat="system">
           <span class="swatch swatch-system"></span>
@@ -68,11 +83,17 @@
           <span id="val-system" class="bd-val num">0</span>
           <span id="pct-system" class="bd-pct num">0.0%</span>
         </div>
-        <div class="bd-row" data-cat="model">
-          <span class="swatch swatch-model"></span>
-          <span class="bd-label">Model &amp; thinking</span>
-          <span id="val-model" class="bd-val num">0</span>
-          <span id="pct-model" class="bd-pct num">0.0%</span>
+        <div class="bd-row" data-cat="thinking">
+          <span class="swatch swatch-thinking"></span>
+          <span class="bd-label">Thinking &amp; plans</span>
+          <span id="val-thinking" class="bd-val num">0</span>
+          <span id="pct-thinking" class="bd-pct num">0.0%</span>
+        </div>
+        <div class="bd-row" data-cat="edits">
+          <span class="swatch swatch-edits"></span>
+          <span class="bd-label">Model &amp; edits</span>
+          <span id="val-edits" class="bd-val num">0</span>
+          <span id="pct-edits" class="bd-pct num">0.0%</span>
         </div>
         <div class="bd-row" data-cat="user">
           <span class="swatch swatch-user"></span>
@@ -102,6 +123,13 @@
             <span id="kv-cached" class="kv-val num">0</span>
           </div>
           <div class="kv-row">
+            <span class="kv-label">Cache TTL</span>
+            <span class="kv-val ttl-val num">
+              <span id="kv-ttl-dot" class="ttl-dot" aria-hidden="true"></span>
+              <span id="kv-ttl">—</span>
+            </span>
+          </div>
+          <div class="kv-row">
             <span class="kv-label">New input</span>
             <span id="kv-new" class="kv-val num">0</span>
           </div>
@@ -124,6 +152,19 @@
         </div>
       </section>
 
+      <section class="collapsible" data-section="hogs">
+        <button type="button" class="sec-toggle" aria-expanded="true" aria-controls="sec-hogs-body">
+          <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+            <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="sec-title">Top context hogs</span>
+          <span id="hogs-meta" class="sec-meta num">0</span>
+        </button>
+        <div id="sec-hogs-body" class="sec-body">
+          <div id="hogs-list" class="hogs-list"></div>
+        </div>
+      </section>
+
       <section class="collapsible" data-section="history">
         <button type="button" class="sec-toggle" aria-expanded="true" aria-controls="sec-history-body">
           <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
@@ -133,7 +174,10 @@
           <span id="turn-count" class="sec-meta num">0</span>
         </button>
         <div id="sec-history-body" class="sec-body">
-          <div id="turn-detail" class="turn-detail num">Hover a turn for details</div>
+          <div id="turn-detail" class="turn-detail num">
+            <div id="turn-detail-primary" class="turn-detail-line">Hover a turn for details</div>
+            <div id="turn-detail-secondary" class="turn-detail-line turn-detail-sub"></div>
+          </div>
           <div class="chart-wrap">
             <svg id="history-chart" class="history-chart" viewBox="0 0 360 88" role="img" aria-label="Context size across turns">
               <defs>

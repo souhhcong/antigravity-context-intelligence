@@ -1,11 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  classifyTool,
+  describeToolCall,
   formatHeaderModelName,
   formatModelName,
   inferModelContextLimit,
   parseTranscript,
+  unquoteArg,
 } from '../sidecars/context_monitor/parser.mjs';
+
+function sumBreakdown(bd) {
+  return (
+    bd.fileReads +
+    bd.shellCommands +
+    bd.webAndMcp +
+    bd.systemAndTools +
+    bd.thinkingAndPlans +
+    bd.modelAndEdits +
+    bd.userMessages
+  );
+}
 
 test('formatModelName formats common model identifiers cleanly', () => {
   assert.equal(formatModelName('gemini-4-neon-high'), 'Gemini 4 Neon');
@@ -31,11 +46,36 @@ test('formatHeaderModelName handles single-model and orchestrator pairs', () => 
   );
 });
 
+test('unquoteArg, classifyTool, and describeToolCall handle transcript args', () => {
+  assert.equal(unquoteArg('"/tmp/foo/bar.mjs"'), '/tmp/foo/bar.mjs');
+  assert.equal(unquoteArg('/tmp/foo/bar.mjs'), '/tmp/foo/bar.mjs');
+
+  assert.equal(classifyTool('read_file'), 'fileReads');
+  assert.equal(classifyTool('run_command'), 'shellCommands');
+  assert.equal(classifyTool('search_web'), 'webAndMcp');
+  assert.equal(classifyTool('call_mcp_tool'), 'webAndMcp');
+
+  const readDesc = describeToolCall({
+    name: 'read_file',
+    args: { Path: '"/Users/dev/app/parser.mjs"', StartLine: '10', EndLine: '80' },
+  });
+  assert.equal(readDesc.label, 'parser.mjs:10-80');
+  assert.equal(readDesc.detail, '/Users/dev/app/parser.mjs');
+
+  const cmdDesc = describeToolCall({
+    name: 'run_command',
+    args: { toolSummary: '"Run unit tests"', CommandLine: '"node --test"' },
+  });
+  assert.equal(cmdDesc.label, 'Run unit tests');
+  assert.equal(cmdDesc.detail, 'node --test');
+});
+
 test('parseTranscript handles empty input', () => {
   const res = parseTranscript('', 0);
   assert.equal(res.hasData, false);
   assert.equal(res.currentContext, 0);
   assert.equal(res.turnCount, 0);
+  assert.deepEqual(res.topHogs, []);
 });
 
 test('parseTranscript handles single turn with torn trailing line', () => {
@@ -45,6 +85,7 @@ test('parseTranscript handles single turn with torn trailing line', () => {
       JSON.stringify({
         step_index: 1,
         type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T15:04:10Z',
         model: 'gemini-4-neon-high',
         input_tokens: 18500,
         cache_read_tokens: 0,
@@ -58,40 +99,47 @@ test('parseTranscript handles single turn with torn trailing line', () => {
   assert.equal(res.turnCount, 1);
   assert.equal(res.modelName, 'Gemini 4 Neon');
   assert.equal(res.currentContext, 18500);
-  assert.equal(
-    res.breakdown.toolResults +
-      res.breakdown.systemAndTools +
-      res.breakdown.modelAndThinking +
-      res.breakdown.userMessages,
-    res.currentContext,
-  );
+  assert.equal(res.cache.lastTurnAt, '2026-12-03T15:04:10Z');
+  assert.equal(res.cache.lastTurnMs, Date.parse('2026-12-03T15:04:10Z'));
+  assert.equal(sumBreakdown(res.breakdown), res.currentContext);
 });
 
-test('parseTranscript preserves exact sum on multi-turn growth and compaction', () => {
+test('parseTranscript pairs tool calls into 7 categories, ranks topHogs, and preserves sum on compaction', () => {
   const res = parseTranscript(
     [
       JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' }),
       JSON.stringify({
         step_index: 1,
         type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T15:05:00Z',
         model: 'gemini-4-neon-high',
         input_tokens: 20000,
         cache_read_tokens: 0,
         output_tokens: 500,
-        tool_calls: [{ name: 'exit_plan_mode' }],
+        thinking: 'p'.repeat(1400),
+        tool_calls: [
+          { name: 'read_file', args: { Path: '"/src/huge_file.ts"' } },
+          { name: 'run_command', args: { toolSummary: '"Run test suite"', CommandLine: '"npm test"' } },
+          { name: 'search_web', args: { query: '"antigravity sidecar sdk"' } },
+          { name: 'exit_plan_mode', args: { plan: 'z'.repeat(1000) } },
+        ],
       }),
-      JSON.stringify({ step_index: 2, type: 'GENERIC', content: 'x'.repeat(40000) }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', content: 'a'.repeat(32000) }),
+      JSON.stringify({ step_index: 3, type: 'GENERIC', content: 'b'.repeat(9600) }),
+      JSON.stringify({ step_index: 4, type: 'GENERIC', content: 'c'.repeat(3200) }),
       JSON.stringify({
-        step_index: 3,
+        step_index: 5,
         type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T15:06:00Z',
         model: 'gemini-4-hydrogen-high',
         input_tokens: 80000,
         cache_read_tokens: 20000,
         output_tokens: 400,
       }),
       JSON.stringify({
-        step_index: 4,
+        step_index: 6,
         type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T15:07:00Z',
         model: 'gemini-4-hydrogen-high',
         input_tokens: 5000,
         cache_read_tokens: 20000,
@@ -108,16 +156,19 @@ test('parseTranscript preserves exact sum on multi-turn growth and compaction', 
   assert.equal(res.turns[2].compacted, true);
   assert.equal(res.currentContext, 25000);
   assert.equal(res.cache.peakContext, 100000);
-  assert.equal(
-    res.breakdown.toolResults +
-      res.breakdown.systemAndTools +
-      res.breakdown.modelAndThinking +
-      res.breakdown.userMessages,
-    25000,
-  );
+  assert.equal(res.cache.lastTurnMs, Date.parse('2026-12-03T15:07:00Z'));
+
+  assert.ok(res.breakdown.fileReads > res.breakdown.shellCommands);
+  assert.ok(res.breakdown.shellCommands > res.breakdown.webAndMcp);
+  assert.equal(sumBreakdown(res.breakdown), 25000);
   for (const v of Object.values(res.breakdown)) {
     assert.ok(v >= 0);
   }
+
+  assert.ok(res.topHogs.length >= 3);
+  assert.equal(res.topHogs[0].label, 'huge_file.ts');
+  assert.equal(res.topHogs[0].category, 'fileReads');
+  assert.ok(res.topHogs[0].tokens > res.topHogs[1].tokens);
 });
 
 test('parseTranscript does not flag minor cross-model drop as compaction', () => {
@@ -148,13 +199,7 @@ test('parseTranscript does not flag minor cross-model drop as compaction', () =>
   assert.equal(res.turnCount, 2);
   assert.equal(res.turns[1].compacted, false);
   assert.equal(res.currentContext, 130000);
-  assert.equal(
-    res.breakdown.toolResults +
-      res.breakdown.systemAndTools +
-      res.breakdown.modelAndThinking +
-      res.breakdown.userMessages,
-    130000,
-  );
+  assert.equal(sumBreakdown(res.breakdown), 130000);
 });
 
 test('inferModelContextLimit returns known model maximum windows', () => {
