@@ -23,6 +23,8 @@ function escXml(str) {
     .replace(/'/g, '&apos;');
 }
 
+const repoUrl = typeof pkg.repository === 'string' ? pkg.repository : pkg.repository?.url || '';
+
 const contentTypesXml = `<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension=".json" ContentType="application/json" />
@@ -47,13 +49,18 @@ const vsixManifest = `<?xml version="1.0" encoding="utf-8"?>
     <Description xml:space="preserve">${escXml(pkg.description)}</Description>
     <Tags>${escXml((pkg.keywords || []).join(','))}</Tags>
     <Categories>${escXml((pkg.categories || []).join(','))}</Categories>
+    <License>extension/LICENSE</License>
     ${pkg.icon ? `<Icon>extension/${escXml(pkg.icon)}</Icon>
     ` : ''}<Properties>
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="${escXml(pkg.engines?.vscode || '^1.85.0')}" />
       <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value="" />
       <Property Id="Microsoft.VisualStudio.Code.ExtensionPack" Value="" />
       <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="ui,workspace" />
-${pkg.galleryBanner?.color ? `      <Property Id="Microsoft.VisualStudio.Services.Branding.Color" Value="${escXml(pkg.galleryBanner.color)}" />
+${repoUrl ? `      <Property Id="Microsoft.VisualStudio.Services.Links.Source" Value="${escXml(repoUrl)}" />
+      <Property Id="Microsoft.VisualStudio.Services.Links.GitHub" Value="${escXml(repoUrl)}" />
+` : ''}${pkg.homepage ? `      <Property Id="Microsoft.VisualStudio.Services.Links.Learn" Value="${escXml(pkg.homepage)}" />
+` : ''}${pkg.bugs?.url ? `      <Property Id="Microsoft.VisualStudio.Services.Links.Support" Value="${escXml(pkg.bugs.url)}" />
+` : ''}${pkg.galleryBanner?.color ? `      <Property Id="Microsoft.VisualStudio.Services.Branding.Color" Value="${escXml(pkg.galleryBanner.color)}" />
 ` : ''}${pkg.galleryBanner?.theme ? `      <Property Id="Microsoft.VisualStudio.Services.Branding.Theme" Value="${escXml(pkg.galleryBanner.theme)}" />
 ` : ''}    </Properties>
   </Metadata>
@@ -63,6 +70,8 @@ ${pkg.galleryBanner?.color ? `      <Property Id="Microsoft.VisualStudio.Service
   <Dependencies />
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE" Addressable="true" />
 ${pkg.icon ? `    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/${escXml(pkg.icon)}" Addressable="true" />
 ` : ''}  </Assets>
 </PackageManifest>
@@ -77,6 +86,7 @@ try {
       if (src === outPath || src.endsWith('.vsix')) return false;
       const rel = src.slice(extDir.length);
       if (rel === '/scripts' || rel.startsWith('/scripts/')) return false;
+      if (rel.split('/').some((part) => part.startsWith('.'))) return false;
       return true;
     },
   });
