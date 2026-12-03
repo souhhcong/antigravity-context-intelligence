@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -95,6 +95,100 @@ export function findTranscriptFile(conversationId, appDataDirs = findAppDataDirs
     }
   }
   return null;
+}
+
+function cleanUserPromptTitle(raw) {
+  let text = String(raw || '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
+    .replace(/<\/?USER_REQUEST>/gi, ' ')
+    .replace(/<\/?CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return '';
+  if (text.length > 56) text = `${text.slice(0, 55)}…`;
+  return text;
+}
+
+/**
+ * Extract a concise title from the first user prompt in a transcript file (reads at most 32KB).
+ */
+export function extractConversationTitle(filePath) {
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(32768);
+    const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+    if (bytesRead <= 0) return '';
+    const chunk = buf.subarray(0, bytesRead).toString('utf-8');
+    for (const line of chunk.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.startsWith('{') || !trimmed.endsWith('}')) continue;
+      try {
+        const obj = JSON.parse(trimmed);
+        if ((obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') && typeof obj.content === 'string') {
+          const title = cleanUserPromptTitle(obj.content);
+          if (title) return title;
+        }
+      } catch {
+        // Ignore truncated trailing line or malformed JSON.
+      }
+    }
+  } catch {
+    // Ignore unreadable file.
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
+  return '';
+}
+
+/**
+ * List recent Antigravity conversations across app data directories, newest first.
+ */
+export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit = 20 } = {}) {
+  const candidates = [];
+  for (const appData of appDataDirs) {
+    const brainDir = join(appData, 'brain');
+    let entries = [];
+    try {
+      entries = readdirSync(brainDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const appName = basename(appData);
+    for (const ent of entries) {
+      if (!ent.isDirectory() || !ID_RE.test(ent.name)) continue;
+      const logsDir = join(brainDir, ent.name, '.system_generated', 'logs');
+      for (const fileName of ['transcript_full.jsonl', 'transcript.jsonl']) {
+        const candidate = join(logsDir, fileName);
+        try {
+          const stat = statSync(candidate);
+          if (stat.isFile()) {
+            candidates.push({
+              id: ent.name,
+              path: candidate,
+              appName,
+              mtimeMs: stat.mtimeMs,
+              size: stat.size,
+            });
+            break;
+          }
+        } catch {
+          // Check next transcript file candidate.
+        }
+      }
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates.slice(0, Math.max(0, limit)).map((c) => ({
+    ...c,
+    title: extractConversationTitle(c.path),
+  }));
 }
 
 const UPPER_TOKENS = new Set(['gpt', 'o1', 'o3', 'o4', 'ai']);

@@ -47,6 +47,23 @@ git clone https://github.com/souhhcong/antigravity-context-monitor.git ~/.gemini
 
 Once installed, open the **+** menu in Antigravity's right-hand auxiliary pane and select **Context**.
 
+### VS Code Extension
+
+The VS Code Antigravity extension does not currently host aux-pane sidecars, so a companion VS Code extension is included in [`vscode-extension/`](vscode-extension/README.md) reusing the same parser and UI. Download the `.vsix` from the [latest release](https://github.com/souhhcong/antigravity-context-monitor/releases/latest) and install it:
+
+```bash
+code --install-extension antigravity-context-monitor-1.2.1.vsix --force   # or: antigravity-ide --install-extension ...
+```
+
+Or build it from source:
+
+```bash
+node vscode-extension/scripts/package-vsix.mjs
+code --install-extension vscode-extension/antigravity-context-monitor-1.2.1.vsix --force
+```
+
+It automatically follows your newest active Antigravity session (with a Status Bar indicator and session switcher).
+
 ## How It Works
 
 Antigravity Context Monitor runs a lightweight, read-only local Node sidecar (`sidecars/context_monitor/main.mjs`) with zero external npm dependencies:

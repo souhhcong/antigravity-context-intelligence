@@ -43,6 +43,7 @@
 
   const state = {
     convId: '',
+    resolvedConvId: '',
     etag: '',
     snapshot: null,
     tab: initialTab,
@@ -55,75 +56,101 @@
     pollTimer: null,
   };
 
-  function loadLimitSetting() {
+  function storageGet(key) {
     try {
-      const saved = localStorage.getItem(LIMIT_STORAGE_KEY);
-      if (saved === 'auto') return 'auto';
-      const n = Number(saved);
-      if (LIMIT_PRESETS.includes(n)) return String(n);
+      const bridgeVal = window.sidecar?.storage?.getItem?.(key);
+      if (bridgeVal != null) return bridgeVal;
     } catch {
-      // Ignore unavailable storage in restricted origins.
+      // Ignore unavailable bridge storage.
     }
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function storageSet(key, val) {
+    try {
+      window.sidecar?.storage?.setItem?.(key, val);
+    } catch {
+      // Ignore unavailable bridge storage.
+    }
+    try {
+      localStorage.setItem(key, val);
+    } catch {
+      // Ignore unavailable storage.
+    }
+  }
+
+  function loadLimitSetting() {
+    const saved = storageGet(LIMIT_STORAGE_KEY);
+    if (saved === 'auto') return 'auto';
+    const n = Number(saved);
+    if (LIMIT_PRESETS.includes(n)) return String(n);
     return 'auto';
   }
 
   function saveLimitSetting(val) {
     state.limitSetting = val;
-    try {
-      localStorage.setItem(LIMIT_STORAGE_KEY, val);
-    } catch {
-      // Ignore unavailable storage.
-    }
+    storageSet(LIMIT_STORAGE_KEY, val);
   }
 
   function loadCompactSetting() {
     const paramVal = params.get('compact');
     if (paramVal && COMPACT_PRESETS.has(paramVal)) return paramVal;
-    try {
-      const saved = localStorage.getItem(COMPACT_STORAGE_KEY);
-      if (saved && COMPACT_PRESETS.has(saved)) return saved;
-    } catch {
-      // Ignore unavailable storage.
-    }
+    const saved = storageGet(COMPACT_STORAGE_KEY);
+    if (saved && COMPACT_PRESETS.has(saved)) return saved;
     return 'off';
   }
 
   function saveCompactSetting(val) {
     state.compactSetting = COMPACT_PRESETS.has(val) ? val : 'off';
-    try {
-      localStorage.setItem(COMPACT_STORAGE_KEY, state.compactSetting);
-    } catch {
-      // Ignore unavailable storage.
-    }
+    storageSet(COMPACT_STORAGE_KEY, state.compactSetting);
   }
 
   function syncScheme() {
-    const probe = document.createElement('span');
-    probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #f7f7f8)';
-    document.documentElement.appendChild(probe);
-    const c = getComputedStyle(probe).color;
-    probe.remove();
-    const nums = (c.match(/[\d.]+/g) || []).map(Number);
-    if (nums.length < 3) return;
-    const scale = c.startsWith('color(') ? 1 : 255;
-    const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
-    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    const theme = lum < 0.5 ? 'dark' : 'light';
+    let theme = '';
+    const cls = document.body?.classList;
+    if (cls?.contains('vscode-light') || cls?.contains('vscode-high-contrast-light')) {
+      theme = 'light';
+    } else if (cls?.contains('vscode-dark') || cls?.contains('vscode-high-contrast')) {
+      theme = 'dark';
+    } else {
+      const probe = document.createElement('span');
+      probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #f7f7f8)';
+      document.documentElement.appendChild(probe);
+      const c = getComputedStyle(probe).color;
+      probe.remove();
+      const nums = (c.match(/[\d.]+/g) || []).map(Number);
+      if (nums.length < 3) return;
+      const scale = c.startsWith('color(') ? 1 : 255;
+      const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      theme = lum < 0.5 ? 'dark' : 'light';
+    }
     if (document.documentElement.dataset.theme !== theme) {
       document.documentElement.dataset.theme = theme;
     }
   }
   syncScheme();
-  new MutationObserver(() => {
+  const themeObserver = new MutationObserver(() => {
     syncScheme();
     if (state.snapshot?.hasData) {
       renderCacheSection(state.snapshot);
       renderChart(state.snapshot);
     }
-  }).observe(document.documentElement, {
+  });
+  themeObserver.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['style'],
   });
+  if (document.body) {
+    themeObserver.observe(document.body, {
+      attributes: true,
+      attributeFilter: ['class'],
+    });
+  }
 
   function fmtTok(n) {
     const v = Math.max(0, Math.round(Number(n) || 0));
@@ -922,6 +949,7 @@
     const convId = currentConv();
     if (convId !== state.convId) {
       state.convId = convId;
+      state.resolvedConvId = '';
       state.etag = '';
       state.hoverTurnIdx = null;
       state.chartModelFilter = null;
@@ -932,6 +960,13 @@
     }
     try {
       const data = await fetchContext(convId, state.etag);
+      if (data.conversationId && data.conversationId !== state.resolvedConvId) {
+        if (state.resolvedConvId) {
+          state.hoverTurnIdx = null;
+          state.chartModelFilter = null;
+        }
+        state.resolvedConvId = data.conversationId;
+      }
       if (data.etag) state.etag = data.etag;
       if (data.unchanged) return;
       render(data);
@@ -939,6 +974,11 @@
       // Keep last good render during transient errors.
     }
   }
+
+  window.sidecar?.onRefresh?.(() => {
+    state.etag = '';
+    poll();
+  });
 
   function schedulePoll() {
     if (state.pollTimer) clearTimeout(state.pollTimer);

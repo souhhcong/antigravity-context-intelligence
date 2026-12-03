@@ -1,0 +1,108 @@
+{
+  "name": "antigravity-context-monitor",
+  "displayName": "Antigravity Context Monitor",
+  "description": "Live session context window breakdown, prompt cache hit rate & TTLs, and turn history for Google Antigravity — zero extra LLM tokens.",
+  "publisher": "souhhcong",
+  "version": "1.2.1",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#141418",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/souhhcong/antigravity-context-monitor.git"
+  },
+  "homepage": "https://github.com/souhhcong/antigravity-context-monitor",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Visualization"
+  ],
+  "keywords": [
+    "antigravity",
+    "context",
+    "tokens",
+    "cache",
+    "gemini",
+    "ai"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.cjs",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "antigravity-context-monitor",
+          "title": "Context Monitor",
+          "icon": "media/activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "antigravity-context-monitor": [
+        {
+          "type": "webview",
+          "id": "antigravityContextMonitor.view",
+          "name": "Context"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "antigravityContextMonitor.open",
+        "title": "Antigravity Context Monitor: Open"
+      },
+      {
+        "command": "antigravityContextMonitor.selectSession",
+        "title": "Select Antigravity Session",
+        "icon": "$(list-selection)"
+      },
+      {
+        "command": "antigravityContextMonitor.refresh",
+        "title": "Refresh Context Monitor",
+        "icon": "$(refresh)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "antigravityContextMonitor.selectSession",
+          "when": "view == antigravityContextMonitor.view",
+          "group": "navigation@1"
+        },
+        {
+          "command": "antigravityContextMonitor.refresh",
+          "when": "view == antigravityContextMonitor.view",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Antigravity Context Monitor",
+      "properties": {
+        "antigravityContextMonitor.showStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show live Antigravity context usage percentage in the VS Code status bar."
+        },
+        "antigravityContextMonitor.pollIntervalMs": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 500,
+          "maximum": 30000,
+          "description": "Polling interval in milliseconds for reading local Antigravity transcript updates."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "sync": "node scripts/sync-shared.mjs",
+    "package": "node scripts/package-vsix.mjs"
+  }
+}

@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   classifyTool,
   describeToolCall,
+  extractConversationTitle,
   formatHeaderModelName,
   formatModelName,
   inferModelContextLimit,
+  listRecentConversations,
   parseTranscript,
   unquoteArg,
 } from '../sidecars/context_monitor/parser.mjs';
@@ -565,4 +570,58 @@ test('parseTranscript tracks per-model cache.models in planner->executor order a
   assert.equal(afterOneModel.cache.models[1].modelName, 'Gemini 4 Hydrogen');
   assert.equal(afterOneModel.cache.models[1].compacted, true);
   assert.equal(afterOneModel.cache.models[1].cachedPrefix, 0);
+});
+
+test('extractConversationTitle and listRecentConversations scan appDataDirs newest-first', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-ctx-test-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const idOld = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const idNew = 'bbbbbbbb-1111-2222-3333-444444444444';
+    const logsOld = join(appDir, 'brain', idOld, '.system_generated', 'logs');
+    const logsNew = join(appDir, 'brain', idNew, '.system_generated', 'logs');
+    mkdirSync(logsOld, { recursive: true });
+    mkdirSync(logsNew, { recursive: true });
+    mkdirSync(join(appDir, 'brain', 'not-a-uuid'), { recursive: true });
+
+    const fileOld = join(logsOld, 'transcript.jsonl');
+    const fileNew = join(logsNew, 'transcript_full.jsonl');
+
+    writeFileSync(
+      fileOld,
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        content: '<USER_REQUEST>\nOlder prompt\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nignored\n</ADDITIONAL_METADATA>',
+      }) + '\n',
+    );
+    writeFileSync(
+      fileNew,
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        content: '<USER_REQUEST>\nBuild companion VS Code extension\n</USER_REQUEST>',
+      }) + '\n',
+    );
+
+    const tOld = new Date('2026-12-03T10:00:00Z');
+    const tNew = new Date('2026-12-03T12:00:00Z');
+    utimesSync(fileOld, tOld, tOld);
+    utimesSync(fileNew, tNew, tNew);
+
+    assert.equal(extractConversationTitle(fileNew), 'Build companion VS Code extension');
+    assert.equal(extractConversationTitle(fileOld), 'Older prompt');
+
+    const recent = listRecentConversations({ appDataDirs: [appDir], limit: 10 });
+    assert.equal(recent.length, 2);
+    assert.equal(recent[0].id, idNew);
+    assert.equal(recent[0].title, 'Build companion VS Code extension');
+    assert.equal(recent[0].appName, 'antigravity');
+    assert.equal(recent[1].id, idOld);
+    assert.equal(recent[1].title, 'Older prompt');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
