@@ -7,6 +7,8 @@
 **Live session context window telemetry for Google Antigravity — in your side pane, using 0 extra LLM tokens.**
 
 [![Tests](https://github.com/souhhcong/antigravity-context-monitor/actions/workflows/test.yml/badge.svg)](https://github.com/souhhcong/antigravity-context-monitor/actions/workflows/test.yml)
+[![Open VSX Version](https://img.shields.io/open-vsx/v/souhhcong/antigravity-context-monitor?label=Open%20VSX&color=4c8bf5)](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)
+[![Open VSX Downloads](https://img.shields.io/open-vsx/dt/souhhcong/antigravity-context-monitor?color=22c55e)](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-22c55e)](#)
 [![LLM Overhead](https://img.shields.io/badge/LLM_overhead-0_tokens-4c8bf5)](#how-it-works)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a1a1aa)](LICENSE)
@@ -47,22 +49,26 @@ git clone https://github.com/souhhcong/antigravity-context-monitor.git ~/.gemini
 
 Once installed, open the **+** menu in Antigravity's right-hand auxiliary pane and select **Context**.
 
-### VS Code Extension
+### Antigravity IDE / VS Code Extension
 
-The VS Code Antigravity extension does not currently host aux-pane sidecars, so a companion VS Code extension is included in [`vscode-extension/`](vscode-extension/README.md) reusing the same parser and UI. Download the `.vsix` from the [latest release](https://github.com/souhhcong/antigravity-context-monitor/releases/latest) and install it:
+The VS Code Antigravity extension does not currently host aux-pane sidecars, so a companion extension in [`vscode-extension/`](vscode-extension/README.md) reuses the same parser and UI, with a Status Bar indicator and session switcher.
+
+**[Install from Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)**, or search for **Antigravity Context Monitor** in Antigravity IDE's Extensions view:
 
 ```bash
-code --install-extension antigravity-context-monitor-1.2.1.vsix --force   # or: antigravity-ide --install-extension ...
+antigravity-ide --install-extension souhhcong.antigravity-context-monitor
 ```
+
+For Microsoft VS Code, download the `.vsix` from the [latest release](https://github.com/souhhcong/antigravity-context-monitor/releases/latest) and run `code --install-extension <file>.vsix`.
 
 Or build it from source:
 
 ```bash
 node vscode-extension/scripts/package-vsix.mjs
-code --install-extension vscode-extension/antigravity-context-monitor-1.2.1.vsix --force
+code --install-extension vscode-extension/antigravity-context-monitor-*.vsix --force
 ```
 
-It automatically follows your newest active Antigravity session (with a Status Bar indicator and session switcher).
+It automatically follows your newest active Antigravity session.
 
 ## How It Works
 

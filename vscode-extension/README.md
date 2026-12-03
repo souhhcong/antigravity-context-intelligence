@@ -2,6 +2,14 @@
 
 Live session context window breakdown, prompt cache hit rates & 5-minute TTLs, and turn history for **Google Antigravity** inside VS Code — using **0 extra LLM tokens** and **zero npm dependencies**.
 
+[![Open VSX Version](https://img.shields.io/open-vsx/v/souhhcong/antigravity-context-monitor?label=Open%20VSX&color=4c8bf5)](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)
+[![Open VSX Downloads](https://img.shields.io/open-vsx/dt/souhhcong/antigravity-context-monitor?color=22c55e)](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/souhhcong/antigravity-context-monitor/main/assets/preview.png" alt="Overview tab: context usage bar, category breakdown, and per-model cache TTL countdowns" width="360" />
+  <img src="https://raw.githubusercontent.com/souhhcong/antigravity-context-monitor/main/assets/preview-history.png" alt="History tab: per-model turn history chart and top context hogs" width="360" />
+</p>
+
 ## Features
 
 - **Activity Bar / Secondary Side Bar View** — Click the **Context Monitor** icon in the Activity Bar (or drag the view into your right Secondary Side Bar next to Antigravity).
@@ -11,19 +19,23 @@ Live session context window breakdown, prompt cache hit rates & 5-minute TTLs, a
 
 ## Install
 
-Download `antigravity-context-monitor-1.2.1.vsix` from the [latest release](https://github.com/souhhcong/antigravity-context-monitor/releases/latest), then:
+**Antigravity IDE / VSCodium / other Open VSX editors:** open the Extensions view, search for **Antigravity Context Monitor**, and click Install. Or install from the command line:
 
 ```bash
-code --install-extension antigravity-context-monitor-1.2.1.vsix --force
+antigravity-ide --install-extension souhhcong.antigravity-context-monitor
 ```
 
-In Antigravity IDE, use **Extensions → … → Install from VSIX…**, or the `antigravity-ide --install-extension` CLI.
+**VS Code:** download the `.vsix` from the [latest release](https://github.com/souhhcong/antigravity-context-monitor/releases/latest), then:
+
+```bash
+code --install-extension antigravity-context-monitor-<version>.vsix --force
+```
 
 ## Install Locally from Source
 
 ```bash
 node vscode-extension/scripts/package-vsix.mjs
-code --install-extension vscode-extension/antigravity-context-monitor-1.2.1.vsix --force
+code --install-extension vscode-extension/antigravity-context-monitor-*.vsix --force
 ```
 
 ## Releasing
