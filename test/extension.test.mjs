@@ -1,0 +1,183 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import Module, { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { buildVsix, installVsix } from './helpers/zip.mjs';
+
+// Installs the built .vsix into a folder whose path has spaces and non-ASCII
+// characters (like a Windows profile), then activates the real extension.cjs
+// against a minimal stand-in for the `vscode` API. Runs on Windows, macOS and
+// Linux in CI, so it covers each OS's homedir lookup, path handling and the
+// file:// import of the bundled parser.
+
+const ID = 'cccccccc-1111-2222-3333-444444444444';
+const require = createRequire(import.meta.url);
+
+function makeVscodeStub() {
+  const calls = { commands: new Map(), views: new Map(), statusBar: null, executed: [] };
+  const disposable = { dispose() {} };
+  class MarkdownString {
+    constructor() {
+      this.value = '';
+    }
+    appendMarkdown(s) {
+      this.value += s;
+      return this;
+    }
+  }
+  const vscode = {
+    StatusBarAlignment: { Left: 1, Right: 2 },
+    MarkdownString,
+    Uri: {
+      joinPath: (base, ...parts) => ({ fsPath: join(base.fsPath, ...parts) }),
+    },
+    window: {
+      createStatusBarItem() {
+        calls.statusBar = { text: '', tooltip: '', visible: false, show() { this.visible = true; }, hide() { this.visible = false; }, dispose() {} };
+        return calls.statusBar;
+      },
+      registerWebviewViewProvider(id, provider) {
+        calls.views.set(id, provider);
+        return disposable;
+      },
+      showQuickPick: async () => undefined,
+    },
+    commands: {
+      registerCommand(id, fn) {
+        calls.commands.set(id, fn);
+        return disposable;
+      },
+      executeCommand: async (id) => {
+        calls.executed.push(id);
+      },
+    },
+    workspace: {
+      getConfiguration: () => ({ get: (_key, fallback) => fallback }),
+      onDidChangeConfiguration: () => disposable,
+    },
+  };
+  return { vscode, calls };
+}
+
+function makeWebviewView() {
+  const posted = [];
+  let onMessage = null;
+  const view = {
+    visible: true,
+    webview: {
+      options: {},
+      html: '',
+      cspSource: 'vscode-webview://test',
+      asWebviewUri: (uri) => pathToFileURL(uri.fsPath).href,
+      postMessage: async (msg) => {
+        posted.push(msg);
+        return true;
+      },
+      onDidReceiveMessage: (fn) => {
+        onMessage = fn;
+        return { dispose() {} };
+      },
+    },
+    onDidDispose: () => ({ dispose() {} }),
+    onDidChangeVisibility: () => ({ dispose() {} }),
+  };
+  return { view, posted, send: (msg) => onMessage(msg) };
+}
+
+async function waitFor(check, what, timeoutMs = 5000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const value = check();
+    if (value) return value;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+test('installed extension activates and shows the latest session on this OS', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-ext-'));
+  const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, DATA: process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR };
+  const originalLoad = Module._load;
+  let ext;
+  t.after(() => {
+    ext?.deactivate();
+    Module._load = originalLoad;
+    for (const [k, v] of Object.entries({ HOME: savedEnv.HOME, USERPROFILE: savedEnv.USERPROFILE, ANTIGRAVITY_EXECUTABLE_DATA_DIR: savedEnv.DATA })) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // 1. Install the real package somewhere awkward.
+  const { pkg, vsixPath } = buildVsix();
+  const installDir = join(root, 'Jöhn Doe', '.vscode', 'extensions', `${pkg.publisher}.${pkg.name}-${pkg.version}`);
+  installVsix(vsixPath, installDir);
+
+  // 2. A home directory with one Antigravity session. os.homedir() reads HOME
+  //    on macOS/Linux and USERPROFILE on Windows, so set both.
+  const home = join(root, 'Jöhn Doe');
+  const logs = join(home, '.gemini', 'antigravity', 'brain', ID, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(
+    join(logs, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\nPort it to Windows\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-03T15:04:10Z', model: 'gemini-4-neon-high', input_tokens: 230000, cache_read_tokens: 5600, output_tokens: 300 }),
+    ].join('\r\n') + '\r\n',
+  );
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+
+  // 3. Load extension.cjs with `vscode` resolved to the stand-in.
+  const { vscode, calls } = makeVscodeStub();
+  Module._load = function load(request, ...rest) {
+    return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
+  };
+  ext = require(join(installDir, pkg.main));
+
+  const context = { extensionPath: installDir, extensionUri: { fsPath: installDir }, subscriptions: [] };
+  ext.activate(context);
+
+  // Everything package.json contributes is registered.
+  for (const cmd of pkg.contributes.commands) {
+    assert.ok(calls.commands.has(cmd.command), `command ${cmd.command} registered`);
+  }
+  for (const view of Object.values(pkg.contributes.views).flat()) {
+    assert.ok(calls.views.has(view.id), `view ${view.id} registered`);
+  }
+
+  // 4. Status bar picks up the session (230K + 5.6K cached of a 1M window).
+  await waitFor(() => calls.statusBar.text.includes('%'), 'status bar update');
+  assert.equal(calls.statusBar.text, '$(pulse) 24% · 235.6K/1M');
+  assert.equal(calls.statusBar.visible, true);
+  assert.match(calls.statusBar.tooltip.value, /Port it to Windows/);
+
+  // 5. The webview gets HTML that points at the installed media files, and
+  //    answers a fetch with the session snapshot.
+  const { view, posted, send } = makeWebviewView();
+  calls.views.get('antigravityContextMonitor.view').resolveWebviewView(view);
+  assert.match(view.webview.html, /Content-Security-Policy/);
+  assert.ok(view.webview.html.includes(pathToFileURL(join(installDir, 'media', 'app.js')).href), 'app.js URI');
+  assert.ok(view.webview.html.includes(pathToFileURL(join(installDir, 'media', 'styles.css')).href), 'styles.css URI');
+
+  await send({ type: 'fetchContext', reqId: 1, etag: '' });
+  const reply = await waitFor(() => posted.find((m) => m.type === 'fetchContextResult' && m.reqId === 1), 'fetch reply');
+  assert.equal(reply.error, undefined);
+  assert.equal(reply.data.conversationId, ID);
+  assert.equal(reply.data.hasData, true);
+  assert.equal(reply.data.currentContext, 235600);
+
+  // A repeat fetch with the returned etag is answered as unchanged.
+  await send({ type: 'fetchContext', reqId: 2, etag: reply.data.etag });
+  const again = await waitFor(() => posted.find((m) => m.reqId === 2), 'second fetch reply');
+  assert.equal(again.data.unchanged, true);
+
+  // 6. The open command focuses the view.
+  await calls.commands.get('antigravityContextMonitor.open')();
+  assert.deepEqual(calls.executed, ['antigravityContextMonitor.view.focus']);
+});

@@ -53,19 +53,54 @@ const DYNAMIC_KEYS = [
 const SCALABLE_KEYS = [...DYNAMIC_KEYS, 'summary'];
 
 /**
- * Locate Antigravity app data directories containing a `brain/` folder.
+ * True when running inside Windows Subsystem for Linux.
  */
-export function findAppDataDirs() {
-  const dataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  if (dataDir) {
-    for (let d = dataDir; d !== dirname(d); d = dirname(d)) {
-      if (basename(d) !== 'sidecar_data') continue;
-      const appData = dirname(d);
-      return existsSync(join(appData, 'brain')) ? [appData] : [];
+export function isWsl({ env = process.env, platform = process.platform, procVersion } = {}) {
+  if (platform !== 'linux') return false;
+  if (env.WSL_DISTRO_NAME || env.WSL_INTEROP) return true;
+  let version = procVersion;
+  if (version === undefined) {
+    try {
+      version = readFileSync('/proc/version', 'utf-8');
+    } catch {
+      version = '';
     }
-    return [];
   }
-  const root = join(homedir(), '.gemini');
+  return /microsoft|wsl/i.test(version);
+}
+
+const WINDOWS_SYSTEM_PROFILES = new Set(['all users', 'default', 'default user', 'public', 'desktop.ini']);
+
+/**
+ * Windows `%USERPROFILE%\.gemini` folders as seen from WSL (`/mnt/<drive>/Users/<name>/.gemini`).
+ * Antigravity runs on Windows, so from inside WSL its transcripts live on the Windows side.
+ */
+export function wslWindowsGeminiRoots({ mountRoot = '/mnt' } = {}) {
+  const roots = [];
+  let drives = [];
+  try {
+    drives = readdirSync(mountRoot).filter((d) => /^[a-z]$/i.test(d)).sort();
+  } catch {
+    return roots;
+  }
+  for (const drive of drives) {
+    const usersDir = join(mountRoot, drive, 'Users');
+    let users = [];
+    try {
+      users = readdirSync(usersDir).sort();
+    } catch {
+      continue;
+    }
+    for (const user of users) {
+      if (WINDOWS_SYSTEM_PROFILES.has(user.toLowerCase())) continue;
+      const root = join(usersDir, user, '.gemini');
+      if (existsSync(root)) roots.push(root);
+    }
+  }
+  return roots;
+}
+
+function appDataDirsUnder(root) {
   try {
     return readdirSync(root)
       .sort()
@@ -74,6 +109,40 @@ export function findAppDataDirs() {
   } catch {
     return [];
   }
+}
+
+/**
+ * Locate Antigravity app data directories containing a `brain/` folder.
+ *
+ * Looks in `~/.gemini/*` on every OS (macOS, Linux, Windows `%USERPROFILE%`).
+ * Inside WSL it also looks in the Windows profiles under `/mnt/<drive>/Users`,
+ * since Antigravity itself runs on the Windows side.
+ */
+export function findAppDataDirs({
+  env = process.env,
+  home = homedir(),
+  platform = process.platform,
+  procVersion,
+  wslMountRoot = '/mnt',
+} = {}) {
+  const dataDir = env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  if (dataDir) {
+    for (let d = dataDir; d !== dirname(d); d = dirname(d)) {
+      if (basename(d) !== 'sidecar_data') continue;
+      const appData = dirname(d);
+      return existsSync(join(appData, 'brain')) ? [appData] : [];
+    }
+    return [];
+  }
+  const dirs = appDataDirsUnder(join(home, '.gemini'));
+  if (isWsl({ env, platform, procVersion })) {
+    for (const root of wslWindowsGeminiRoots({ mountRoot: wslMountRoot })) {
+      for (const dir of appDataDirsUnder(root)) {
+        if (!dirs.includes(dir)) dirs.push(dir);
+      }
+    }
+  }
+  return dirs;
 }
 
 /**
