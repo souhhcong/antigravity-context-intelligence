@@ -204,7 +204,7 @@ html, body {
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
-  min-width: 96px;
+  min-width: 128px;
   padding: 4px;
   background: var(--cm-card);
   border: 1px solid var(--cm-card-border);
@@ -227,6 +227,7 @@ html, body {
   font: inherit;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--cm-fg-2);
   cursor: pointer;
 }

@@ -6,13 +6,14 @@
 
 **Live session context window telemetry for Google Antigravity — in your side pane, using 0 extra LLM tokens.**
 
+[![Tests](https://github.com/souhhcong/antigravity-context-monitor/actions/workflows/test.yml/badge.svg)](https://github.com/souhhcong/antigravity-context-monitor/actions/workflows/test.yml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-22c55e)](#)
 [![LLM Overhead](https://img.shields.io/badge/LLM_overhead-0_tokens-4c8bf5)](#how-it-works)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a1a1aa)](LICENSE)
 
 <br />
 
-<img src="assets/preview.svg" alt="Context Monitor side pane preview" width="420" />
+<img src="assets/preview.png" alt="Context Monitor side pane preview" width="420" />
 
 </div>
 
@@ -25,7 +26,7 @@
 - **Orchestrator Model Tracking** — Automatically detects plan-execute sessions (e.g. `Gemini 4 Neon · Hydrogen`) and shows which model ran each individual turn.
 - **Cache & Turn Telemetry** — Displays prompt cache hit rate, cached prefix, new input, last output, peak context, total output, and transcript file size.
 - **Interactive Turn History Sparkline** — Hover any turn along the timeline to inspect its exact token count, delta, cache rate, output tokens, and compaction events.
-- **Configurable Context Ceiling** — Click the window limit (e.g. `128K`) to switch between **Auto** and fixed ceilings (`128K`, `200K`, `256K`, `512K`, `1M`, `2M`).
+- **Configurable Context Ceiling** — Click the window limit (e.g. `1M`) to switch between **Auto** (model maximum) and fixed ceilings (`128K`, `200K`, `250K · Compact`, `256K`, `400K`, `512K`, `1M`, `2M`).
 - **Native Antigravity Theme** — Adapts seamlessly to Antigravity's light/dark theme tokens and typography (`Google Sans Flex`).
 
 ## Quick Install

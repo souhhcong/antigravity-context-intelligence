@@ -2,7 +2,8 @@
   const POLL_VISIBLE_MS = 1500;
   const POLL_HIDDEN_MS = 5000;
   const LIMIT_STORAGE_KEY = 'agy-ctx-limit';
-  const AUTO_TIERS = [128_000, 200_000, 256_000, 512_000, 1_000_000, 2_000_000];
+  const LIMIT_PRESETS = [128_000, 200_000, 250_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
+  const AUTO_TIERS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
   const $ = (id) => document.getElementById(id);
@@ -24,7 +25,7 @@
       const saved = localStorage.getItem(LIMIT_STORAGE_KEY);
       if (saved === 'auto') return 'auto';
       const n = Number(saved);
-      if (AUTO_TIERS.includes(n)) return String(n);
+      if (LIMIT_PRESETS.includes(n)) return String(n);
     } catch {
       // Ignore unavailable storage in restricted origins.
     }
@@ -290,7 +291,9 @@
     limitBtn.title =
       state.limitSetting === 'auto'
         ? `Auto (${fmtLimit(limit)} model max) · Click to change`
-        : `Custom limit (${fmtLimit(limit)}) · Click to change`;
+        : state.limitSetting === '250000'
+          ? 'Autocompact target (250K) · Click to change'
+          : `Custom limit (${fmtLimit(limit)}) · Click to change`;
     updateLimitMenuUI(snap);
 
     setBarSegment('.seg-tool', tool, limit);

@@ -1,6 +1,6 @@
 {
   "name": "context_monitor",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "type": "module",
   "description": "Live session context monitor sidecar"
 }
