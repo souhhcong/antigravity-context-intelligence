@@ -3,8 +3,23 @@
   const POLL_HIDDEN_MS = 5000;
   const CACHE_TTL_MS = 5 * 60 * 1000;
   const LIMIT_STORAGE_KEY = 'agy-ctx-limit';
-  const LIMIT_PRESETS = [128_000, 200_000, 250_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
+  const COMPACT_STORAGE_KEY = 'agy-ctx-compact-at';
+  const LIMIT_PRESETS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
   const AUTO_TIERS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
+  const COMPACT_PRESETS = new Set([
+    'off',
+    '128000',
+    '150000',
+    '200000',
+    '250000',
+    '400000',
+    '512000',
+    'pct:75',
+    'pct:80',
+    'pct:85',
+  ]);
+  const MODEL_PALETTE_DARK = ['#4c8bf5', '#f97316', '#a855f7', '#22c55e', '#06b6d4'];
+  const MODEL_PALETTE_LIGHT = ['#3b82f6', '#ea580c', '#9333ea', '#16a34a', '#0891b2'];
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
   const CATEGORIES = [
@@ -23,12 +38,15 @@
 
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
+  const initialTab = params.get('tab') === 'history' ? 'history' : 'overview';
 
   const state = {
     convId: '',
     etag: '',
     snapshot: null,
+    tab: initialTab,
     limitSetting: loadLimitSetting(),
+    compactSetting: loadCompactSetting(),
     hoverTurnIdx: null,
     chartPoints: [],
     chartWidth: 320,
@@ -56,6 +74,27 @@
     }
   }
 
+  function loadCompactSetting() {
+    const paramVal = params.get('compact');
+    if (paramVal && COMPACT_PRESETS.has(paramVal)) return paramVal;
+    try {
+      const saved = localStorage.getItem(COMPACT_STORAGE_KEY);
+      if (saved && COMPACT_PRESETS.has(saved)) return saved;
+    } catch {
+      // Ignore unavailable storage.
+    }
+    return 'off';
+  }
+
+  function saveCompactSetting(val) {
+    state.compactSetting = COMPACT_PRESETS.has(val) ? val : 'off';
+    try {
+      localStorage.setItem(COMPACT_STORAGE_KEY, state.compactSetting);
+    } catch {
+      // Ignore unavailable storage.
+    }
+  }
+
   function syncScheme() {
     const probe = document.createElement('span');
     probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #f7f7f8)';
@@ -73,7 +112,10 @@
     }
   }
   syncScheme();
-  new MutationObserver(syncScheme).observe(document.documentElement, {
+  new MutationObserver(() => {
+    syncScheme();
+    if (state.snapshot?.hasData) renderChart(state.snapshot);
+  }).observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['style'],
   });
@@ -93,13 +135,6 @@
     }
     const k = Math.round(v / 1_000);
     return `${k}K`;
-  }
-
-  function fmtBytes(bytes) {
-    const b = Math.max(0, Number(bytes) || 0);
-    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
-    if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
-    return `${b} B`;
   }
 
   function fmtPct(part, total) {
@@ -125,6 +160,27 @@
     return resolveAutoLimit(snap);
   }
 
+  function resolveCompactTarget(limit) {
+    const s = state.compactSetting;
+    if (!s || s === 'off') return null;
+    if (s.startsWith('pct:')) {
+      const pct = Number(s.slice(4));
+      if (Number.isFinite(pct) && pct > 0 && limit > 0) {
+        return Math.round((limit * pct) / 100);
+      }
+      return null;
+    }
+    const n = Number(s);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  function formatCompactLabel() {
+    const s = state.compactSetting;
+    if (!s || s === 'off') return 'Off';
+    if (s.startsWith('pct:')) return `${s.slice(4)}%`;
+    return fmtLimit(Number(s));
+  }
+
   function currentConv() {
     return window.sidecar?.conversationId || params.get('conversationId') || '';
   }
@@ -139,6 +195,21 @@
     return res.json();
   }
 
+  function switchTab(tabName) {
+    state.tab = tabName === 'history' ? 'history' : 'overview';
+    const isHistory = state.tab === 'history';
+    $('tabbtn-overview').classList.toggle('active', !isHistory);
+    $('tabbtn-overview').setAttribute('aria-selected', String(!isHistory));
+    $('tabbtn-history').classList.toggle('active', isHistory);
+    $('tabbtn-history').setAttribute('aria-selected', String(isHistory));
+    $('tab-overview').classList.toggle('hidden', isHistory);
+    $('tab-history').classList.toggle('hidden', !isHistory);
+
+    if (isHistory && state.snapshot?.hasData) {
+      requestAnimationFrame(() => renderChart(state.snapshot));
+    }
+  }
+
   function updateLimitMenuUI(snap = state.snapshot) {
     const menu = $('limit-menu');
     const autoLimit = resolveAutoLimit(snap);
@@ -147,6 +218,49 @@
         opt.textContent = `Auto (${fmtLimit(autoLimit)})`;
       }
       opt.classList.toggle('active', opt.dataset.limit === state.limitSetting);
+    }
+  }
+
+  function updateCompactMenuUI() {
+    const menu = $('compact-menu');
+    for (const opt of menu.querySelectorAll('.limit-opt')) {
+      opt.classList.toggle('active', opt.dataset.compact === state.compactSetting);
+    }
+  }
+
+  function renderCompactControl(ctx, limit) {
+    const target = resolveCompactTarget(limit);
+    const btn = $('compact-btn');
+    const statusEl = $('compact-status');
+    const marker = $('compact-marker');
+
+    btn.textContent = formatCompactLabel();
+    updateCompactMenuUI();
+
+    if (!target) {
+      statusEl.textContent = '';
+      statusEl.classList.add('hidden');
+      statusEl.classList.remove('reached');
+      marker.classList.add('hidden');
+      marker.classList.remove('reached');
+      return;
+    }
+
+    const reached = ctx >= target;
+    const rem = Math.max(0, target - ctx);
+    statusEl.textContent = reached ? 'Compact ready' : `${fmtTok(rem)} left`;
+    statusEl.classList.remove('hidden');
+    statusEl.classList.toggle('reached', reached);
+
+    if (limit > 0 && target < limit) {
+      const pct = Math.min(100, Math.max(0, (target / limit) * 100));
+      marker.style.left = `${pct.toFixed(2)}%`;
+      marker.title = `Autocompact at ${fmtTok(target)} (${Math.round(pct)}%)`;
+      marker.classList.remove('hidden');
+      marker.classList.toggle('reached', reached);
+    } else {
+      marker.classList.add('hidden');
+      marker.classList.remove('reached');
     }
   }
 
@@ -313,24 +427,72 @@
     }
   }
 
+  function buildModelColorMap(snap) {
+    const palette =
+      document.documentElement.dataset.theme === 'light' ? MODEL_PALETTE_LIGHT : MODEL_PALETTE_DARK;
+    const map = new Map();
+    const assign = (name) => {
+      if (!name || map.has(name)) return;
+      map.set(name, palette[map.size % palette.length]);
+    };
+    if (snap?.plannerModelName) assign(snap.plannerModelName);
+    if (snap?.executorModelName) assign(snap.executorModelName);
+    for (const t of snap?.turns || []) {
+      if (t.modelName) assign(t.modelName);
+    }
+    if (map.size === 0) map.set('Model', palette[0]);
+    return map;
+  }
+
+  function renderChartLegend(colorMap) {
+    const legendEl = $('chart-legend');
+    legendEl.innerHTML = '';
+    if (colorMap.size <= 1) {
+      legendEl.classList.add('hidden');
+      return;
+    }
+    legendEl.classList.remove('hidden');
+    for (const [name, color] of colorMap.entries()) {
+      const item = document.createElement('span');
+      item.className = 'legend-item';
+      const dot = document.createElement('span');
+      dot.className = 'legend-dot';
+      dot.style.background = color;
+      const text = document.createElement('span');
+      text.textContent = name;
+      item.append(dot, text);
+      legendEl.appendChild(item);
+    }
+  }
+
   function renderTurnDetail(snap) {
     const box = $('turn-detail');
-    const primary = $('turn-detail-primary');
+    const dotEl = $('turn-detail-dot');
+    const titleEl = $('turn-detail-title');
     const secondary = $('turn-detail-secondary');
     const turns = snap?.turns || [];
     if (state.hoverTurnIdx == null || !turns[state.hoverTurnIdx]) {
-      primary.textContent = 'Hover a turn for details';
+      dotEl.classList.add('hidden');
+      titleEl.textContent = 'Hover a turn for details';
       secondary.textContent = '';
       box.classList.remove('active');
       return;
     }
     const t = turns[state.hoverTurnIdx];
+    const colorMap = buildModelColorMap(snap);
+    if (colorMap.size > 1 && t.modelName && colorMap.has(t.modelName)) {
+      dotEl.style.background = colorMap.get(t.modelName);
+      dotEl.classList.remove('hidden');
+    } else {
+      dotEl.classList.add('hidden');
+    }
+
     const limit = resolveLimit(snap);
     const pct = limit > 0 ? ((t.contextTokens / limit) * 100).toFixed(1) : '0.0';
     const deltaPrefix = t.deltaTokens >= 0 ? '+' : '';
     const cachePct = Math.round((t.cacheRate || 0) * 100);
     const compactTag = t.compacted ? ' · compacted' : '';
-    primary.textContent = `Turn ${t.turn}${t.modelName ? ` · ${t.modelName}` : ''}`;
+    titleEl.textContent = `Turn ${t.turn}${t.modelName ? ` · ${t.modelName}` : ''}`;
     secondary.textContent = `${fmtTok(t.contextTokens)} (${pct}%) · ${deltaPrefix}${fmtTok(t.deltaTokens)} · ${cachePct}% cached · ${fmtTok(t.outputTokens)} out${compactTag}`;
     box.classList.add('active');
   }
@@ -339,24 +501,31 @@
     const turns = snap?.turns || [];
     const chartEl = $('history-chart');
     const areaEl = $('chart-area');
-    const lineEl = $('chart-line');
+    const compactLineEl = $('chart-compact-line');
+    const segsEl = $('chart-segments');
     const dotsEl = $('chart-dots');
     const activeDot = $('chart-active-dot');
     const crosshair = $('chart-crosshair');
 
+    segsEl.innerHTML = '';
     dotsEl.innerHTML = '';
     state.chartPoints = [];
 
+    const colorMap = buildModelColorMap(snap);
+    renderChartLegend(colorMap);
+    const fallbackColor = colorMap.values().next().value || '#4c8bf5';
+    const colorOf = (t) => (t?.modelName && colorMap.get(t.modelName)) || fallbackColor;
+
     if (!turns.length) {
       areaEl.setAttribute('d', '');
-      lineEl.setAttribute('d', '');
+      compactLineEl.classList.add('hidden');
       activeDot.classList.add('hidden');
       crosshair.classList.add('hidden');
       return;
     }
 
     const W = Math.max(180, Math.round(chartEl.clientWidth || state.chartWidth || 320));
-    const H = 88;
+    const H = 96;
     state.chartWidth = W;
     chartEl.setAttribute('viewBox', `0 0 ${W} ${H}`);
     crosshair.setAttribute('y2', String(H - 6));
@@ -381,7 +550,7 @@
       const x = turns.length === 1 ? padX + usableW : padX + (i / (turns.length - 1)) * usableW;
       const ratio = Math.min(1, Math.max(0, (t.contextTokens - yBottom) / span));
       const y = padTop + (1 - ratio) * usableH;
-      return { x: Number(x.toFixed(2)), y: Number(y.toFixed(2)), idx: i };
+      return { x: Number(x.toFixed(2)), y: Number(y.toFixed(2)), idx: i, color: colorOf(t) };
     });
     state.chartPoints = pts;
 
@@ -391,9 +560,45 @@
       pts.length === 1
         ? `M${padX} ${pts[0].y} L${pts[0].x} ${pts[0].y} L${pts[0].x} ${baseY} L${padX} ${baseY} Z`
         : `${lineCmds} L${pts[pts.length - 1].x} ${baseY} L${pts[0].x} ${baseY} Z`;
-
-    lineEl.setAttribute('d', pts.length === 1 ? `M${padX} ${pts[0].y} L${pts[0].x} ${pts[0].y}` : lineCmds);
     areaEl.setAttribute('d', areaCmds);
+
+    const limit = resolveLimit(snap);
+    const compactTarget = resolveCompactTarget(limit);
+    if (compactTarget && compactTarget >= yBottom && compactTarget <= yTop) {
+      const cRatio = Math.min(1, Math.max(0, (compactTarget - yBottom) / span));
+      const cy = Number((padTop + (1 - cRatio) * usableH).toFixed(2));
+      compactLineEl.setAttribute('x1', String(padX));
+      compactLineEl.setAttribute('x2', String(W - padX));
+      compactLineEl.setAttribute('y1', String(cy));
+      compactLineEl.setAttribute('y2', String(cy));
+      compactLineEl.classList.remove('hidden');
+    } else {
+      compactLineEl.classList.add('hidden');
+    }
+
+    if (pts.length === 1) {
+      const seg = document.createElementNS(SVG_NS, 'line');
+      seg.setAttribute('class', 'chart-seg');
+      seg.setAttribute('x1', String(padX));
+      seg.setAttribute('y1', String(pts[0].y));
+      seg.setAttribute('x2', String(pts[0].x));
+      seg.setAttribute('y2', String(pts[0].y));
+      seg.setAttribute('stroke', pts[0].color);
+      segsEl.appendChild(seg);
+    } else {
+      for (let i = 1; i < pts.length; i++) {
+        const a = pts[i - 1];
+        const b = pts[i];
+        const seg = document.createElementNS(SVG_NS, 'line');
+        seg.setAttribute('class', 'chart-seg');
+        seg.setAttribute('x1', String(a.x));
+        seg.setAttribute('y1', String(a.y));
+        seg.setAttribute('x2', String(b.x));
+        seg.setAttribute('y2', String(b.y));
+        seg.setAttribute('stroke', b.color);
+        segsEl.appendChild(seg);
+      }
+    }
 
     const dotR = pts.length <= 24 ? 2.4 : pts.length <= 45 ? 1.9 : 1.5;
     for (let i = 0; i < pts.length; i++) {
@@ -403,6 +608,7 @@
       c.setAttribute('cx', String(p.x));
       c.setAttribute('cy', String(p.y));
       c.setAttribute('r', String(dotR));
+      c.setAttribute('fill', p.color);
       dotsEl.appendChild(c);
     }
 
@@ -411,6 +617,8 @@
     activeDot.setAttribute('cx', String(fp.x));
     activeDot.setAttribute('cy', String(fp.y));
     activeDot.setAttribute('r', '4');
+    activeDot.setAttribute('fill', fp.color);
+    activeDot.style.filter = `drop-shadow(0 0 4px ${fp.color})`;
     activeDot.classList.remove('hidden');
 
     if (state.hoverTurnIdx != null && pts[state.hoverTurnIdx]) {
@@ -455,12 +663,11 @@
     limitBtn.title =
       state.limitSetting === 'auto'
         ? `Auto (${fmtLimit(limit)} model max) · Click to change`
-        : state.limitSetting === '250000'
-          ? 'Autocompact target (250K) · Click to change'
-          : `Custom limit (${fmtLimit(limit)}) · Click to change`;
+        : `Custom limit (${fmtLimit(limit)}) · Click to change`;
     updateLimitMenuUI(snap);
 
     renderBreakdown(bd, limit, free);
+    renderCompactControl(ctx, limit);
 
     const cache = snap.cache || {};
     $('cache-rate').textContent = `${Math.round((cache.cacheRate || 0) * 100)}% cached`;
@@ -468,18 +675,21 @@
     renderCacheTTL(snap);
     $('kv-new').textContent = fmtTok(cache.newInput);
     $('kv-last-out').textContent = fmtTok(cache.lastOutput);
-    $('kv-peak').textContent = `${fmtTok(cache.peakContext)} (${fmtPct(cache.peakContext, limit)})`;
     $('kv-total-out').textContent = fmtTok(cache.totalOutput);
-    $('kv-transcript').textContent = fmtBytes(cache.transcriptBytes);
 
     renderHogs(snap);
 
-    $('turn-count').textContent = String(snap.turnCount || 0);
+    const turnStr = String(snap.turnCount || 0);
+    $('turn-count').textContent = turnStr;
+    $('tab-turn-badge').textContent = turnStr;
+
     if (state.hoverTurnIdx != null && state.hoverTurnIdx >= (snap.turns?.length || 0)) {
       state.hoverTurnIdx = null;
     }
     renderTurnDetail(snap);
-    renderChart(snap);
+    if (state.tab === 'history') {
+      renderChart(snap);
+    }
   }
 
   async function poll() {
@@ -512,6 +722,11 @@
     }, delay);
   }
 
+  // Tab switching
+  $('tabbtn-overview').addEventListener('click', () => switchTab('overview'));
+  $('tabbtn-history').addEventListener('click', () => switchTab('history'));
+  switchTab(state.tab);
+
   // Collapsible sections
   for (const btn of document.querySelectorAll('.sec-toggle')) {
     btn.addEventListener('click', () => {
@@ -522,28 +737,58 @@
     });
   }
 
-  // Limit selector popover
+  // Popover menus (limit & autocompact)
   const limitBtn = $('limit-btn');
   const limitMenu = $('limit-menu');
+  const compactBtn = $('compact-btn');
+  const compactMenu = $('compact-menu');
+
+  function closeMenus() {
+    limitMenu.classList.add('hidden');
+    limitBtn.setAttribute('aria-expanded', 'false');
+    compactMenu.classList.add('hidden');
+    compactBtn.setAttribute('aria-expanded', 'false');
+  }
+
   limitBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     const opening = limitMenu.classList.contains('hidden');
-    limitMenu.classList.toggle('hidden', !opening);
-    limitBtn.setAttribute('aria-expanded', String(opening));
-    updateLimitMenuUI();
+    closeMenus();
+    if (opening) {
+      limitMenu.classList.remove('hidden');
+      limitBtn.setAttribute('aria-expanded', 'true');
+      updateLimitMenuUI();
+    }
   });
   limitMenu.addEventListener('click', (e) => {
     const opt = e.target.closest('.limit-opt');
     if (!opt) return;
     saveLimitSetting(opt.dataset.limit || 'auto');
-    limitMenu.classList.add('hidden');
-    limitBtn.setAttribute('aria-expanded', 'false');
+    closeMenus();
     if (state.snapshot) render(state.snapshot);
   });
+
+  compactBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const opening = compactMenu.classList.contains('hidden');
+    closeMenus();
+    if (opening) {
+      compactMenu.classList.remove('hidden');
+      compactBtn.setAttribute('aria-expanded', 'true');
+      updateCompactMenuUI();
+    }
+  });
+  compactMenu.addEventListener('click', (e) => {
+    const opt = e.target.closest('.limit-opt');
+    if (!opt) return;
+    saveCompactSetting(opt.dataset.compact || 'off');
+    closeMenus();
+    if (state.snapshot) render(state.snapshot);
+  });
+
   document.addEventListener('click', (e) => {
     if (!e.target.closest('.limit-wrap')) {
-      limitMenu.classList.add('hidden');
-      limitBtn.setAttribute('aria-expanded', 'false');
+      closeMenus();
     }
   });
 
@@ -552,7 +797,7 @@
   const chartWrap = chart.parentElement;
   if (typeof ResizeObserver !== 'undefined' && chartWrap) {
     new ResizeObserver(() => {
-      if (!state.snapshot) return;
+      if (!state.snapshot || state.tab !== 'history') return;
       const w = Math.max(180, Math.round(chart.clientWidth || 0));
       if (w && w !== state.chartWidth) renderChart(state.snapshot);
     }).observe(chartWrap);

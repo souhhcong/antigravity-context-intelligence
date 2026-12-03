@@ -587,7 +587,7 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
   const topHogs = allHogs
     .filter((h) => h.tokens >= 50)
     .sort((a, b) => b.tokens - a.tokens)
-    .slice(0, 5);
+    .slice(0, 8);
 
   return {
     hasData: turns.length > 0,

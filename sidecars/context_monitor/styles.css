@@ -114,7 +114,7 @@ html, body {
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 14px;
+  margin-bottom: 10px;
 }
 
 .title {
@@ -150,6 +150,54 @@ html, body {
 .empty-sub {
   font-size: 12px;
   color: var(--cm-fg-muted);
+}
+
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  border-bottom: 1px solid var(--cm-border);
+  margin-bottom: 14px;
+}
+
+.tab {
+  appearance: none;
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  padding: 6px 2px 7px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--cm-fg-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease;
+}
+
+.tab:hover {
+  color: var(--cm-fg);
+}
+
+.tab.active {
+  color: var(--cm-fg);
+  border-bottom-color: var(--c-files);
+}
+
+.tab-badge {
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--cm-track);
+  color: var(--cm-fg-muted);
+}
+
+.tab.active .tab-badge {
+  color: var(--cm-fg-2);
 }
 
 .usage-section {
@@ -218,7 +266,7 @@ html, body {
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
-  min-width: 128px;
+  min-width: 118px;
   padding: 4px;
   background: var(--cm-card);
   border: 1px solid var(--cm-card-border);
@@ -257,6 +305,11 @@ html, body {
   font-weight: 500;
 }
 
+.seg-bar-wrap {
+  position: relative;
+  width: 100%;
+}
+
 .seg-bar {
   display: flex;
   align-items: stretch;
@@ -266,6 +319,23 @@ html, body {
   border-radius: 999px;
   background: var(--cm-track);
   overflow: hidden;
+}
+
+.compact-marker {
+  position: absolute;
+  top: -2px;
+  width: 2px;
+  height: 10px;
+  border-radius: 1px;
+  background: var(--c-ttl-warn);
+  transform: translateX(-50%);
+  pointer-events: none;
+  opacity: 0.85;
+}
+
+.compact-marker.reached {
+  opacity: 1;
+  box-shadow: 0 0 6px color-mix(in srgb, var(--c-ttl-warn) 70%, transparent);
 }
 
 .seg {
@@ -306,7 +376,7 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin-bottom: 16px;
+  margin-bottom: 12px;
 }
 
 .bd-row {
@@ -367,6 +437,40 @@ html, body {
 
 .bd-row-free .bd-pct {
   color: var(--cm-fg-2);
+}
+
+.compact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0 12px;
+  margin-bottom: 8px;
+  border-top: 1px solid var(--cm-border);
+  border-bottom: 1px solid var(--cm-border);
+}
+
+.compact-left {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.compact-label {
+  color: var(--cm-fg-2);
+  white-space: nowrap;
+}
+
+.compact-status {
+  font-size: 12px;
+  color: var(--cm-fg-muted);
+  white-space: nowrap;
+}
+
+.compact-status.reached {
+  color: var(--c-ttl-warn);
+  font-weight: 500;
 }
 
 .collapsible {
@@ -530,6 +634,28 @@ html, body {
   font-size: 12px;
 }
 
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 0 0 6px 20px;
+  font-size: 11.5px;
+  color: var(--cm-fg-muted);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.legend-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  display: inline-block;
+}
+
 .turn-detail {
   padding: 2px 0 0 20px;
   height: 36px;
@@ -544,6 +670,19 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.turn-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.turn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: 0 0 auto;
 }
 
 .turn-detail.active .turn-detail-line {
@@ -561,31 +700,35 @@ html, body {
 .history-chart {
   display: block;
   width: 100%;
-  height: 88px;
+  height: 96px;
   overflow: visible;
   cursor: crosshair;
 }
 
 .chart-grad-top {
   stop-color: var(--c-files);
-  stop-opacity: 0.32;
+  stop-opacity: 0.24;
 }
 
 .chart-grad-bottom {
   stop-color: var(--c-files);
-  stop-opacity: 0.05;
+  stop-opacity: 0.03;
 }
 
 .chart-area {
   fill: url(#ctx-area-grad);
 }
 
-.chart-line {
-  fill: none;
-  stroke: var(--c-files);
+.chart-compact-line {
+  stroke: var(--c-ttl-warn);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  opacity: 0.65;
+}
+
+.chart-seg {
   stroke-width: 1.75;
   stroke-linecap: round;
-  stroke-linejoin: round;
 }
 
 .chart-crosshair {
@@ -595,13 +738,10 @@ html, body {
 }
 
 .chart-dot {
-  fill: var(--c-files);
   transition: r 100ms ease;
 }
 
 .chart-active-dot {
-  fill: var(--c-files);
   stroke: var(--cm-bg);
   stroke-width: 2;
-  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--c-files) 55%, transparent));
 }
