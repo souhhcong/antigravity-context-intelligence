@@ -65,6 +65,17 @@ jobs:
           fi
           npx --yes ovsx@1 publish --packagePath "${{ steps.pkg.outputs.vsix }}"
 
+      - name: Attach .vsix to GitHub release
+        if: steps.check.outputs.publish == 'true'
+        run: |
+          tag="v${{ steps.pkg.outputs.version }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${{ steps.pkg.outputs.vsix }}" --clobber
+          else
+            gh release create "$tag" "${{ steps.pkg.outputs.vsix }}" \
+              --target "$GITHUB_SHA" --title "$tag" --generate-notes
+          fi
+
       - name: Check whether this version is on the VS Code Marketplace
         id: check_vsce
         run: |
@@ -91,14 +102,3 @@ jobs:
             exit 0
           fi
           npx --yes @vscode/vsce@3 publish --packagePath "${{ steps.pkg.outputs.vsix }}"
-
-      - name: Attach .vsix to GitHub release
-        if: steps.check.outputs.publish == 'true'
-        run: |
-          tag="v${{ steps.pkg.outputs.version }}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "${{ steps.pkg.outputs.vsix }}" --clobber
-          else
-            gh release create "$tag" "${{ steps.pkg.outputs.vsix }}" \
-              --target "$GITHUB_SHA" --title "$tag" --generate-notes
-          fi
