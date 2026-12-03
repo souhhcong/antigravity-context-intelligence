@@ -169,7 +169,7 @@ function activate(context) {
   const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = 'antigravityContextMonitor.open';
   statusBarItem.text = '$(pulse) Context';
-  statusBarItem.tooltip = 'Open Antigravity Context Monitor';
+  statusBarItem.tooltip = 'Open Antigravity Context & Cache Monitor';
   context.subscriptions.push(statusBarItem);
 
   function getConfig() {
@@ -211,7 +211,7 @@ function activate(context) {
     statusBarItem.text = `$(pulse) ${pct}% · ${fmtTok(ctx)}/${fmtLimit(limit)}`;
 
     const md = new vscode.MarkdownString();
-    md.appendMarkdown(`**Antigravity Context Monitor**${pinnedConvId ? ' *(pinned)*' : ''}\n\n`);
+    md.appendMarkdown(`**Antigravity Context & Cache Monitor**${pinnedConvId ? ' *(pinned)*' : ''}\n\n`);
     if (sessionTitle) md.appendMarkdown(`Session: \`${sessionTitle.replace(/`/g, '')}\`\n\n`);
     if (snap.modelName) md.appendMarkdown(`Model: ${snap.modelName}\n\n`);
     md.appendMarkdown(`Context: **${fmtTok(ctx)} / ${fmtLimit(limit)}** (${pct}%)\n\n`);

@@ -1,4 +1,4 @@
-# Antigravity Context Monitor for VS Code
+# Antigravity Context & Cache Monitor
 
 Live session context window breakdown, prompt cache hit rates & 5-minute TTLs, and turn history for **Google Antigravity** inside VS Code — using **0 extra LLM tokens** and **zero npm dependencies**.
 
@@ -19,7 +19,7 @@ Live session context window breakdown, prompt cache hit rates & 5-minute TTLs, a
 
 ## Install
 
-**Antigravity IDE / VSCodium / other Open VSX editors:** open the Extensions view, search for **Antigravity Context Monitor**, and click Install. Or install from the command line:
+**Antigravity IDE / VSCodium / other Open VSX editors:** open the Extensions view, search for **Antigravity Context & Cache Monitor**, and click Install. Or install from the command line:
 
 ```bash
 antigravity-ide --install-extension souhhcong.antigravity-context-monitor

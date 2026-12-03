@@ -53,7 +53,7 @@ Once installed, open the **+** menu in Antigravity's right-hand auxiliary pane a
 
 The VS Code Antigravity extension does not currently host aux-pane sidecars, so a companion extension in [`vscode-extension/`](vscode-extension/README.md) reuses the same parser and UI, with a Status Bar indicator and session switcher.
 
-**[Install from Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)**, or search for **Antigravity Context Monitor** in Antigravity IDE's Extensions view:
+**[Install from Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)**, or search for **Antigravity Context & Cache Monitor** in Antigravity IDE's Extensions view:
 
 ```bash
 antigravity-ide --install-extension souhhcong.antigravity-context-monitor

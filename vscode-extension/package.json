@@ -1,9 +1,9 @@
 {
   "name": "antigravity-context-monitor",
-  "displayName": "Antigravity Context Monitor",
+  "displayName": "Antigravity Context & Cache Monitor",
   "description": "Live session context window breakdown, prompt cache hit rate & TTLs, and turn history for Google Antigravity — zero extra LLM tokens.",
   "publisher": "souhhcong",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "license": "MIT",
   "icon": "media/icon.png",
   "galleryBanner": {
@@ -59,7 +59,7 @@
     "commands": [
       {
         "command": "antigravityContextMonitor.open",
-        "title": "Antigravity Context Monitor: Open"
+        "title": "Antigravity Context & Cache Monitor: Open"
       },
       {
         "command": "antigravityContextMonitor.selectSession",
@@ -87,7 +87,7 @@
       ]
     },
     "configuration": {
-      "title": "Antigravity Context Monitor",
+      "title": "Antigravity Context & Cache Monitor",
       "properties": {
         "antigravityContextMonitor.showStatusBar": {
           "type": "boolean",
