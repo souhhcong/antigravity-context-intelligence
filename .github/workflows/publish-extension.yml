@@ -1,0 +1,75 @@
+name: Publish Extension
+
+# Runs on every push to main. Publishes only when vscode-extension/package.json
+# has a version that is not on Open VSX yet; otherwise it just builds and skips.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: publish-extension
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      OVSX_PAT: ${{ secrets.OVSX_PAT }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run unit tests
+        run: node --test
+
+      - name: Package .vsix
+        id: pkg
+        run: |
+          node vscode-extension/scripts/package-vsix.mjs
+          name=$(node -p "require('./vscode-extension/package.json').name")
+          publisher=$(node -p "require('./vscode-extension/package.json').publisher")
+          version=$(node -p "require('./vscode-extension/package.json').version")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "publisher=$publisher" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "vsix=vscode-extension/$name-$version.vsix" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether this version is already on Open VSX
+        id: check
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            "https://open-vsx.org/api/${{ steps.pkg.outputs.publisher }}/${{ steps.pkg.outputs.name }}/${{ steps.pkg.outputs.version }}")
+          if [ "$code" = "200" ]; then
+            echo "Version ${{ steps.pkg.outputs.version }} already on Open VSX; skipping publish."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to Open VSX
+        if: steps.check.outputs.publish == 'true'
+        run: |
+          if [ -z "$OVSX_PAT" ]; then
+            echo "::error::OVSX_PAT secret is not set. Add it under Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+          npx --yes ovsx@1 publish --packagePath "${{ steps.pkg.outputs.vsix }}"
+
+      - name: Attach .vsix to GitHub release
+        if: steps.check.outputs.publish == 'true'
+        run: |
+          tag="v${{ steps.pkg.outputs.version }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${{ steps.pkg.outputs.vsix }}" --clobber
+          else
+            gh release create "$tag" "${{ steps.pkg.outputs.vsix }}" \
+              --target "$GITHUB_SHA" --title "$tag" --generate-notes
+          fi

@@ -25,3 +25,7 @@ In Antigravity IDE, use **Extensions → … → Install from VSIX…**, or the 
 node vscode-extension/scripts/package-vsix.mjs
 code --install-extension vscode-extension/antigravity-context-monitor-1.2.1.vsix --force
 ```
+
+## Releasing
+
+Pushing to `main` runs `.github/workflows/publish-extension.yml`. When the `version` in `vscode-extension/package.json` is not on Open VSX yet, it publishes there and attaches the `.vsix` to the matching `v<version>` GitHub release, creating that release if needed. Pushes that don't change the version skip publishing. It needs an `OVSX_PAT` repository secret.
