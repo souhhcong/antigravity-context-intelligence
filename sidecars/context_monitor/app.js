@@ -91,16 +91,22 @@
     return `${((part / total) * 100).toFixed(1)}%`;
   }
 
+  function resolveAutoLimit(snap) {
+    const base = snap?.modelContextLimit || 200_000;
+    const peak = snap?.cache?.peakContext || snap?.currentContext || 0;
+    if (peak <= base) return base;
+    for (const tier of AUTO_TIERS) {
+      if (peak <= tier) return tier;
+    }
+    return AUTO_TIERS[AUTO_TIERS.length - 1];
+  }
+
   function resolveLimit(snap) {
     if (state.limitSetting !== 'auto') {
       const n = Number(state.limitSetting);
       if (Number.isFinite(n) && n > 0) return n;
     }
-    const peak = snap?.cache?.peakContext || snap?.currentContext || 0;
-    for (const tier of AUTO_TIERS) {
-      if (peak <= tier) return tier;
-    }
-    return AUTO_TIERS[AUTO_TIERS.length - 1];
+    return resolveAutoLimit(snap);
   }
 
   function currentConv() {
@@ -117,9 +123,13 @@
     return res.json();
   }
 
-  function updateLimitMenuUI() {
+  function updateLimitMenuUI(snap = state.snapshot) {
     const menu = $('limit-menu');
+    const autoLimit = resolveAutoLimit(snap);
     for (const opt of menu.querySelectorAll('.limit-opt')) {
+      if (opt.dataset.limit === 'auto') {
+        opt.textContent = `Auto (${fmtLimit(autoLimit)})`;
+      }
       opt.classList.toggle('active', opt.dataset.limit === state.limitSetting);
     }
   }
@@ -275,8 +285,13 @@
     const usedPct = limit > 0 ? Math.round((ctx / limit) * 100) : 0;
     $('used-pct').textContent = `${usedPct}% used`;
     $('used-tokens').textContent = fmtTok(ctx);
-    $('limit-btn').textContent = fmtLimit(limit);
-    updateLimitMenuUI();
+    const limitBtn = $('limit-btn');
+    limitBtn.textContent = fmtLimit(limit);
+    limitBtn.title =
+      state.limitSetting === 'auto'
+        ? `Auto (${fmtLimit(limit)} model max) · Click to change`
+        : `Custom limit (${fmtLimit(limit)}) · Click to change`;
+    updateLimitMenuUI(snap);
 
     setBarSegment('.seg-tool', tool, limit);
     setBarSegment('.seg-system', sys, limit);

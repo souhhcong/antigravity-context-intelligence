@@ -103,6 +103,22 @@ export function formatHeaderModelName(plannerModel, executorModel, fallbackModel
   return formatModelName(fallbackModel || plannerModel || executorModel);
 }
 
+/**
+ * Infer a model's maximum context window size (in tokens) from its identifier.
+ */
+export function inferModelContextLimit(rawModel) {
+  const m = String(rawModel || '').toLowerCase().trim();
+  if (!m) return 200_000;
+  if (/gemini-1\.5-pro/.test(m)) return 2_000_000;
+  if (/gemini-(?:1\.5|2|2\.5|3|4)/.test(m)) return 1_000_000;
+  if (/claude/.test(m)) return /-1m\b/.test(m) ? 1_000_000 : 200_000;
+  if (/gpt-4\.1/.test(m)) return 1_000_000;
+  if (/gpt-5/.test(m)) return 400_000;
+  if (/\bo[134](?:-|$)/.test(m)) return 200_000;
+  if (/gpt-4o/.test(m)) return 128_000;
+  return 200_000;
+}
+
 function estimateModelStepTokens(step, fallbackOutput) {
   if (!step) return fallbackOutput;
   const thinkingLen = typeof step.thinking === 'string' ? step.thinking.length : 0;
@@ -287,6 +303,10 @@ export function parseTranscript(text, fileSizeBytes = 0) {
   const modelName = usedPlanExecute
     ? formatHeaderModelName(plannerModel, executorModel, rawModel)
     : formatModelName(rawModel);
+  const modelContextLimit =
+    usedPlanExecute && plannerModel && executorModel
+      ? Math.min(inferModelContextLimit(plannerModel), inferModelContextLimit(executorModel))
+      : inferModelContextLimit(rawModel);
 
   return {
     hasData: turns.length > 0,
@@ -294,6 +314,7 @@ export function parseTranscript(text, fileSizeBytes = 0) {
     modelName,
     plannerModelName,
     executorModelName,
+    modelContextLimit,
     currentContext,
     breakdown: {
       toolResults: toolTokens,

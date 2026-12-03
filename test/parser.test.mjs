@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   formatHeaderModelName,
   formatModelName,
+  inferModelContextLimit,
   parseTranscript,
 } from '../sidecars/context_monitor/parser.mjs';
 
@@ -154,4 +155,53 @@ test('parseTranscript does not flag minor cross-model drop as compaction', () =>
       res.breakdown.userMessages,
     130000,
   );
+});
+
+test('inferModelContextLimit returns known model maximum windows', () => {
+  assert.equal(inferModelContextLimit('gemini-4-neon-high'), 1_000_000);
+  assert.equal(inferModelContextLimit('gemini-4-hydrogen-high'), 1_000_000);
+  assert.equal(inferModelContextLimit('gemini-1.5-pro'), 2_000_000);
+  assert.equal(inferModelContextLimit('claude-sonnet-4-5'), 200_000);
+  assert.equal(inferModelContextLimit('claude-sonnet-4-5-1m'), 1_000_000);
+  assert.equal(inferModelContextLimit('gpt-4o'), 128_000);
+  assert.equal(inferModelContextLimit(''), 200_000);
+});
+
+test('parseTranscript sets modelContextLimit for single and mixed orchestrator models', () => {
+  const geminiOnly = parseTranscript(
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      input_tokens: 50000,
+      cache_read_tokens: 0,
+      output_tokens: 100,
+    }),
+    100,
+  );
+  assert.equal(geminiOnly.modelContextLimit, 1_000_000);
+
+  const mixed = parseTranscript(
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 50000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: [{ name: 'exit_plan_mode' }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 55000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+    ].join('\n'),
+    200,
+  );
+  assert.equal(mixed.modelContextLimit, 200_000);
 });
