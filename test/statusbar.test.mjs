@@ -341,3 +341,121 @@ test('the webview bridge mirrors only the limit and compact alert to the extensi
   fakeWindow.sidecar.storage.setItem('agy-ctx-ttl', 'auto');
   assert.deepEqual(posted.slice(1), [{ type: 'uiSetting', key: 'agy-ctx-compact-at', value: 'pct:80' }]);
 });
+
+// ---- Chart export bridge ----------------------------------------------------
+
+const PNG_BYTES = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('IHDRrest')]);
+const SVG_BYTES = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300"></svg>');
+const pngReq = (over = {}) => ({ filename: 'context-turn-history-20261204-1200.png', mime: 'image/png', data: PNG_BYTES.toString('base64'), ...over });
+
+test('saveExport validation accepts plain PNG/SVG names and rejects anything else', () => {
+  const { validateExportRequest } = loadExtension(makeVscode({}).vscode);
+  const ok = validateExportRequest(pngReq());
+  assert.equal(ok.error, undefined);
+  assert.equal(ok.ext, 'png');
+  assert.deepEqual(ok.bytes, PNG_BYTES);
+  assert.equal(
+    validateExportRequest({ filename: 'card.svg', mime: 'image/svg+xml', data: SVG_BYTES.toString('base64') }).ext,
+    'svg',
+  );
+
+  for (const [label, req] of [
+    ['null', null],
+    ['traversal', pngReq({ filename: '../../.bashrc.png' })],
+    ['absolute', pngReq({ filename: '/etc/passwd.png' })],
+    ['windows path', pngReq({ filename: 'C:\\x\\card.png' })],
+    ['hidden file', pngReq({ filename: '.card.png' })],
+    ['dotdot inside', pngReq({ filename: 'a..png' })],
+    ['other extension', pngReq({ filename: 'card.html' })],
+    ['mime mismatch', pngReq({ mime: 'text/html' })],
+    ['empty data', pngReq({ data: '' })],
+    ['non-string data', pngReq({ data: 42 })],
+    ['bad base64', pngReq({ data: 'not base64!!' })],
+    ['not a png', pngReq({ data: Buffer.from('hello world!').toString('base64') })],
+    ['svg that is html', { filename: 'card.svg', mime: 'image/svg+xml', data: Buffer.from('<html><script>x</script>').toString('base64') }],
+    ['too large', pngReq({ data: 'A'.repeat(12 * 1024 * 1024) })],
+  ]) {
+    assert.ok(validateExportRequest(req).error, `${label} is rejected`);
+  }
+});
+
+test('saveExport asks where to save, writes the bytes, and reports cancel and errors', async () => {
+  const { saveExportFile } = loadExtension(makeVscode({}).vscode);
+  const dir = mkdtempSync(join(tmpdir(), 'agy-export-'));
+  try {
+    const Uri = { file: (p) => ({ fsPath: p }) };
+    const dialogs = [];
+    const target = join(dir, 'chosen.png');
+    const win = { showSaveDialog: async (opts) => (dialogs.push(opts), { fsPath: target }) };
+
+    const res = await saveExportFile(pngReq(), { window: win, Uri, defaultDir: dir });
+    assert.deepEqual(res, { ok: true, path: target });
+    assert.deepEqual(readFileSync(target), PNG_BYTES);
+    assert.equal(dialogs[0].defaultUri.fsPath, join(dir, 'context-turn-history-20261204-1200.png'));
+    assert.deepEqual(dialogs[0].filters, { 'PNG image': ['png'] });
+
+    const canceled = await saveExportFile(pngReq(), { window: { showSaveDialog: async () => undefined }, Uri, defaultDir: dir });
+    assert.deepEqual(canceled, { canceled: true });
+
+    let asked = false;
+    const invalid = await saveExportFile(pngReq({ filename: '../x.png' }), {
+      window: { showSaveDialog: async () => ((asked = true), { fsPath: target }) },
+      Uri,
+    });
+    assert.equal(invalid.error, 'Invalid filename');
+    assert.equal(asked, false, 'no dialog for an invalid request');
+
+    const failed = await saveExportFile(pngReq(), {
+      window: win,
+      Uri,
+      defaultDir: dir,
+      writeFile: () => {
+        throw new Error('disk full');
+      },
+    });
+    assert.deepEqual(failed, { error: 'disk full' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('webview saveExport messages round-trip through the save dialog', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-export-'));
+  const { vscode, calls } = makeVscode({ showStatusBar: false });
+  const target = join(dir, 'out.png');
+  vscode.Uri.file = (p) => ({ fsPath: p });
+  vscode.window.showSaveDialog = async () => ({ fsPath: target });
+  const live = loadExtension(vscode);
+  t.after(() => {
+    live.deactivate();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  live.activate({ extensionPath: extDir, extensionUri: { fsPath: extDir }, subscriptions: [], globalState: { get() {}, update: async () => {} } });
+
+  const posted = [];
+  let onMessage = null;
+  const webview = {
+    options: {},
+    html: '',
+    cspSource: 'x',
+    asWebviewUri: (u) => u.fsPath,
+    postMessage: async (m) => (posted.push(m), true),
+    onDidReceiveMessage: (fn) => ((onMessage = fn), { dispose() {} }),
+  };
+  calls.views.get('antigravityContextMonitor.view').resolveWebviewView({
+    visible: true,
+    webview,
+    onDidDispose: () => ({ dispose() {} }),
+    onDidChangeVisibility: () => ({ dispose() {} }),
+  });
+  // The page may rasterize data: SVGs and the bridge exposes saveExport.
+  assert.match(webview.html, /img-src x data: blob:;/);
+  assert.match(webview.html, /saveExport\(payload\)/);
+
+  await onMessage({ type: 'saveExport', reqId: 7, ...pngReq() });
+  assert.deepEqual(posted.at(-1), { type: 'saveExportResult', reqId: 7, result: { ok: true, path: target } });
+  assert.deepEqual(readFileSync(target), PNG_BYTES);
+
+  await onMessage({ type: 'saveExport', reqId: 8, ...pngReq({ filename: 'x.exe' }) });
+  assert.deepEqual(posted.at(-1), { type: 'saveExportResult', reqId: 8, result: { error: 'Invalid filename' } });
+});

@@ -535,6 +535,99 @@ html, body {
   text-align: left;
 }
 
+.sec-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sec-head .sec-toggle {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.sec-head .sec-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sec-export {
+  appearance: none;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--cm-fg-muted);
+  opacity: 0.5;
+  cursor: pointer;
+  transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.sec-export:hover,
+.sec-export:focus-visible,
+.sec-export.is-done,
+.sec-export.is-failed {
+  opacity: 1;
+}
+
+.sec-export:hover,
+.sec-export:focus-visible {
+  color: var(--cm-fg);
+  background: var(--cm-hover);
+}
+
+.sec-export:focus-visible {
+  outline: 1px solid var(--cm-ring);
+  outline-offset: 1px;
+}
+
+.sec-export[aria-busy="true"] {
+  cursor: progress;
+}
+
+.sec-export .ico-done,
+.sec-export.is-done .ico-copy {
+  display: none;
+}
+
+.sec-export.is-done .ico-done {
+  display: block;
+}
+
+.sec-export.is-done {
+  color: var(--c-ttl-warm);
+}
+
+.sec-export-msg {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--c-ttl-warm);
+  white-space: nowrap;
+}
+
+.sec-head .sec-meta {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.sec-export-msg:empty {
+  display: none;
+}
+
+.sec-export-msg.is-failed {
+  color: var(--c-ttl-bust);
+}
+
 .sec-toggle:hover {
   color: var(--cm-fg);
 }
@@ -1071,6 +1164,15 @@ html, body {
 
 /* Slim sidebars (~220–280px): tighter gutters so tabs, rows and menus fit. */
 @media (max-width: 280px) {
+  /* The check icon carries the feedback; keep the words for screen readers only. */
+  .sec-export-msg {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
   .panel {
     padding: 12px 10px 16px;
   }

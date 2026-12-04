@@ -158,13 +158,25 @@
 
       <div id="tab-history" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabbtn-history">
         <section class="collapsible" data-section="history">
-          <button type="button" class="sec-toggle" aria-expanded="true" aria-controls="sec-history-body">
-            <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-              <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            <span class="sec-title">Turn history</span>
-            <span id="turn-count" class="sec-meta num">0</span>
-          </button>
+          <div class="sec-head">
+            <button type="button" class="sec-toggle" aria-expanded="true" aria-controls="sec-history-body">
+              <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span class="sec-title">Turn history</span>
+              <span id="turn-count" class="sec-meta num">0</span>
+            </button>
+            <span class="sec-export-msg" role="status" aria-live="polite"></span>
+            <button type="button" class="sec-export" data-export="history" aria-label="Copy turn history chart as image" title="Copy chart as image (anonymized)">
+              <svg class="ico-copy" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+                <rect x="5.5" y="5.5" width="8" height="8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/>
+                <path d="M10.5 3.2V3.1A1.6 1.6 0 0 0 8.9 1.5H4.1A1.6 1.6 0 0 0 2.5 3.1v4.8a1.6 1.6 0 0 0 1.6 1.6h.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+              </svg>
+              <svg class="ico-done" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M3.5 8.4 6.6 11.4 12.5 4.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </div>
           <div id="sec-history-body" class="sec-body">
             <div id="chart-legend" class="chart-legend hidden"></div>
             <div id="turn-detail" class="turn-detail num">
@@ -212,13 +224,25 @@
 
       <div id="tab-cache" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabbtn-cache">
         <section class="collapsible" data-section="survival">
-          <button type="button" class="sec-toggle" aria-expanded="true" aria-controls="sec-survival-body">
-            <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-              <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            <span class="sec-title">Cache survival</span>
-            <span id="curve-meta" class="sec-meta num">0 calls</span>
-          </button>
+          <div class="sec-head">
+            <button type="button" class="sec-toggle" aria-expanded="true" aria-controls="sec-survival-body">
+              <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span class="sec-title">Cache survival</span>
+              <span id="curve-meta" class="sec-meta num">0 calls</span>
+            </button>
+            <span class="sec-export-msg" role="status" aria-live="polite"></span>
+            <button type="button" class="sec-export" data-export="cache" aria-label="Copy cache survival chart as image" title="Copy chart as image (anonymized)">
+              <svg class="ico-copy" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+                <rect x="5.5" y="5.5" width="8" height="8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/>
+                <path d="M10.5 3.2V3.1A1.6 1.6 0 0 0 8.9 1.5H4.1A1.6 1.6 0 0 0 2.5 3.1v4.8a1.6 1.6 0 0 0 1.6 1.6h.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+              </svg>
+              <svg class="ico-done" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M3.5 8.4 6.6 11.4 12.5 4.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </div>
           <div id="sec-survival-body" class="sec-body">
             <div id="curve-model-tabs" class="chart-legend hidden"></div>
             <div id="curve-detail" class="turn-detail num">

@@ -400,6 +400,7 @@ export async function bootApp({
   curveWidth = 320,
   storage = {},
   theme = 'dark',
+  extraWindow = {},
 } = {}) {
   const dir = join(repoDir, 'sidecars', 'context_monitor');
   const html = readFileSync(join(dir, 'index.html'), 'utf-8');
@@ -475,6 +476,7 @@ export async function bootApp({
     NaN,
     console,
   };
+  Object.assign(win, extraWindow);
   win.window = win;
   win.globalThis = win;
   const context = vm.createContext(win);
@@ -488,6 +490,7 @@ export async function bootApp({
     requests,
     store,
     intervals,
+    timeouts,
     $: (id) => doc.getElementById(id),
     setSnapshot(next) {
       current = next;

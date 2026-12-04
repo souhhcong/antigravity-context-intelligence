@@ -759,3 +759,288 @@ test('narrow sidebars: the reclaimable hint ellipsizes on one line instead of ov
   // Lives inside the usage card next to the burn hint, not as a separate banner.
   assert.match(html, /id="burn-hint"[^\n]*\n\s*<div id="waste-hint" class="waste-hint num hidden"><\/div>/);
 });
+
+// ---- Shareable chart cards ---------------------------------------------------
+
+/** Minimal well-formedness check: balanced tags, one root <svg>. */
+function assertWellFormedSvg(svg, label) {
+  assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" width="640" height="\d+" viewBox="0 0 640 \d+"/, label);
+  assert.ok(svg.endsWith('</svg>'), `${label}: ends with </svg>`);
+  const stack = [];
+  for (const m of svg.matchAll(/<(\/?)([a-zA-Z][\w-]*)([^>]*?)(\/?)>/g)) {
+    const [, close, tag, , self] = m;
+    if (self) continue;
+    if (close) assert.equal(stack.pop(), tag, `${label}: </${tag}> closes the open tag`);
+    else stack.push(tag);
+  }
+  assert.deepEqual(stack, [], `${label}: every tag is closed`);
+  assert.doesNotMatch(svg, /var\(--/, `${label}: no unresolved CSS variables`);
+  assert.doesNotMatch(svg, /class="/, `${label}: no stylesheet classes`);
+  for (const [, id] of svg.matchAll(/url\(#([\w-]+)\)/g)) {
+    assert.ok(svg.includes(`id="${id}"`), `${label}: url(#${id}) is defined in the card`);
+  }
+}
+
+const SECRETS = {
+  title: 'Refactor Project Nightingale billing',
+  conversationId: 'deadbeef-9999-8888-7777-666666666666',
+  path: '/Users/alice/work/nightingale-secret/src/billing.ts',
+  hog: 'nightingale_secret_plan.md',
+  contributor: 'customer_ledger.csv',
+  deadWeightFile: 'private_notes_dw.ts',
+  workspace: 'C:\\Users\\alice\\nightingale',
+};
+
+function sensitiveSnap() {
+  const survival = buildSurvivalSummary(
+    Array.from({ length: 14 }, (_, i) => ({
+      modelKey: 'm',
+      gapMs: [20_000, 90_000, 200_000, 400_000, 700_000, 1_200_000][i % 6],
+      warm: i % 3 !== 0,
+      retention: i % 3 !== 0 ? 0.9 : 0,
+      observedAtMs: i,
+    })),
+  );
+  const ttl = { ttlMs: 330_000, source: 'fit', regime: 'fixed', sharpness: 8, sampleCount: 14, warmCount: 9, coldCount: 5, longestWarmMs: 290_000, shortestColdMs: 410_000, points: [] };
+  return snap({
+    conversationId: SECRETS.conversationId,
+    title: SECRETS.title,
+    sessionTitle: SECRETS.title,
+    workspacePath: SECRETS.workspace,
+    transcriptPath: SECRETS.path,
+    turns: [
+      turn(1, 10_000),
+      turn(2, 30_000, { topContributors: [{ label: SECRETS.contributor, detail: SECRETS.path, tokens: 9_000 }] }),
+      turn(3, 28_000, { cacheEvent: 'ttl_expired', missedCacheTokens: 20_000 }),
+      turn(4, 12_000, { compacted: true, cacheEvent: 'compacted' }),
+      turn(5, 26_000, { modelName: 'Orchestrator', model: 'gemini-4-neon-high' }),
+    ],
+    survival,
+    ttl,
+    topHogs: [{ label: SECRETS.hog, detail: SECRETS.path, tool: 'view_file', category: 'files', tokens: 12_000, turn: 2 }],
+    deadWeight: deadWeight({ topItems: [{ label: SECRETS.deadWeightFile, reason: 'stale', tokens: 9_000, count: 1 }] }),
+  });
+}
+
+test('exported cards are standalone SVGs with literal theme colours', async () => {
+  for (const theme of ['dark', 'light']) {
+    const app = await bootApp({ snapshot: sensitiveSnap(), theme });
+    const { buildHistoryCardSvg, buildCacheCardSvg, CARD_PALETTES } = app.hooks;
+    const s = app.hooks.state.snapshot;
+    const history = buildHistoryCardSvg(s);
+    const cache = buildCacheCardSvg(s);
+    assertWellFormedSvg(history, `${theme} history`);
+    assertWellFormedSvg(cache, `${theme} cache`);
+    for (const svg of [history, cache]) {
+      assert.ok(svg.includes(`fill="${CARD_PALETTES[theme].bg}"`), `${theme} background`);
+      assert.ok(svg.includes('Antigravity Context Monitor'));
+    }
+
+    assert.ok(history.includes('Gemini 4 Hydrogen · Turn history'));
+    assert.ok(history.includes('5 turns · Peak 30.0K'));
+    assert.ok(history.includes('>Orchestrator<'), 'multi-model legend');
+    assert.ok(history.includes(`stroke="${CARD_PALETTES[theme].bust}"`), 'bust marker');
+    assert.ok(history.includes('1 cache drop · 1 compaction'));
+    assert.ok(history.includes('>T1<') && history.includes('>T5<'));
+
+    assert.ok(cache.includes(' · Cache survival'));
+    assert.ok(cache.includes('14 calls · Learned TTL ~5m 30s'));
+    assert.ok(cache.includes('Observed warm ≤ 4m 50s · cold ≥ 6m 50s'));
+    assert.ok(cache.includes('>5m<') && cache.includes('&gt;15m'));
+    assert.match(cache, /n=\d+/);
+  }
+
+  // Single-model history uses a gradient area that the card defines itself.
+  const single = await bootApp({ snapshot: snap() });
+  const svg = single.hooks.buildHistoryCardSvg(single.hooks.state.snapshot);
+  assertWellFormedSvg(svg, 'single');
+  assert.ok(svg.includes('fill="url(#card-hist-grad)"'));
+});
+
+test('exported cards never contain session titles, ids, paths or file labels', async () => {
+  const app = await bootApp({ snapshot: sensitiveSnap() });
+  const s = app.hooks.state.snapshot;
+  const cards = [app.hooks.buildHistoryCardSvg(s), app.hooks.buildCacheCardSvg(s), app.hooks.buildHistoryCardSvg(s, { theme: 'light' })];
+  const needles = [
+    ...Object.values(SECRETS),
+    'nightingale',
+    'alice',
+    'billing',
+    CONV,
+    'deadbeef',
+    '.ts',
+    '.md',
+    '.csv',
+  ];
+  for (const svg of cards) {
+    for (const n of needles) {
+      assert.ok(!svg.toLowerCase().includes(n.toLowerCase()), `card leaks ${JSON.stringify(n)}`);
+    }
+  }
+});
+
+const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+/** Browser pieces the export path needs, with knobs for each fallback. */
+function exportEnv({ clipboard = 'ok', canvas = true } = {}) {
+  const log = { clipboard: [], anchors: [] };
+  class FakeImage {
+    #listeners = {};
+    addEventListener(type, fn) {
+      this.#listeners[type] = fn;
+    }
+    set src(v) {
+      this.srcValue = v;
+      queueMicrotask(() => this.#listeners[canvas ? 'load' : 'error']?.());
+    }
+  }
+  const extraWindow = {
+    Image: FakeImage,
+    Blob,
+    btoa,
+    ClipboardItem: class {
+      constructor(items) {
+        this.items = items;
+      }
+    },
+    navigator:
+      clipboard === 'none'
+        ? {}
+        : {
+            clipboard: {
+              async write(items) {
+                if (clipboard === 'deny') throw new Error('NotAllowedError');
+                const blob = await items[0].items['image/png'];
+                log.clipboard.push(blob);
+              },
+            },
+          },
+  };
+  const patch = (app) => {
+    const orig = app.doc.createElement.bind(app.doc);
+    app.doc.createElement = (tag) => {
+      if (tag === 'canvas' && canvas) {
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => ({ scale() {}, drawImage() {} }),
+          toBlob(cb, type) {
+            log.canvas = { width: this.width, height: this.height };
+            cb(new Blob([new Uint8Array(PNG_SIG)], { type }));
+          },
+        };
+      }
+      const el = orig(tag);
+      if (tag === 'a') log.anchors.push(el);
+      return el;
+    };
+  };
+  return { extraWindow, patch, log };
+}
+
+async function clickExport(app, kind) {
+  const btn = app.doc.querySelector(`.sec-export[data-export="${kind}"]`);
+  btn.click();
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  return btn;
+}
+
+test('export copies a 2x PNG, keeps the section open and shows brief feedback', async () => {
+  const env = exportEnv();
+  const app = await bootApp({ snapshot: sensitiveSnap(), search: historyQuery, extraWindow: env.extraWindow });
+  env.patch(app);
+  const toggle = app.doc.querySelector('[data-section="history"] .sec-toggle');
+  const btn = await clickExport(app, 'history');
+
+  assert.equal(env.log.clipboard.length, 1);
+  assert.equal(env.log.clipboard[0].type, 'image/png');
+  assert.equal(env.log.canvas.width, 1280, 'rasterized at 2x');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(app.doc.querySelector('[data-section="history"]').classList.contains('collapsed'), false);
+  const msg = btn.parentNode.querySelector('.sec-export-msg');
+  assert.equal(msg.textContent, 'Copied');
+  assert.ok(btn.classList.contains('is-done'));
+
+  const timer = app.timeouts.at(-1);
+  assert.equal(timer.ms, 1_500);
+  timer.fn();
+  assert.equal(msg.textContent, '');
+  assert.equal(btn.classList.contains('is-done'), false);
+});
+
+test('export falls back to downloading the PNG when the clipboard refuses images', async () => {
+  for (const clipboard of ['deny', 'none']) {
+    const env = exportEnv({ clipboard });
+    const app = await bootApp({ snapshot: sensitiveSnap(), search: cacheQuery, extraWindow: env.extraWindow });
+    env.patch(app);
+    const btn = await clickExport(app, 'cache');
+    assert.equal(env.log.clipboard.length, 0, clipboard);
+    assert.equal(env.log.anchors.length, 1, clipboard);
+    assert.match(env.log.anchors[0].download, /^context-cache-survival-\d{8}-\d{4}\.png$/);
+    assert.match(env.log.anchors[0].href, /^blob:/);
+    assert.equal(btn.parentNode.querySelector('.sec-export-msg').textContent, 'Saved');
+  }
+});
+
+test('export uses the host save bridge when present, with SVG as the last resort', async () => {
+  // Canvas blocked + no clipboard → SVG through the bridge.
+  const env = exportEnv({ clipboard: 'none', canvas: false });
+  const app = await bootApp({ snapshot: sensitiveSnap(), search: historyQuery, extraWindow: env.extraWindow });
+  env.patch(app);
+  const saved = [];
+  let reply = { ok: true };
+  app.win.sidecar.saveExport = async (payload) => (saved.push(payload), reply);
+
+  const btn = await clickExport(app, 'history');
+  assert.equal(env.log.anchors.length, 0, 'no <a download> when bridged');
+  assert.equal(saved.length, 1);
+  assert.match(saved[0].filename, /^context-turn-history-\d{8}-\d{4}\.svg$/);
+  assert.equal(saved[0].mime, 'image/svg+xml');
+  const svg = Buffer.from(saved[0].data, 'base64').toString('utf-8');
+  assertWellFormedSvg(svg, 'bridged svg');
+  assert.ok(!svg.includes(SECRETS.title));
+  const msg = btn.parentNode.querySelector('.sec-export-msg');
+  assert.equal(msg.textContent, 'Saved');
+
+  // A canceled dialog is quiet; a host error is reported briefly.
+  reply = { canceled: true };
+  await clickExport(app, 'history');
+  assert.equal(msg.textContent, '');
+  reply = { error: 'disk full' };
+  await clickExport(app, 'history');
+  assert.equal(msg.textContent, 'Export failed');
+  assert.ok(msg.classList.contains('is-failed'));
+
+  // With canvas available the bridge gets the PNG.
+  const env2 = exportEnv({ clipboard: 'deny' });
+  const app2 = await bootApp({ snapshot: sensitiveSnap(), search: cacheQuery, extraWindow: env2.extraWindow });
+  env2.patch(app2);
+  const saved2 = [];
+  app2.win.sidecar.saveExport = async (p) => (saved2.push(p), { ok: true });
+  await clickExport(app2, 'cache');
+  assert.equal(saved2[0].mime, 'image/png');
+  assert.deepEqual([...Buffer.from(saved2[0].data, 'base64')], PNG_SIG);
+});
+
+test('section headers stay valid HTML: export buttons sit beside, not inside, the toggles', () => {
+  const html = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'index.html'), 'utf-8');
+  let depth = 0;
+  for (const m of html.matchAll(/<(\/?)button\b[^>]*>/g)) {
+    if (m[1]) depth -= 1;
+    else {
+      assert.equal(depth, 0, 'no <button> nested inside another <button>');
+      depth += 1;
+    }
+  }
+  assert.equal(depth, 0);
+  for (const kind of ['history', 'cache']) {
+    const re = new RegExp(
+      `<div class="sec-head">\\s*<button type="button" class="sec-toggle"[\\s\\S]*?</button>\\s*<span class="sec-export-msg"[^>]*></span>\\s*<button type="button" class="sec-export" data-export="${kind}" aria-label="[^"]+"`,
+    );
+    assert.match(html, re, `${kind} header`);
+  }
+  // Narrow sidebars: the count never wraps and the feedback word yields to the icon.
+  const css = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'styles.css'), 'utf-8');
+  assert.match(css, /\.sec-head \.sec-meta \{[^}]*white-space: nowrap/);
+  assert.match(css, /@media \(max-width: 280px\) \{[^@]*\.sec-export-msg \{[^}]*clip-path: inset\(50%\)/);
+});

@@ -3,6 +3,7 @@
 const vscode = require('vscode');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -250,6 +251,58 @@ function buildStatusBarView(
   return { text, tooltip: lines.join('\n\n'), warning };
 }
 
+// Exported chart cards: a 2x PNG of a 640px card is well under 1 MB; refuse
+// anything far beyond that rather than write arbitrary payloads to disk.
+const EXPORT_MAX_BYTES = 8 * 1024 * 1024;
+const EXPORT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(png|svg)$/;
+const EXPORT_MIME = { png: 'image/png', svg: 'image/svg+xml' };
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * Validate a webview `saveExport` request. Returns `{ filename, ext, bytes }`
+ * or `{ error }`; never trusts the webview's filename beyond a plain basename.
+ */
+function validateExportRequest(msg) {
+  if (!msg || typeof msg !== 'object') return { error: 'Invalid request' };
+  const { filename, mime, data } = msg;
+  if (typeof filename !== 'string' || !EXPORT_NAME_RE.test(filename) || filename.includes('..')) {
+    return { error: 'Invalid filename' };
+  }
+  const ext = filename.slice(filename.lastIndexOf('.') + 1).toLowerCase();
+  if (mime != null && mime !== EXPORT_MIME[ext]) return { error: 'Type does not match filename' };
+  if (typeof data !== 'string' || data.length === 0) return { error: 'Empty export' };
+  if (data.length > Math.ceil((EXPORT_MAX_BYTES * 4) / 3) + 4) return { error: 'Export too large' };
+  if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return { error: 'Invalid encoding' };
+  const bytes = Buffer.from(data, 'base64');
+  if (bytes.length === 0 || bytes.length > EXPORT_MAX_BYTES) return { error: 'Export too large' };
+  if (ext === 'png' && !bytes.subarray(0, 8).equals(PNG_MAGIC)) return { error: 'Not a PNG image' };
+  if (ext === 'svg' && !/^\s*(<\?xml[^>]*>\s*)?<svg[\s>]/.test(bytes.subarray(0, 256).toString('utf-8'))) {
+    return { error: 'Not an SVG image' };
+  }
+  return { filename, ext, bytes };
+}
+
+/**
+ * Handle a webview `saveExport` request: validate, ask where to save, write.
+ * Resolves `{ ok: true, path }`, `{ canceled: true }` or `{ error }`.
+ */
+async function saveExportFile(msg, { window: win, Uri, writeFile = fs.writeFileSync, defaultDir = os.homedir() } = {}) {
+  const req = validateExportRequest(msg);
+  if (req.error) return { error: req.error };
+  const target = await win.showSaveDialog({
+    defaultUri: Uri.file(path.join(defaultDir, req.filename)),
+    filters: req.ext === 'png' ? { 'PNG image': ['png'] } : { 'SVG image': ['svg'] },
+    saveLabel: 'Save chart',
+  });
+  if (!target) return { canceled: true };
+  try {
+    writeFile(target.fsPath, req.bytes);
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+  return { ok: true, path: target.fsPath };
+}
+
 function buildBridgeScript() {
   return `(() => {
     const vscode = acquireVsCodeApi();
@@ -260,7 +313,12 @@ function buildBridgeScript() {
     window.addEventListener('message', (event) => {
       const msg = event.data;
       if (!msg || typeof msg !== 'object') return;
-      if (msg.type === 'fetchContextResult') {
+      if (msg.type === 'saveExportResult') {
+        const entry = pending.get(msg.reqId);
+        if (!entry) return;
+        pending.delete(msg.reqId);
+        entry.resolve(msg.result || { error: 'No result' });
+      } else if (msg.type === 'fetchContextResult') {
         const entry = pending.get(msg.reqId);
         if (!entry) return;
         pending.delete(msg.reqId);
@@ -290,6 +348,14 @@ function buildBridgeScript() {
           vscode.setState(memState);
           if (MIRRORED.includes(key)) vscode.postMessage({ type: 'uiSetting', key, value: String(val) });
         },
+      },
+      saveExport(payload) {
+        return new Promise((resolve) => {
+          const reqId = ++reqSeq;
+          pending.set(reqId, { resolve, reject: (err) => resolve({ error: String(err) }) });
+          const p = payload || {};
+          vscode.postMessage({ type: 'saveExport', reqId, filename: p.filename, mime: p.mime, data: p.data });
+        });
       },
       onRefresh(cb) {
         if (typeof cb === 'function') refreshHandlers.push(cb);
@@ -332,7 +398,7 @@ function buildWebviewHtml(context, webview) {
   const appUri = webview.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, 'media', 'app.js'));
   const nonce = crypto.randomBytes(16).toString('base64');
 
-  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src ${webview.cspSource} 'nonce-${nonce}';">`;
+  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource} data: blob:; style-src ${webview.cspSource} 'unsafe-inline'; script-src ${webview.cspSource} 'nonce-${nonce}';">`;
   const themeVars = `<style>
     :root {
       --background: var(--vscode-sideBar-background, var(--vscode-editor-background, #1e1e1e));
@@ -491,6 +557,16 @@ function activate(context) {
           }
           return;
         }
+        if (msg && msg.type === 'saveExport') {
+          let result;
+          try {
+            result = await saveExportFile(msg, { window: vscode.window, Uri: vscode.Uri });
+          } catch (err) {
+            result = { error: err instanceof Error ? err.message : String(err) };
+          }
+          webviewView.webview.postMessage({ type: 'saveExportResult', reqId: msg.reqId, result });
+          return;
+        }
         if (!msg || msg.type !== 'fetchContext') return;
         try {
           const parser = await parserReady;
@@ -610,4 +686,6 @@ module.exports = {
   cacheWarmth,
   turnsToTarget,
   describeTtl,
+  validateExportRequest,
+  saveExportFile,
 };
