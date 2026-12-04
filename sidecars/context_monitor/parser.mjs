@@ -1329,7 +1329,7 @@ export function clearParserCaches() {
   ttlObsCache.clear();
   crossSessionScanCache.clear();
   subagentCache.clear();
-  pricingFileCache = { path: '', mtimeMs: -1, overrides: {} };
+  pricingFileCache = { path: '', sig: '', overrides: {} };
   lineCache.clear();
   parserStats.fullReads = 0;
   parserStats.incrementalReads = 0;
@@ -1591,7 +1591,7 @@ export function computeCostSummary(turns = [], { overrides = {}, plannerModelNam
   };
 }
 
-let pricingFileCache = { path: '', mtimeMs: -1, overrides: {} };
+let pricingFileCache = { path: '', sig: '', overrides: {} };
 
 /**
  * Pricing overrides from `$AGY_CTX_PRICING_FILE`, else
@@ -1599,20 +1599,22 @@ let pricingFileCache = { path: '', mtimeMs: -1, overrides: {} };
  */
 export function loadPricingOverrides({ env = process.env, home = homedir() } = {}) {
   const path = env.AGY_CTX_PRICING_FILE || join(home, '.gemini', 'context-monitor-pricing.json');
-  let mtimeMs = -1;
+  let sig = '';
   try {
-    mtimeMs = statSync(path).mtimeMs;
+    const st = statSync(path);
+    // mtime alone can stay the same across a quick rewrite (coarse timestamps on Windows).
+    sig = `${st.mtimeMs}:${st.size}:${st.ctimeMs}`;
   } catch {
     return {};
   }
-  if (pricingFileCache.path === path && pricingFileCache.mtimeMs === mtimeMs) return pricingFileCache.overrides;
+  if (pricingFileCache.path === path && pricingFileCache.sig === sig) return pricingFileCache.overrides;
   let overrides = {};
   try {
     overrides = normalizePricingOverrides(JSON.parse(readFileSync(path, 'utf-8')));
   } catch {
     overrides = {};
   }
-  pricingFileCache = { path, mtimeMs, overrides };
+  pricingFileCache = { path, sig, overrides };
   return overrides;
 }
 
