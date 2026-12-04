@@ -400,6 +400,7 @@ function buildBridgeScript() {
     let reqSeq = 0;
     const pending = new Map();
     const refreshHandlers = [];
+    const snapshotHandlers = [];
 
     window.addEventListener('message', (event) => {
       const msg = event.data;
@@ -415,6 +416,10 @@ function buildBridgeScript() {
         pending.delete(msg.reqId);
         if (msg.error) entry.reject(new Error(msg.error));
         else entry.resolve(msg.data);
+      } else if (msg.type === 'snapshot') {
+        for (const cb of snapshotHandlers) {
+          try { cb(msg.data); } catch {}
+        }
       } else if (msg.type === 'forceRefresh') {
         for (const cb of refreshHandlers) {
           try { cb(); } catch {}
@@ -450,6 +455,11 @@ function buildBridgeScript() {
       },
       onRefresh(cb) {
         if (typeof cb === 'function') refreshHandlers.push(cb);
+      },
+      // The extension host polls once (at antigravityContextMonitor.pollIntervalMs)
+      // and pushes changed snapshots here, so the page runs no poll loop of its own.
+      onSnapshot(cb) {
+        if (typeof cb === 'function') snapshotHandlers.push(cb);
       },
       fetch(url) {
         return new Promise((resolve, reject) => {
@@ -507,7 +517,6 @@ function buildWebviewHtml(context, webview) {
   </style>`;
 
   return rawHtml
-    .replace(/<link\b[^>]*fonts\.(?:googleapis|gstatic)\.com[^>]*>\s*/gi, '')
     .replace('<head>', `<head>\n  ${csp}\n  ${themeVars}`)
     .replace('<script src="/preload.js"></script>', `<script nonce="${nonce}">${buildBridgeScript()}</script>`)
     .replace('<link rel="stylesheet" href="/styles.css">', `<link rel="stylesheet" href="${stylesUri}">`)
@@ -516,15 +525,21 @@ function buildWebviewHtml(context, webview) {
 
 let pollTimer = null;
 
+// Per poll, how long the extension host may spend reading other recent
+// transcripts: first to spot subagents (so Auto stays on the parent), then for
+// cross-session learning. The active session is served right away; the rest
+// are read a batch per poll instead of blocking a cold load.
+const SIBLING_BUDGET_MS = 25;
+const EMPTY_SNAPSHOT = Object.freeze({ conversationId: '', etag: 'empty', hasData: false });
+
 function activate(context) {
   const parserUrl = pathToFileURL(path.join(context.extensionPath, 'shared', 'parser.mjs')).href;
   const parserReady = import(parserUrl);
 
   let pinnedConvId = null;
-  let lastServedConvId = '';
-  let lastStatusConvId = '';
-  let lastStatusEtag = '';
-  let lastStatusMeta = null;
+  // The one poll's latest result, shared by the status bar and the webview:
+  // `snap` is the last full snapshot, `etag` the newest etag seen for it.
+  let latest = null;
   let webviewViewRef = null;
   const uiSettings = { ...(context.globalState?.get?.('uiSettings') || {}) };
 
@@ -556,7 +571,7 @@ function activate(context) {
 
   const themeColor = (id) => (typeof vscode.ThemeColor === 'function' ? new vscode.ThemeColor(id) : undefined);
 
-  function resolveActiveSession(parser) {
+  function resolveActiveSession(parser, budgetMs = Infinity) {
     if (pinnedConvId) {
       const found = parser.findTranscriptFile(pinnedConvId);
       if (found) {
@@ -565,9 +580,9 @@ function activate(context) {
       pinnedConvId = null;
     }
     // Subagent transcripts are excluded so Auto stays on the parent session.
-    const latest = parser.listRecentConversations({ limit: 1, excludeSubagents: true })[0];
-    if (!latest) return { id: '', title: '' };
-    return { id: latest.id, title: latest.title || '' };
+    const latestConv = parser.listRecentConversations({ limit: 1, excludeSubagents: true, budgetMs })[0];
+    if (!latestConv) return { id: '', title: '' };
+    return { id: latestConv.id, title: latestConv.title || '' };
   }
 
   function applyStatusBar(snap, sessionTitle = '') {
@@ -590,42 +605,78 @@ function activate(context) {
     statusBarItem.show();
   }
 
-  async function refreshStatusBar(force = false) {
+  const webviewVisible = () => Boolean(webviewViewRef && webviewViewRef.visible !== false);
+
+  /** Send a changed snapshot to the open webview; a hidden one asks again when shown. */
+  function pushSnapshot(snap) {
+    if (webviewVisible()) webviewViewRef.webview.postMessage({ type: 'snapshot', data: snap });
+  }
+
+  /**
+   * The single poll behind both the status bar and the webview. Skipped when
+   * neither is showing, unless `always` (a webview request) or `force`.
+   * `push: false` (a webview request, answered with the result) sends no
+   * separate snapshot message.
+   */
+  async function runTick({ force = false, always = false, push = true } = {}) {
     const { showStatusBar } = getConfig();
-    if (!showStatusBar) {
-      statusBarItem.hide();
-      return;
-    }
+    if (!showStatusBar) statusBarItem.hide();
+    if (!showStatusBar && !webviewVisible() && !force && !always) return;
+    const send = (snap) => {
+      if (push) pushSnapshot(snap);
+    };
     try {
       const parser = await parserReady;
-      const session = resolveActiveSession(parser);
+      // One budget per poll, shared by subagent detection and sibling learning.
+      const startMs = performance.now();
+      const session = resolveActiveSession(parser, SIBLING_BUDGET_MS);
       if (!session.id) {
-        lastStatusConvId = '';
-        lastStatusEtag = '';
-        lastStatusMeta = null;
+        const changed = !latest || latest.convId !== '';
+        latest = { convId: '', title: '', snap: EMPTY_SNAPSHOT, etag: EMPTY_SNAPSHOT.etag, at: Date.now() };
         applyStatusBar(null, '');
+        if (changed || force) send(EMPTY_SNAPSHOT);
         return;
       }
-      const etag = force || session.id !== lastStatusConvId ? '' : lastStatusEtag;
-      const snap = parser.readContextSnapshot(session.id, { etag, pricing: snapshotPricing(parser) });
-      lastStatusConvId = session.id;
-      if (snap.etag) lastStatusEtag = snap.etag;
-      if (!snap.unchanged) {
-        lastStatusMeta = { snap, title: session.title };
-        applyStatusBar(snap, session.title);
-      } else if (lastStatusMeta) {
-        applyStatusBar(lastStatusMeta.snap, session.title);
+      const sameSession = latest && latest.convId === session.id;
+      const etag = force || !sameSession ? '' : latest.etag;
+      const snap = parser.readContextSnapshot(session.id, {
+        etag,
+        pricing: snapshotPricing(parser),
+        siblingBudgetMs: Math.max(0, SIBLING_BUDGET_MS - (performance.now() - startMs)),
+      });
+      if (snap.unchanged && sameSession) {
+        latest.title = session.title;
+        latest.at = Date.now();
+        if (snap.etag) latest.etag = snap.etag;
+      } else if (!snap.unchanged) {
+        latest = { convId: session.id, title: session.title, snap, etag: snap.etag || '', at: Date.now() };
+        send(snap);
       }
+      if (latest) applyStatusBar(latest.snap, latest.title);
     } catch {
       // Ignore transient read/parse errors during active transcript writes.
     }
   }
 
-  function startStatusBarPolling() {
+  // Concurrent ticks coalesce: a caller joins the one in flight, and a forced
+  // tick runs once more after it so it never reuses a stale etag.
+  let inFlight = null;
+  function tick(opts = {}) {
+    if (inFlight) {
+      if (!opts.force) return inFlight;
+      return inFlight.then(() => tick(opts));
+    }
+    inFlight = runTick(opts).finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  }
+
+  function startPolling() {
     if (pollTimer) clearInterval(pollTimer);
     const { pollIntervalMs } = getConfig();
     pollTimer = setInterval(() => {
-      refreshStatusBar(false);
+      tick();
     }, pollIntervalMs);
   }
 
@@ -654,7 +705,7 @@ function activate(context) {
           if (value != null && uiSettings[msg.key] !== value) {
             uiSettings[msg.key] = value;
             context.globalState?.update?.('uiSettings', { ...uiSettings });
-            if (lastStatusMeta) applyStatusBar(lastStatusMeta.snap, lastStatusMeta.title);
+            if (latest) applyStatusBar(latest.convId ? latest.snap : null, latest.title);
           }
           return;
         }
@@ -669,33 +720,19 @@ function activate(context) {
           return;
         }
         if (!msg || msg.type !== 'fetchContext') return;
+        // Answered from the shared poll's latest snapshot; only re-read when
+        // that is older than one poll interval (e.g. after polling paused
+        // while both the status bar and the view were hidden).
         try {
-          const parser = await parserReady;
-          const session = resolveActiveSession(parser);
-          if (!session.id) {
-            lastServedConvId = '';
-            applyStatusBar(null, '');
-            webviewView.webview.postMessage({
-              type: 'fetchContextResult',
-              reqId: msg.reqId,
-              data: { conversationId: '', etag: 'empty', hasData: false },
-            });
-            return;
+          if (!latest || Date.now() - latest.at > getConfig().pollIntervalMs) {
+            await tick({ always: true, push: false });
           }
-          const etag = session.id === lastServedConvId && typeof msg.etag === 'string' ? msg.etag : '';
-          lastServedConvId = session.id;
-          const data = parser.readContextSnapshot(session.id, { etag, pricing: snapshotPricing(parser) });
-          if (!data.unchanged) {
-            lastStatusConvId = session.id;
-            if (data.etag) lastStatusEtag = data.etag;
-            lastStatusMeta = { snap: data, title: session.title };
-            applyStatusBar(data, session.title);
-          }
-          webviewView.webview.postMessage({
-            type: 'fetchContextResult',
-            reqId: msg.reqId,
-            data,
-          });
+          if (!latest) throw new Error('No context snapshot available');
+          const data =
+            typeof msg.etag === 'string' && msg.etag && msg.etag === latest.etag && latest.convId
+              ? { conversationId: latest.convId, unchanged: true, etag: latest.etag }
+              : latest.snap;
+          webviewView.webview.postMessage({ type: 'fetchContextResult', reqId: msg.reqId, data });
         } catch (err) {
           webviewView.webview.postMessage({
             type: 'fetchContextResult',
@@ -721,9 +758,7 @@ function activate(context) {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('antigravityContextMonitor.refresh', async () => {
-      lastStatusEtag = '';
-      await refreshStatusBar(true);
-      webviewViewRef?.webview.postMessage({ type: 'forceRefresh' });
+      await tick({ force: true });
     }),
   );
 
@@ -752,24 +787,21 @@ function activate(context) {
       });
       if (!picked) return;
       pinnedConvId = picked.id || null;
-      lastServedConvId = '';
-      lastStatusEtag = '';
-      await refreshStatusBar(true);
-      webviewViewRef?.webview.postMessage({ type: 'forceRefresh' });
+      await tick({ force: true });
     }),
   );
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('antigravityContextMonitor')) {
-        refreshStatusBar(true);
-        startStatusBarPolling();
+        tick({ force: true });
+        startPolling();
       }
     }),
   );
 
-  refreshStatusBar(true);
-  startStatusBarPolling();
+  tick({ force: true });
+  startPolling();
 }
 
 function deactivate() {

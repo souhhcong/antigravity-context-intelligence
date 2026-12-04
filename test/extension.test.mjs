@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import Module, { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +16,7 @@ import { buildVsix, installVsix } from './helpers/zip.mjs';
 const ID = 'cccccccc-1111-2222-3333-444444444444';
 const require = createRequire(import.meta.url);
 
-function makeVscodeStub() {
+function makeVscodeStub(config = {}) {
   const calls = { commands: new Map(), views: new Map(), statusBar: null, executed: [] };
   const disposable = { dispose() {} };
   class MarkdownString {
@@ -55,7 +55,7 @@ function makeVscodeStub() {
       },
     },
     workspace: {
-      getConfiguration: () => ({ get: (_key, fallback) => fallback }),
+      getConfiguration: () => ({ get: (key, fallback) => (key in config ? config[key] : fallback) }),
       onDidChangeConfiguration: () => disposable,
     },
   };
@@ -180,6 +180,76 @@ test('installed extension activates and shows the latest session on this OS', as
   // 6. The open command focuses the view.
   await calls.commands.get('antigravityContextMonitor.open')();
   assert.deepEqual(calls.executed, ['antigravityContextMonitor.view.focus']);
+});
+
+test('one poll at pollIntervalMs feeds both the status bar and the webview', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-ext-poll-'));
+  const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, DATA: process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR };
+  const originalLoad = Module._load;
+  let ext;
+  t.after(() => {
+    ext?.deactivate();
+    Module._load = originalLoad;
+    for (const [k, v] of Object.entries({ HOME: savedEnv.HOME, USERPROFILE: savedEnv.USERPROFILE, ANTIGRAVITY_EXECUTABLE_DATA_DIR: savedEnv.DATA })) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const { pkg, vsixPath } = buildVsix();
+  const installDir = join(root, 'ext', `${pkg.publisher}.${pkg.name}-${pkg.version}`);
+  installVsix(vsixPath, installDir);
+  const home = join(root, 'home');
+  const logs = join(home, '.gemini', 'antigravity', 'brain', ID, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const transcript = join(logs, 'transcript_full.jsonl');
+  const planner = (step, input) =>
+    JSON.stringify({ step_index: step, type: 'PLANNER_RESPONSE', created_at: '2026-12-03T15:04:10Z', model: 'gemini-4-neon-high', input_tokens: input, cache_read_tokens: 0, output_tokens: 300 }) + '\n';
+  writeFileSync(
+    transcript,
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\nPoll once\n</USER_REQUEST>' }) + '\n' + planner(1, 100_000),
+  );
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+
+  const { vscode, calls } = makeVscodeStub({ pollIntervalMs: 500 });
+  Module._load = function load(request, ...rest) {
+    return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
+  };
+  ext = require(join(installDir, pkg.main));
+  ext.activate({ extensionPath: installDir, extensionUri: { fsPath: installDir }, subscriptions: [] });
+  await waitFor(() => calls.statusBar.text.includes('100.0K'), 'first status bar update');
+
+  // The bridge exposes the push channel, so the page runs no poll of its own.
+  const { view, posted, send } = makeWebviewView();
+  calls.views.get('antigravityContextMonitor.view').resolveWebviewView(view);
+  assert.match(view.webview.html, /onSnapshot/);
+
+  // The webview's first fetch is answered from the shared poll's snapshot, without re-reading the transcript.
+  const parser = await import(pathToFileURL(join(installDir, 'shared', 'parser.mjs')).href);
+  const readsBefore = parser.parserCacheStats();
+  await send({ type: 'fetchContext', reqId: 1, etag: '' });
+  const reply = await waitFor(() => posted.find((m) => m.reqId === 1), 'fetch reply');
+  assert.equal(reply.data.currentContext, 100_000);
+  const readsAfter = parser.parserCacheStats();
+  assert.equal(readsAfter.fullReads + readsAfter.incrementalReads, readsBefore.fullReads + readsBefore.incrementalReads);
+
+  // A new turn reaches both surfaces from the same poll: the status bar and a pushed snapshot.
+  appendFileSync(transcript, planner(2, 150_000));
+  const pushed = await waitFor(
+    () => posted.find((m) => m.type === 'snapshot' && m.data?.currentContext === 150_000),
+    'pushed snapshot',
+    3000,
+  );
+  assert.equal(pushed.data.conversationId, ID);
+  assert.match(calls.statusBar.text, /150\.0K/);
+
+  // Quiet polls push nothing new.
+  const pushes = posted.filter((m) => m.type === 'snapshot').length;
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(posted.filter((m) => m.type === 'snapshot').length, pushes);
 });
 
 test('Auto mode stays on the parent session when a subagent transcript is written later', async (t) => {

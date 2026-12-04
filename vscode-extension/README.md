@@ -47,7 +47,7 @@ code --install-extension vscode-extension/antigravity-context-monitor-*.vsix --f
 
 ## Releasing
 
-Pushing to `main` runs `.github/workflows/publish-extension.yml`. It publishes the `version` in `vscode-extension/package.json` to each registry that doesn't have it yet (Open VSX, then the VS Code Marketplace) and attaches the `.vsix` to the matching `v<version>` GitHub release, creating that release if needed. Pushes that don't change the version skip publishing.
+Pushing to `main` runs `.github/workflows/publish-extension.yml`. One job runs the tests and packages the `.vsix`; three independent jobs then publish that file wherever the `version` in `vscode-extension/package.json` is still missing: Open VSX, the VS Code Marketplace, and the matching `v<version>` GitHub release (created if needed). A failure in one target doesn't block the others, and re-running the workflow retries only what is still missing. Pushes that don't change the version skip publishing.
 
 Repository secrets:
 - `OVSX_PAT`: Open VSX access token (required).

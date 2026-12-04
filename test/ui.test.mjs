@@ -1587,3 +1587,67 @@ test('the compact marker and band are labelled on the usage bar and in Turn hist
   const css = readFileSync(join(repoDir, 'sidecars/context_monitor/styles.css'), 'utf8');
   assert.equal((css.match(/^\.compact-label \{/gm) || []).length, 1, 'one .compact-label rule');
 });
+
+test('a host that pushes snapshots replaces the page poll loop', async () => {
+  const handlers = [];
+  const requests = [];
+  const first = snap();
+  const app = await bootApp({
+    extraWindow: {
+      sidecar: {
+        conversationId: 'auto',
+        fetch: async (url) => {
+          requests.push(url);
+          return { ok: true, status: 200, json: async () => structuredClone(first) };
+        },
+        onSnapshot: (cb) => handlers.push(cb),
+      },
+    },
+  });
+  // One fetch on load, then no poll timer: the host drives updates.
+  assert.equal(requests.length, 1);
+  assert.equal(handlers.length, 1);
+  assert.equal(app.hooks.state.snapshot.currentContext, 40_000);
+  assert.ok(!app.timeouts.some((t) => t.ms === 1500 || t.ms === 5000), 'no page poll scheduled');
+
+  // A pushed snapshot renders like a fetched one; an unchanged reply only moves the etag.
+  const next = snap({ turns: [turn(1, 10_000), turn(2, 20_000), turn(3, 40_000), turn(4, 55_000)] });
+  handlers[0](next);
+  assert.equal(app.hooks.state.snapshot.currentContext, 55_000);
+  assert.equal(app.hooks.state.etag, next.etag);
+  handlers[0]({ conversationId: CONV, unchanged: true, etag: 'e-same' });
+  assert.equal(app.hooks.state.snapshot.currentContext, 55_000);
+  assert.equal(app.hooks.state.etag, 'e-same');
+  assert.equal(requests.length, 1);
+});
+
+test('without a push channel the page keeps polling on its own', async () => {
+  const app = await bootApp({ snapshot: snap() });
+  assert.ok(app.timeouts.some((t) => t.ms === 1500), 'visible poll scheduled');
+});
+
+test('the page loads nothing from the network: no external fonts, styles or scripts', () => {
+  for (const file of ['index.html', 'styles.css', 'app.js']) {
+    const text = readFileSync(join(repoDir, 'sidecars', 'context_monitor', file), 'utf-8');
+    assert.doesNotMatch(text, /fonts\.(googleapis|gstatic)\.com/, `${file} references Google Fonts`);
+    if (file === 'index.html') assert.doesNotMatch(text, /(href|src)=["']https?:/i, 'index.html loads a remote URL');
+    if (file === 'styles.css') assert.doesNotMatch(text, /@import|url\(\s*["']?https?:/i, 'styles.css loads a remote URL');
+  }
+});
+
+test('the headline and breakdown explain what they measure', async () => {
+  const app = await bootApp({ snapshot: snap() });
+  assert.match(app.$('used-tokens').title, /last recorded model request/);
+  assert.match(app.$('used-tokens').title, /next request/);
+  assert.match(app.$('breakdown').title, /Estimated share/);
+  assert.match(app.$('breakdown').title, /exact total/);
+  assert.match(app.$('seg-bar').title, /scaled/);
+  const rows = app.$('breakdown').children.filter((r) => r.dataset.cat !== 'free');
+  assert.ok(rows.length > 0);
+  for (const row of rows) assert.match(row.title, /estimated share/);
+
+  // After a compaction the headline keeps its own, more specific note.
+  const pending = await bootApp({ snapshot: snap({ turns: [turn(1, 40_000), turn(2, 9_000, { isCheckpoint: true })] }) });
+  assert.equal(pending.$('used-tokens').title, 'Estimated after compaction (exact on next turn)');
+  assert.equal(pending.$('used-pct').title, 'Estimated after compaction (exact on next turn)');
+});
