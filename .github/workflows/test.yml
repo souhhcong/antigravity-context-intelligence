@@ -66,10 +66,12 @@ jobs:
             console.log("wrote", logs);
           '
 
+      # The Ubuntu 24.04 image already ships curl, ca-certificates and xz-utils
+      # (used below); listing them as additional-packages only adds an
+      # apt-get update + upgrade (~30s).
       - uses: Vampire/setup-wsl@v7
         with:
           distribution: Ubuntu-24.04
-          additional-packages: curl ca-certificates xz-utils
 
       - name: Install Node 22 inside WSL
         shell: wsl-bash {0}
