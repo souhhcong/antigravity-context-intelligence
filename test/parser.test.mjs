@@ -1364,3 +1364,149 @@ test('parseTranscript reports growth alongside turns', () => {
     models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 23_000, perTurn: 3_000, sampleTurns: 4 }],
   });
 });
+
+// ---- Dead-weight (reclaimable context) -------------------------------------
+
+/**
+ * Build a transcript where each planner turn issues `calls` and the next turn's
+ * context grows by exactly the parser's own estimate, so the hog scale is 1.
+ * A call's `chars` is the size of its tool result.
+ */
+function deadWeightTranscript(turns, { checkpointAfter = -1, models = [] } = {}) {
+  const lines = [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' }];
+  let ctx = 10_000;
+  let idx = 1;
+  let prevCalls = [];
+  for (let t = 0; t < turns.length; t++) {
+    const calls = turns[t];
+    if (t > 0 && t - 1 !== checkpointAfter && turns[t].ctxOverride == null) {
+      const resultEst = prevCalls.reduce((a, c) => a + Math.ceil((c.chars || 2) / 3.2), 0);
+      const callChars = prevCalls.reduce((a, c) => a + JSON.stringify({ name: c.name, args: c.args }).length, 0);
+      ctx += resultEst + Math.ceil(callChars / 3.5);
+    }
+    if (turns[t].ctxOverride != null) ctx = turns[t].ctxOverride;
+    lines.push({
+      step_index: idx++,
+      type: 'PLANNER_RESPONSE',
+      created_at: new Date(Date.parse('2026-12-03T15:00:00Z') + t * 20_000).toISOString(),
+      model: models[t] || 'claude-sonnet-4-5',
+      input_tokens: 1_000,
+      cache_read_tokens: ctx - 1_000,
+      output_tokens: 0,
+      tool_calls: calls.map((c) => ({ name: c.name, args: c.args })),
+    });
+    for (const c of calls) {
+      lines.push({ step_index: idx++, type: 'GENERIC', content: 'x'.repeat(c.chars || 2) });
+    }
+    if (t === checkpointAfter) {
+      lines.push({ step_index: idx++, type: 'CHECKPOINT', status: 'DONE', content: 's'.repeat(4_000) });
+      ctx = 12_000;
+    }
+    prevCalls = calls;
+  }
+  return parseTranscript(lines.map((l) => JSON.stringify(l)).join('\n'));
+}
+
+const read = (path, chars = 32_000, extra = {}) => ({ name: 'view_file', args: { AbsolutePath: path, ...extra }, chars });
+const edit = (path, name = 'replace_file_content') => ({ name, args: { TargetFile: path, ReplacementContent: 'y' } });
+
+test('deadWeight counts an earlier full-file read superseded by a later one as duplicate', () => {
+  const res = deadWeightTranscript([[read('/src/app.js')], [read('/src/app.js')], []]);
+  const dw = res.deadWeight;
+  assert.equal(dw.duplicateCount, 1);
+  assert.equal(dw.staleCount, 0);
+  assert.equal(dw.staleTokens, 0);
+  assert.equal(dw.duplicateTokens, 10_000);
+  assert.equal(dw.totalTokens, 10_000);
+  assert.deepEqual(dw.topItems, [{ label: 'app.js', reason: 'duplicate', tokens: 10_000, count: 1 }]);
+});
+
+test('deadWeight only flags a line-range read when a later read fully covers it', () => {
+  const covered = deadWeightTranscript([
+    [read('/src/a.js', 6_400, { StartLine: 10, EndLine: 20 })],
+    [read('/src/a.js', 6_400, { StartLine: '"1"', EndLine: '"50"' })],
+    [],
+  ]).deadWeight;
+  assert.equal(covered.duplicateCount, 1);
+  assert.equal(covered.duplicateTokens, 2_000);
+
+  const partial = deadWeightTranscript([
+    [read('/src/a.js', 6_400, { StartLine: 1, EndLine: 50 })],
+    [read('/src/a.js', 6_400, { StartLine: 10, EndLine: 80 })],
+    [],
+  ]).deadWeight;
+  assert.equal(partial.totalTokens, 0);
+
+  const fullThenRange = deadWeightTranscript([
+    [read('/src/a.js')],
+    [read('/src/a.js', 6_400, { StartLine: 1, EndLine: 20 })],
+    [],
+  ]).deadWeight;
+  assert.equal(fullThenRange.totalTokens, 0);
+});
+
+test('deadWeight marks reads followed by an edit of the same normalized path as stale', () => {
+  const res = deadWeightTranscript([
+    [read('C:\\Repo\\Src\\parser.mjs')],
+    [edit('c:/repo/src/parser.mjs', 'multi_replace_file_content'), read('/other.js', 3_200)],
+    [],
+  ]);
+  const dw = res.deadWeight;
+  assert.equal(dw.staleCount, 1);
+  assert.equal(dw.staleTokens, 10_000);
+  assert.equal(dw.duplicateTokens, 0);
+  assert.deepEqual(dw.topItems[0], { label: 'parser.mjs', reason: 'stale', tokens: 10_000, count: 1 });
+});
+
+test('deadWeight treats edits in the latest turn as making earlier reads stale', () => {
+  const dw = deadWeightTranscript([[read('/src/app.js')], [edit('/src/app.js', 'write_file')]]).deadWeight;
+  assert.equal(dw.staleCount, 1);
+  assert.equal(dw.staleTokens, 10_000);
+});
+
+test('deadWeight never double-counts a read that is both duplicated and later edited', () => {
+  const dw = deadWeightTranscript([
+    [read('/src/app.js')],
+    [read('/src/app.js')],
+    [edit('/src/app.js', 'edit_file')],
+    [],
+  ]).deadWeight;
+  assert.equal(dw.duplicateCount, 1);
+  assert.equal(dw.staleCount, 1);
+  assert.equal(dw.duplicateTokens, 10_000);
+  assert.equal(dw.staleTokens, 10_000);
+  assert.equal(dw.totalTokens, 20_000);
+  assert.equal(dw.topItems.length, 2);
+});
+
+test('deadWeight resets after a compaction checkpoint', () => {
+  const dw = deadWeightTranscript([[read('/src/app.js')], [read('/src/app.js')], [], []], { checkpointAfter: 2 })
+    .deadWeight;
+  assert.equal(dw.totalTokens, 0);
+  assert.equal(dw.duplicateCount, 0);
+  assert.deepEqual(dw.topItems, []);
+});
+
+test('deadWeight is capped at the files bucket', () => {
+  const res = deadWeightTranscript(
+    [[read('/src/app.js')], [read('/src/app.js')], Object.assign([], { ctxOverride: 15_000 })],
+    { models: ['claude-sonnet-4-5', 'claude-sonnet-4-5', 'gemini-2.5-pro'] },
+  );
+  assert.equal(res.turns[2].compacted, false);
+  assert.ok(res.breakdown.files < 10_000);
+  assert.ok(res.deadWeight.totalTokens > 0);
+  assert.ok(res.deadWeight.totalTokens <= res.breakdown.files);
+  assert.ok(res.deadWeight.topItems.every((i) => i.tokens <= res.breakdown.files));
+});
+
+test('deadWeight is empty for a transcript without superseded reads', () => {
+  const dw = deadWeightTranscript([[read('/a.js'), read('/b.js')], []]).deadWeight;
+  assert.deepEqual(dw, {
+    totalTokens: 0,
+    staleTokens: 0,
+    staleCount: 0,
+    duplicateTokens: 0,
+    duplicateCount: 0,
+    topItems: [],
+  });
+});

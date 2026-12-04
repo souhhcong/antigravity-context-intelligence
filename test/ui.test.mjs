@@ -696,3 +696,66 @@ test('Escape clears a hovered survival dot, not just a selected interval', async
   assert.equal(app.hooks.state.curveHoverDot, null);
   assert.notEqual(app.$('curve-detail-title').textContent, 'Effort switch · high → low');
 });
+
+const deadWeight = (over = {}) => ({
+  totalTokens: 24_300,
+  staleTokens: 15_300,
+  staleCount: 4,
+  duplicateTokens: 9_000,
+  duplicateCount: 2,
+  topItems: [
+    { label: 'app.js', reason: 'stale', tokens: 9_200, count: 2 },
+    { label: 'parser.mjs', reason: 'duplicate', tokens: 6_100, count: 1 },
+  ],
+  ...over,
+});
+
+test('Overview hides the reclaimable hint below 1K and without dead-weight data', async () => {
+  for (const [label, dw] of [
+    ['missing', undefined],
+    ['empty', deadWeight({ totalTokens: 0, staleCount: 0, duplicateCount: 0, topItems: [] })],
+    ['under 1K', deadWeight({ totalTokens: 999 })],
+  ]) {
+    const app = await bootApp({ snapshot: snap({ deadWeight: dw }) });
+    const el = app.$('waste-hint');
+    assert.equal(el.classList.contains('hidden'), true, label);
+    assert.equal(el.textContent, '', label);
+    assert.equal(el.title, '', label);
+  }
+});
+
+test('Overview shows a quiet reclaimable hint with the top offenders in its tooltip', async () => {
+  const app = await bootApp({ snapshot: snap({ deadWeight: deadWeight() }) });
+  const el = app.$('waste-hint');
+  assert.equal(el.classList.contains('hidden'), false);
+  assert.equal(el.textContent, '~24.3K reclaimable · 4 stale, 2 duplicate reads');
+  assert.match(el.title, /app\.js \(stale ×2, ~9\.2K\), parser\.mjs \(duplicate, ~6\.1K\)$/);
+
+  // Exactly 1K is shown; one kind only reads naturally.
+  const { wasteHintText } = app.hooks;
+  assert.equal(
+    wasteHintText(deadWeight({ totalTokens: 1_000, staleCount: 1, duplicateCount: 0, topItems: [] })).text,
+    '~1.0K reclaimable · 1 stale read',
+  );
+  assert.equal(
+    wasteHintText(deadWeight({ staleCount: 0, duplicateCount: 3 })).text,
+    '~24.3K reclaimable · 3 duplicate reads',
+  );
+
+  // Hidden while a compaction is pending, and cleared when the data goes away.
+  app.setSnapshot(snap({ deadWeight: deadWeight({ totalTokens: 500 }) }));
+  await app.pollNow();
+  assert.equal(app.$('waste-hint').classList.contains('hidden'), true);
+});
+
+test('narrow sidebars: the reclaimable hint ellipsizes on one line instead of overflowing', () => {
+  const css = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'styles.css'), 'utf-8');
+  const rule = css.match(/\n\.waste-hint\s*\{([^}]*)\}/);
+  assert.ok(rule, '.waste-hint rule exists');
+  for (const decl of ['white-space: nowrap', 'overflow: hidden', 'text-overflow: ellipsis', 'min-width: 0', 'max-width: 100%']) {
+    assert.ok(rule[1].includes(decl), `.waste-hint has ${decl}`);
+  }
+  const html = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'index.html'), 'utf-8');
+  // Lives inside the usage card next to the burn hint, not as a separate banner.
+  assert.match(html, /id="burn-hint"[^\n]*\n\s*<div id="waste-hint" class="waste-hint num hidden"><\/div>/);
+});

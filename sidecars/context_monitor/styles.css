@@ -219,6 +219,23 @@ html, body {
   text-overflow: ellipsis;
 }
 
+.waste-hint {
+  margin-top: 2px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 11px;
+  color: var(--cm-fg-muted);
+  opacity: 0.85;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: default;
+}
+
+.burn-hint.hidden + .waste-hint {
+  margin-top: 6px;
+}
+
 .burn-hint.soon {
   color: var(--c-ttl-warn);
 }

@@ -416,6 +416,33 @@
     el.classList.remove('hidden');
   }
 
+  const WASTE_MIN_TOKENS = 1_000;
+
+  /** Quiet "reclaimable" caption for file reads a later edit or re-read superseded. */
+  function wasteHintText(dw) {
+    if (!dw || !(Number(dw.totalTokens) >= WASTE_MIN_TOKENS)) return null;
+    const parts = [];
+    if (dw.staleCount > 0) parts.push(`${dw.staleCount} stale`);
+    if (dw.duplicateCount > 0) parts.push(`${dw.duplicateCount} duplicate`);
+    const reads = parts.length ? ` · ${parts.join(', ')} read${dw.staleCount + dw.duplicateCount === 1 ? '' : 's'}` : '';
+    const items = (Array.isArray(dw.topItems) ? dw.topItems : [])
+      .map((it) => `${it.label} (${it.reason}${it.count > 1 ? ` ×${it.count}` : ''}, ~${fmtTok(it.tokens)})`)
+      .join(', ');
+    return {
+      text: `~${fmtTok(dw.totalTokens)} reclaimable${reads}`,
+      title: `File reads superseded by a later edit (stale) or re-read (duplicate)${items ? `: ${items}` : ''}`,
+    };
+  }
+
+  function renderWasteHint(snap) {
+    const el = $('waste-hint');
+    if (!el) return;
+    const hint = snap && !snap.compactedPending ? wasteHintText(snap.deadWeight) : null;
+    el.textContent = hint ? hint.text : '';
+    el.title = hint ? hint.title : '';
+    el.classList.toggle('hidden', !hint);
+  }
+
   function renderBreakdown(bd, limit, free) {
     const segBar = $('seg-bar');
     const breakdownEl = $('breakdown');
@@ -1966,6 +1993,7 @@
     renderBreakdown(bd, limit, free);
     renderCompactControl(ctx, limit);
     renderBurnHint(snap, limit);
+    renderWasteHint(snap);
     renderCacheSection(snap);
     renderHogs(snap);
 
@@ -2354,6 +2382,7 @@
       fmtAxisTok,
       estimateTurnsLeft,
       turnsToTarget,
+      wasteHintText,
       mapGapToX,
       SURVIVAL_BANDS,
     });

@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 10;
+const PARSER_VERSION = 11;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -60,6 +60,126 @@ const DYNAMIC_KEYS = [
 ];
 
 const SCALABLE_KEYS = [...DYNAMIC_KEYS, 'summary'];
+
+// Whole-file / line-range reads whose result text sits in context verbatim.
+const CONTENT_READ_TOOLS = new Set(['read_file', 'view_file']);
+
+/** A comparable key for a file path: forward slashes, no file:// prefix, no trailing slash. */
+export function normalizeFilePath(raw) {
+  let p = unquoteArg(raw).trim();
+  if (!p) return '';
+  p = p.replace(/^file:\/\//i, '').replace(/\\/g, '/');
+  if (/^\/[a-z]:\//i.test(p)) p = p.slice(1);
+  p = p.replace(/\/{2,}/g, '/').replace(/\/\.(?=\/|$)/g, '');
+  if (p.length > 1) p = p.replace(/\/+$/, '');
+  // Windows drive paths are case-insensitive.
+  if (/^[a-z]:\//i.test(p)) p = p.toLowerCase();
+  return p;
+}
+
+function lineArg(v) {
+  const n = Number.parseInt(unquoteArg(v), 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Line range a read covers: null for the whole file, else { start, end } (end null = to EOF). */
+export function readLineRange(args = {}) {
+  const start = lineArg(args?.StartLine ?? args?.startLine ?? args?.start_line);
+  const end = lineArg(args?.EndLine ?? args?.endLine ?? args?.end_line);
+  if (start == null && end == null) return null;
+  if ((start == null || start <= 1) && end == null) return null;
+  return { start: start ?? 1, end: end != null && end >= (start ?? 1) ? end : null };
+}
+
+/** True when a later read of `outer` contains everything an earlier read of `inner` returned. */
+export function rangeCovers(outer, inner) {
+  if (outer == null) return true;
+  if (inner == null) return false;
+  if (outer.start > inner.start) return false;
+  if (outer.end == null) return true;
+  return inner.end != null && inner.end <= outer.end;
+}
+
+function readPathArg(args) {
+  return args?.Path || args?.AbsolutePath || args?.File || args?.TargetFile;
+}
+
+function editPathArg(args) {
+  return args?.TargetFile || args?.Path || args?.AbsolutePath || args?.File;
+}
+
+/**
+ * Tracks file reads since the last compaction and which of them a later edit
+ * (stale) or a later covering read (duplicate) has superseded.
+ */
+function createDeadWeightTracker() {
+  const reads = [];
+  return {
+    reset() {
+      reads.length = 0;
+    },
+    read(tc, tokens) {
+      const key = normalizeFilePath(readPathArg(tc?.args));
+      if (!key) return;
+      const range = readLineRange(tc.args);
+      for (const r of reads) {
+        if (r.status === 'live' && r.key === key && rangeCovers(range, r.range)) {
+          r.status = 'duplicate';
+        }
+      }
+      reads.push({ key, range, label: basename(key) || key, tokens: Math.max(0, tokens || 0), status: 'live' });
+    },
+    edit(tc) {
+      const key = normalizeFilePath(editPathArg(tc?.args));
+      if (!key) return;
+      for (const r of reads) {
+        if (r.status === 'live' && r.key === key) r.status = 'stale';
+      }
+    },
+    summarize(cap) {
+      let stale = 0;
+      let dup = 0;
+      let staleCount = 0;
+      let dupCount = 0;
+      for (const r of reads) {
+        if (r.status === 'stale') {
+          stale += r.tokens;
+          staleCount += 1;
+        } else if (r.status === 'duplicate') {
+          dup += r.tokens;
+          dupCount += 1;
+        }
+      }
+      const raw = stale + dup;
+      const limit = Math.max(0, cap || 0);
+      const ratio = raw > limit ? (raw > 0 ? limit / raw : 0) : 1;
+      const groups = new Map();
+      for (const r of reads) {
+        if (r.status === 'live') continue;
+        const gk = `${r.status}\u0000${r.key}`;
+        const g = groups.get(gk) || { label: r.label, reason: r.status, tokens: 0, count: 0 };
+        g.tokens += r.tokens;
+        g.count += 1;
+        groups.set(gk, g);
+      }
+      const topItems = [...groups.values()]
+        .map((g) => ({ ...g, tokens: Math.round(g.tokens * ratio) }))
+        .filter((g) => g.tokens > 0)
+        .sort((a, b) => b.tokens - a.tokens)
+        .slice(0, 5);
+      const staleTokens = Math.round(stale * ratio);
+      const duplicateTokens = Math.round(dup * ratio);
+      return {
+        totalTokens: Math.min(limit, staleTokens + duplicateTokens),
+        staleTokens,
+        staleCount,
+        duplicateTokens,
+        duplicateCount: dupCount,
+        topItems,
+      };
+    },
+  };
+}
 
 /**
  * True when running inside Windows Subsystem for Linux.
@@ -1026,6 +1146,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     prefixMutated: 0,
     wastedTokens: 0,
   };
+  const deadWeight = createDeadWeightTracker();
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
@@ -1043,6 +1164,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       compactionCount += 1;
       lastByModelPhase.clear();
       lastCtxByModel.clear();
+      deadWeight.reset();
       const summaryTokens =
         Number.isFinite(step.output_tokens) && step.output_tokens > 0
           ? tokenCount(step.output_tokens)
@@ -1117,6 +1239,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       userMessages: 0,
     };
     const pendingHogs = [];
+    const readEst = new Map();
     let toolCount = 0;
     let toolResultIdx = 0;
 
@@ -1138,6 +1261,9 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
         const cat = classifyTool(tc?.name, tc?.args);
         const estTok = Math.ceil(contentLen / 3.2);
         est[cat] += estTok;
+        if (cat === 'files' && CONTENT_READ_TOOLS.has(tc?.name)) {
+          readEst.set(toolResultIdx - 1, estTok);
+        }
         if (estTok >= 40) {
           const desc = describeToolCall(tc);
           pendingHogs.push({
@@ -1207,6 +1333,8 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     let compacted = false;
     let delta = prevTurnIdx === -1 ? ctx : ctx - prevCtx;
     let topContributors = null;
+    // Scale from estimated read sizes to tokens actually in context (0 = drop).
+    let readScale = 0;
 
     if (pendingCheckpoint) {
       compacted = true;
@@ -1229,6 +1357,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
           }
           buckets.summary += extra - dynamicShare;
           const scale = dynamicShare / nonSummaryEst;
+          readScale = scale;
           topContributors = rankContributors(pendingHogs, scale);
           for (const hog of pendingHogs) {
             const tokens = Math.round(hog.estTokens * scale);
@@ -1278,6 +1407,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
         buckets[k] += additions[k];
       }
       const scale = totalEst > 0 ? delta / totalEst : 1;
+      readScale = scale;
       for (const hog of pendingHogs) {
         const tokens = Math.round(hog.estTokens * scale);
         if (tokens >= 50) {
@@ -1309,6 +1439,23 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
         for (const hog of allHogs) {
           hog.tokens = Math.round(hog.tokens * ratio);
         }
+      }
+      if (compacted) {
+        deadWeight.reset();
+      } else {
+        const totalEst = DYNAMIC_KEYS.reduce((acc, k) => acc + est[k], 0);
+        readScale = totalEst > 0 ? Math.min(1, rem / totalEst) : 0;
+      }
+    }
+
+    // Replay the previous turn's calls in order: a read joins the context,
+    // an edit supersedes every earlier read of that file.
+    for (let j = 0; j < prevToolCalls.length; j++) {
+      const tc = prevToolCalls[j];
+      if (readEst.has(j)) {
+        if (readScale > 0) deadWeight.read(tc, Math.round(readEst.get(j) * readScale));
+      } else if (EDIT_TOOLS.has(tc?.name)) {
+        deadWeight.edit(tc);
       }
     }
 
@@ -1549,6 +1696,13 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     prevTurnIdx = i;
   }
 
+  // Edits issued by the latest turn already make earlier reads stale for the next request.
+  if (!pendingCheckpoint && prevTurnIdx >= 0 && Array.isArray(steps[prevTurnIdx]?.tool_calls)) {
+    for (const tc of steps[prevTurnIdx].tool_calls) {
+      if (EDIT_TOOLS.has(tc?.name)) deadWeight.edit(tc);
+    }
+  }
+
   const realTurnCount = turns.length;
   const compactedPending = Boolean(pendingCheckpoint);
   if (pendingCheckpoint) {
@@ -1683,6 +1837,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     survivalEvents,
     compactionCount,
     growth: computeContextGrowth(turns),
+    deadWeight: deadWeight.summarize(buckets.files),
   };
 }
 
