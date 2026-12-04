@@ -482,12 +482,16 @@ html, body {
 .compact-label {
   color: var(--cm-fg-2);
   white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .compact-status {
   font-size: 12px;
   color: var(--cm-fg-muted);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .compact-status.reached {
@@ -746,6 +750,21 @@ html, body {
   color: var(--cm-fg);
 }
 
+.legend-item {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.legend-item > span:last-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.legend-dot {
+  flex: 0 0 auto;
+}
+
 .legend-item.is-active {
   color: var(--cm-fg);
   font-weight: 500;
@@ -823,6 +842,13 @@ html, body {
 
 .chart-wrap {
   padding: 6px 0 0 0;
+}
+
+.history-chart:focus-visible,
+.curve-chart:focus-visible {
+  outline: 1px solid var(--cm-ring);
+  outline-offset: 3px;
+  border-radius: 4px;
 }
 
 .history-chart {
@@ -1024,4 +1050,43 @@ html, body {
 
 .curve-stats {
   padding-top: 6px;
+}
+
+/* Slim sidebars (~220–280px): tighter gutters so tabs, rows and menus fit. */
+@media (max-width: 280px) {
+  .panel {
+    padding: 12px 10px 16px;
+  }
+
+  .tabs {
+    gap: 8px;
+  }
+
+  .tab {
+    font-size: 12px;
+  }
+
+  .tab-badge {
+    padding: 1px 5px;
+  }
+
+  .compact-row,
+  .kv-row {
+    gap: 8px;
+  }
+
+  .chart-legend {
+    gap: 6px 10px;
+    padding-left: 12px;
+  }
+
+  .turn-detail,
+  .kv-row,
+  .hog-row {
+    padding-left: 12px;
+  }
+
+  .limit-menu {
+    max-width: calc(100vw - 20px);
+  }
 }

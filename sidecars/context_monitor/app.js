@@ -866,6 +866,24 @@
   }
 
   function renderTurnDetail(snap) {
+    renderTurnDetailBox(snap);
+    const chartEl = $('history-chart');
+    const turns = snap?.turns || [];
+    const t = state.hoverTurnIdx != null ? turns[state.hoverTurnIdx] : null;
+    chartEl.setAttribute('aria-valuemin', '1');
+    chartEl.setAttribute('aria-valuemax', String(Math.max(1, turns.length)));
+    chartEl.setAttribute('aria-valuenow', String(t ? state.hoverTurnIdx + 1 : Math.max(1, turns.length)));
+    chartEl.setAttribute('aria-valuetext', t ? describeDetail('turn-detail') : `${snap?.turnCount || 0} turns`);
+  }
+
+  function describeDetail(prefix) {
+    return [$(`${prefix}-title`), $(`${prefix}-secondary`), $(`${prefix}-cause`)]
+      .map((el) => (el && !el.classList.contains('hidden') ? el.textContent : ''))
+      .filter(Boolean)
+      .join(' · ');
+  }
+
+  function renderTurnDetailBox(snap) {
     const box = $('turn-detail');
     const dotEl = $('turn-detail-dot');
     const titleEl = $('turn-detail-title');
@@ -1193,11 +1211,19 @@
             break;
           }
         }
+        // Middle ticks are centred and the last is end-anchored; keep every
+        // label clear of its neighbours using an estimated text width.
+        const labelOf = (idx) => `T${turns[idx].turn || idx + 1}`;
+        const xOf = (idx) => plotLeft + (idx / maxIdx) * plotW;
+        const lastLeft = plotRight - axisLabelWidth(labelOf(maxIdx));
         const indices = [0];
+        let prevRight = xOf(0) + axisLabelWidth(labelOf(0)) / 2;
         for (let idx = step; idx < maxIdx; idx += step) {
-          const tx = plotLeft + (idx / maxIdx) * plotW;
-          if (tx - plotLeft >= 28 && plotRight - tx >= 28) {
+          const half = axisLabelWidth(labelOf(idx)) / 2;
+          const tx = xOf(idx);
+          if (tx - half >= prevRight + 4 && tx + half <= lastLeft - 4) {
             indices.push(idx);
+            prevRight = tx + half;
           }
         }
         indices.push(maxIdx);
@@ -1259,6 +1285,11 @@
     } else {
       crosshair.classList.add('hidden');
     }
+  }
+
+  // Approximate rendered width of a 10px tabular-number axis label.
+  function axisLabelWidth(text) {
+    return String(text).length * 6;
   }
 
   function svgEl(tag, attrs = {}) {
@@ -1376,6 +1407,21 @@
   }
 
   function renderCurveDetail(snap) {
+    renderCurveDetailBox(snap);
+    const svg = $('curve-chart');
+    if (!svg) return;
+    svg.setAttribute('aria-valuemin', '0');
+    svg.setAttribute('aria-valuemax', String(SURVIVAL_BANDS.length - 1));
+    if (state.curveHoverBinIdx != null) {
+      svg.setAttribute('aria-valuenow', String(state.curveHoverBinIdx));
+      svg.setAttribute('aria-valuetext', describeDetail('curve-detail'));
+    } else {
+      svg.removeAttribute('aria-valuenow');
+      svg.setAttribute('aria-valuetext', 'No interval selected');
+    }
+  }
+
+  function renderCurveDetailBox(snap) {
     const box = $('curve-detail');
     const dotEl = $('curve-detail-dot');
     const titleEl = $('curve-detail-title');
@@ -1726,7 +1772,10 @@
         'text-anchor': 'middle',
         class: 'curve-bin-n',
       });
-      lbl.textContent = `${ovBin.misses} miss`;
+      // In slim sidebars the centred label would run off the chart's right edge:
+      // drop the word and keep the count.
+      const missText = `${ovBin.misses} miss`;
+      lbl.textContent = axisLabelWidth(missText) / 2 <= W - (ovLeft + ovRight) / 2 ? missText : String(ovBin.misses);
       labelsEl.appendChild(lbl);
     }
 
@@ -1758,6 +1807,9 @@
       [bandX(6, 'end'), '15'],
       [(ovLeft + ovRight) / 2, '>15m'],
     ];
+    const ovCenter = (ovLeft + ovRight) / 2;
+    const fifteenRoom = ovCenter - bandX(6, 'end');
+    const dropFifteen = fifteenRoom < (axisLabelWidth('>15m') + axisLabelWidth('15')) / 2 + 2;
     for (const [tx, label] of tickSpecs) {
       if (label !== '>15m') {
         axisEl.appendChild(
@@ -1770,6 +1822,7 @@
           }),
         );
       }
+      if (label === '15' && dropFifteen) continue;
       const txt = svgEl('text', {
         x: tx.toFixed(1),
         y: baseY + 13,
@@ -2108,6 +2161,48 @@
     }
   });
 
+  // Keyboard scrubbing: arrows step through the visible turns, Home/End jump
+  // to the ends, Escape (or leaving the chart) clears the selection.
+  function stepIndex(count, current, key) {
+    if (count <= 0) return null;
+    if (key === 'Home') return 0;
+    if (key === 'End') return count - 1;
+    if (current == null) return key === 'ArrowLeft' ? count - 1 : 0;
+    if (key === 'ArrowLeft') return Math.max(0, current - 1);
+    if (key === 'ArrowRight') return Math.min(count - 1, current + 1);
+    return current;
+  }
+  const SCRUB_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End']);
+
+  chart.addEventListener('keydown', (e) => {
+    if (!state.snapshot?.hasData) return;
+    if (e.key === 'Escape') {
+      if (state.hoverTurnIdx == null) return;
+      e.preventDefault();
+      state.hoverTurnIdx = null;
+      renderTurnDetail(state.snapshot);
+      renderChart(state.snapshot);
+      return;
+    }
+    if (!SCRUB_KEYS.has(e.key)) return;
+    const pts = state.chartPoints;
+    if (!pts.length) return;
+    e.preventDefault();
+    const cur = pts.findIndex((p) => p.idx === state.hoverTurnIdx);
+    const next = stepIndex(pts.length, cur >= 0 ? cur : null, e.key);
+    if (next == null || pts[next].idx === state.hoverTurnIdx) return;
+    state.hoverTurnIdx = pts[next].idx;
+    renderTurnDetail(state.snapshot);
+    renderChart(state.snapshot);
+  });
+  chart.addEventListener('blur', () => {
+    if (state.hoverTurnIdx != null && state.snapshot) {
+      state.hoverTurnIdx = null;
+      renderTurnDetail(state.snapshot);
+      renderChart(state.snapshot);
+    }
+  });
+
   // Cache tab survival curve hover & responsive resize
   const curveChart = $('curve-chart');
   const curveWrap = curveChart?.parentElement;
@@ -2164,7 +2259,7 @@
         renderCurveDetail(state.snapshot);
       }
     });
-    curveChart.addEventListener('pointerleave', () => {
+    const clearCurveHover = () => {
       if (state.curveHoverBinIdx != null || state.curveHoverDot != null || state.curveHoverX != null) {
         state.curveHoverBinIdx = null;
         state.curveHoverDot = null;
@@ -2174,7 +2269,29 @@
           renderCurveDetail(state.snapshot);
         }
       }
+    };
+    curveChart.addEventListener('keydown', (e) => {
+      const geom = state.curvePlotGeom;
+      if (!geom || !state.snapshot?.hasData) return;
+      if (e.key === 'Escape') {
+        if (state.curveHoverBinIdx == null) return;
+        e.preventDefault();
+        clearCurveHover();
+        return;
+      }
+      if (!SCRUB_KEYS.has(e.key)) return;
+      e.preventDefault();
+      const next = stepIndex(SURVIVAL_BANDS.length, state.curveHoverBinIdx, e.key);
+      if (next === state.curveHoverBinIdx && state.curveHoverDot == null) return;
+      const band = SURVIVAL_BANDS[next];
+      state.curveHoverBinIdx = next;
+      state.curveHoverDot = null;
+      state.curveHoverX = geom.plotLeft + ((band.startFrac + band.endFrac) / 2) * geom.plotW;
+      renderSurvivalChart(state.snapshot);
+      renderCurveDetail(state.snapshot);
     });
+    curveChart.addEventListener('blur', clearCurveHover);
+    curveChart.addEventListener('pointerleave', clearCurveHover);
   }
 
   setInterval(() => {

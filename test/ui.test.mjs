@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildSurvivalSummary } from '../sidecars/context_monitor/parser.mjs';
-import { bootApp, pointer, texts } from './helpers/dom.mjs';
+import { bootApp, key, pointer, texts } from './helpers/dom.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
 // Boots the real app.js against the real index.html in a tiny fake DOM
@@ -485,4 +485,145 @@ test('hovering a turn with a real spike names its top contributing tool call', a
 
   pointer(app.$('history-chart'), 'pointerleave', 0);
   assert.equal(cause.classList.contains('hidden'), true);
+});
+
+test('history chart is a keyboard slider: arrows/Home/End scrub visible turns, Escape and blur clear', async () => {
+  const app = await bootApp({ snapshot: orchestratorSnap(6), search: historyQuery });
+  const chart = app.$('history-chart');
+  assert.equal(chart.getAttribute('tabindex'), '0');
+  assert.equal(chart.getAttribute('role'), 'slider');
+  assert.equal(chart.getAttribute('aria-valuetext'), '6 turns');
+
+  // Orchestrator is isolated by default, so keys walk turns 1, 3, 5 only.
+  let ev = key(chart, 'End');
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(app.hooks.state.hoverTurnIdx, 4);
+  assert.equal(chart.getAttribute('aria-valuenow'), '5');
+  assert.match(chart.getAttribute('aria-valuetext'), /^Turn 5 · Orchestrator · 50\.0K/);
+  assert.equal(app.$('turn-detail-title').textContent, 'Turn 5 · Orchestrator');
+  assert.equal(app.$('chart-crosshair').classList.contains('hidden'), false);
+
+  key(chart, 'ArrowLeft');
+  assert.equal(app.hooks.state.hoverTurnIdx, 2);
+  key(chart, 'Home');
+  assert.equal(app.hooks.state.hoverTurnIdx, 0);
+  key(chart, 'ArrowLeft');
+  assert.equal(app.hooks.state.hoverTurnIdx, 0, 'clamped at the first turn');
+  key(chart, 'ArrowRight');
+  assert.equal(app.hooks.state.hoverTurnIdx, 2);
+
+  // Unrelated keys are left alone (Tab must still move focus).
+  ev = key(chart, 'Tab');
+  assert.equal(ev.defaultPrevented, false);
+
+  ev = key(chart, 'Escape');
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(app.hooks.state.hoverTurnIdx, null);
+  assert.equal(app.$('turn-detail-title').textContent, 'Hover a turn for details');
+  assert.equal(key(chart, 'Escape').defaultPrevented, false, 'Escape with nothing selected passes through');
+
+  // With nothing selected, ArrowRight starts at the first visible turn, ArrowLeft at the last.
+  key(chart, 'ArrowRight');
+  assert.equal(app.hooks.state.hoverTurnIdx, 0);
+  chart.blur();
+  assert.equal(app.hooks.state.hoverTurnIdx, null);
+  key(chart, 'ArrowLeft');
+  assert.equal(app.hooks.state.hoverTurnIdx, 4);
+
+  // Showing all models makes every turn reachable.
+  app.$('chart-legend').querySelectorAll('.legend-item')[0].click();
+  key(chart, 'ArrowRight');
+  assert.equal(app.hooks.state.hoverTurnIdx, 5);
+  assert.equal(chart.getAttribute('aria-valuemax'), '6');
+});
+
+test('survival chart is a keyboard slider over its eight intervals', async () => {
+  const app = await bootApp({ snapshot: snap({ survival: survivalFixture() }), search: cacheQuery });
+  const svg = app.$('curve-chart');
+  assert.equal(svg.getAttribute('tabindex'), '0');
+  assert.equal(svg.getAttribute('role'), 'slider');
+  assert.equal(svg.getAttribute('aria-valuetext'), 'No interval selected');
+
+  key(svg, 'ArrowRight');
+  assert.equal(app.hooks.state.curveHoverBinIdx, 0);
+  assert.equal(svg.getAttribute('aria-valuenow'), '0');
+  assert.equal(svg.getAttribute('aria-valuetext'), '0–1m interval · 1 hit, 0 misses');
+  key(svg, 'ArrowRight');
+  key(svg, 'ArrowRight');
+  assert.equal(app.$('curve-detail-title').textContent, '2–3m interval');
+  assert.equal(app.$('curve-detail-secondary').textContent, '3 hits, 1 miss');
+  const geom = app.hooks.state.curvePlotGeom;
+  assert.ok(Math.abs(app.hooks.state.curveHoverX - (geom.plotLeft + ((0.23 + 0.345) / 2) * geom.plotW)) < 1e-9, 'crosshair at band centre');
+  assert.ok(app.$('curve-overflow-bg').querySelector('.curve-bin-active'));
+
+  key(svg, 'End');
+  assert.equal(app.$('curve-detail-title').textContent, '>15m interval');
+  assert.equal(app.$('curve-detail-secondary').textContent, '0 hits, 1 miss');
+  key(svg, 'ArrowRight');
+  assert.equal(app.hooks.state.curveHoverBinIdx, 7, 'clamped at the last interval');
+  key(svg, 'Home');
+  assert.equal(app.hooks.state.curveHoverBinIdx, 0);
+
+  // Keyboard selection replaces a hovered dot.
+  const x = app.hooks.mapGapToX(200_000, geom.plotLeft, geom.plotW);
+  pointer(svg, 'pointermove', x, geom.baseY);
+  assert.equal(app.hooks.state.curveHoverDot.kind, 'effort');
+  key(svg, 'ArrowRight');
+  assert.equal(app.hooks.state.curveHoverDot, null);
+  assert.equal(app.hooks.state.curveHoverBinIdx, 4);
+
+  key(svg, 'Escape');
+  assert.equal(app.hooks.state.curveHoverBinIdx, null);
+  assert.equal(svg.getAttribute('aria-valuenow'), null);
+  key(svg, 'ArrowLeft');
+  assert.equal(app.hooks.state.curveHoverBinIdx, 7);
+  svg.blur();
+  assert.equal(app.hooks.state.curveHoverBinIdx, null);
+});
+
+function textBoxes(group) {
+  // Same width estimate the app uses (6px per char at 10px), honouring text-anchor.
+  return group.querySelectorAll('text').map((t) => {
+    const w = t.textContent.length * 6;
+    const x = Number(t.getAttribute('x'));
+    const anchor = t.getAttribute('text-anchor');
+    const left = anchor === 'end' ? x - w : anchor === 'middle' ? x - w / 2 : x;
+    return { text: t.textContent, left, right: left + w };
+  });
+}
+
+test('narrow sidebars: history X labels never overlap, even with long turn numbers', async () => {
+  for (const width of [180, 200, 220, 260, 280, 320]) {
+    for (const count of [2, 3, 7, 12, 40, 99, 101, 1234]) {
+      const turns = Array.from({ length: count }, (_, i) => turn(i + 1, 1_000 * (i + 1)));
+      const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery, chartWidth: width });
+      const boxes = textBoxes(app.$('chart-axis'));
+      assert.equal(boxes[0].text, 'T1');
+      assert.equal(boxes[boxes.length - 1].text, `T${count}`);
+      for (let i = 1; i < boxes.length; i++) {
+        assert.ok(boxes[i].left >= boxes[i - 1].right, `w=${width} n=${count}: ${boxes[i - 1].text} overlaps ${boxes[i].text}`);
+      }
+      const W = Math.max(180, width);
+      assert.ok(boxes[boxes.length - 1].right <= W, 'last label inside the chart');
+    }
+  }
+});
+
+test('narrow sidebars: survival axis drops the "15" label before it touches ">15m"', async () => {
+  const survival = buildSurvivalSummary(
+    Array.from({ length: 12 }, (_, i) => ({ modelKey: 'm', gapMs: 1_000_000 + i, warm: false, retention: 0, observedAtMs: i })),
+  );
+  const wide = await bootApp({ snapshot: snap({ survival }), search: cacheQuery, curveWidth: 320 });
+  assert.deepEqual(texts(wide.$('curve-axis')), ['0', '1', '2', '3', '4', '5', '10', '15', '>15m']);
+  assert.ok(texts(wide.$('curve-bin-labels')).includes('12 miss'));
+
+  for (const width of [200, 220, 240]) {
+    const app = await bootApp({ snapshot: snap({ survival }), search: cacheQuery, curveWidth: width });
+    const labels = texts(app.$('curve-axis'));
+    assert.deepEqual(labels, ['0', '1', '2', '3', '4', '5', '10', '>15m'], `w=${width}`);
+    const boxes = textBoxes(app.$('curve-axis'));
+    for (let i = 1; i < boxes.length; i++) assert.ok(boxes[i].left >= boxes[i - 1].right, `w=${width}: ${boxes[i - 1].text} overlaps ${boxes[i].text}`);
+    // Overflow column is too narrow for "12 miss" → just the count.
+    assert.ok(texts(app.$('curve-bin-labels')).includes('12'), `w=${width}`);
+  }
 });
