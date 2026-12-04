@@ -79,6 +79,38 @@ function fmtClock(ms) {
 }
 
 /** Describe the learned (or default) cache TTL profile in a few words. */
+const MISS_FIELDS = { ttl_expired: 'ttlExpired', likely_ttl_expired: 'likelyTtlExpired', cache_evicted: 'evicted', cache_miss: 'unknown' };
+
+/**
+ * With the panel's manual TTL override, re-classify unattributed cache misses
+ * against it, as the panel does (mirrors applyManualTtl in app.js).
+ */
+function applyManualTtl(snap, ttlSetting) {
+  const manualMs = ttlSetting && ttlSetting !== 'auto' ? Number(ttlSetting) : 0;
+  if (!(manualMs > 0) || !Array.isArray(snap?.turns)) return snap;
+  const busts = snap.cache?.busts || {};
+  const counts = { ttlExpired: busts.ttlExpired || 0, likelyTtlExpired: busts.likelyTtlExpired || 0, evicted: busts.evicted || 0, unknown: busts.unknown || 0 };
+  const turns = snap.turns.map((t) => {
+    if (!t?.missUnattributed) return t;
+    const gap = t.gapMs;
+    const cacheEvent =
+      gap == null || !Number.isFinite(gap) ? 'cache_miss' : gap >= manualMs ? 'ttl_expired' : gap >= manualMs * 0.8 ? 'likely_ttl_expired' : 'cache_evicted';
+    if (MISS_FIELDS[t.cacheEvent]) counts[MISS_FIELDS[t.cacheEvent]] = Math.max(0, counts[MISS_FIELDS[t.cacheEvent]] - 1);
+    counts[MISS_FIELDS[cacheEvent]] += 1;
+    return { ...t, cacheEvent, missTtlMs: manualMs, missTtlSource: 'manual' };
+  });
+  return { ...snap, turns, cache: { ...(snap.cache || {}), busts: { ...busts, ...counts } } };
+}
+
+// Status bar wording per cache-drop event; uncertain causes say so.
+const DROP_REASONS = {
+  ttl_expired: 'TTL expired',
+  likely_ttl_expired: 'likely TTL expired',
+  cache_evicted: 'evicted before the TTL (cause uncertain)',
+  cache_miss: 'cause unknown',
+  prefix_mutated: 'prefix changed',
+};
+
 function describeTtl(ttl) {
   const n = Number(ttl?.sampleCount) || 0;
   const gaps = `${n} gap${n === 1 ? '' : 's'}`;
@@ -142,7 +174,8 @@ const CACHE_ICONS = { warm: '$(database)', expiring: '$(watch)', cold: '$(databa
 
 // Settings the webview keeps in its own storage; it mirrors them here so the
 // status bar uses the same window limit and compact alert as the panel.
-const UI_SETTING_KEYS = { limit: 'agy-ctx-limit', compactAt: 'agy-ctx-compact-at' };
+const UI_SETTING_KEYS = { limit: 'agy-ctx-limit', compactAt: 'agy-ctx-compact-at', ttl: 'agy-ctx-ttl' };
+const TTL_SETTINGS = new Set(['auto', '300000', '600000', '900000', '1800000', '3600000']);
 
 function sanitizeUiSetting(key, value) {
   const v = String(value ?? '');
@@ -150,6 +183,7 @@ function sanitizeUiSetting(key, value) {
     const n = Number(v);
     return v === 'auto' || (Number.isFinite(n) && n > 0 && n <= 10_000_000) ? v : null;
   }
+  if (key === UI_SETTING_KEYS.ttl) return TTL_SETTINGS.has(v) ? v : null;
   if (key === UI_SETTING_KEYS.compactAt) {
     if (v === 'off' || v === 'auto') return v;
     const pct = /^pct:(\d{1,3})$/.exec(v);
@@ -182,9 +216,12 @@ function clampCompactionPlan(plan, limit) {
     out.lo = cap;
   } else if (plan.lo >= cap) {
     const p = plan.params || {};
+    // Dollar-weighted plans carry g and K; older ones are token-weighted.
+    const g = Number.isFinite(p.K) ? p.g || 0 : 0;
+    const K = Number.isFinite(p.K) ? p.K : p.SUMM + p.P * p.S;
     const cost = (T) => {
       const n = (T - p.S) / p.D;
-      return n > p.P ? (n * ((p.S + T) / 2) + T + p.SUMM + p.P * p.S) / (n - p.P) : Infinity;
+      return n > p.P ? (n * ((p.S + T) / 2 + g) + T + K) / (n - p.P) : Infinity;
     };
     const level = cost(cap) * 1.1;
     if (!Number.isFinite(level)) {
@@ -224,9 +261,10 @@ function resolveCompactTarget(compactSetting, limit, snap = null) {
  * turns from it — or from full when the alert is off).
  */
 function buildStatusBarView(
-  snap,
+  rawSnap,
   { title = '', pinned = false, nowMs = Date.now(), config = {}, uiSettings = {} } = {},
 ) {
+  const snap = applyManualTtl(rawSnap, uiSettings[UI_SETTING_KEYS.ttl]);
   const warnAtPercent = Number.isFinite(config.warnAtPercent) ? config.warnAtPercent : DEFAULT_WARN_AT_PERCENT;
   const warnings = config.statusBarWarnings !== false;
   if (!snap || !snap.hasData) {
@@ -239,8 +277,14 @@ function buildStatusBarView(
   const cache = snap.cache || {};
   const cachePct = Math.round((cache.cacheRate || 0) * 100);
   const warmth = cacheWarmth(snap, nowMs);
-  const compactReached = compactTarget != null && ctx >= compactTarget;
-  const turnsLeft = snap.compactedPending ? null : turnsToTarget(snap.growth, compactTarget || limit);
+  const autoPlan = uiSettings[UI_SETTING_KEYS.compactAt] === 'auto' ? clampCompactionPlan(snap.compactionPlan, limit) : null;
+  // A window below the compaction floor makes Auto's target a safety cap, not a
+  // cheap moment to compact (matches the panel's "Window < floor").
+  const belowFloor = Boolean(autoPlan?.floorAboveCap);
+  const compactReached = compactTarget != null && ctx >= compactTarget && !belowFloor;
+  // Below the floor, Auto's target is only a safety cap: count down to full, not to compact.
+  const countdownTarget = belowFloor ? null : compactTarget;
+  const turnsLeft = snap.compactedPending ? null : turnsToTarget(snap.growth, countdownTarget || limit);
   const warning =
     warnings && (pct >= warnAtPercent || compactReached || (turnsLeft != null && turnsLeft.turns <= 3));
 
@@ -256,14 +300,21 @@ function buildStatusBarView(
   if (turnsLeft != null) {
     const n = turnsLeft.turns;
     const who = turnsLeft.multiModel && turnsLeft.modelName ? ` (${turnsLeft.modelName})` : '';
-    ctxLine += ` · ~${n} turn${n === 1 ? '' : 's'} to ${compactTarget ? 'compact' : 'full'} at +${fmtTok(turnsLeft.perTurn)}/turn${who}`;
+    ctxLine += ` · ~${n} turn${n === 1 ? '' : 's'} to ${countdownTarget ? 'compact' : 'full'} at +${fmtTok(turnsLeft.perTurn)}/turn${who}`;
   }
   if (warning) ctxLine = `$(warning) ${ctxLine}`;
   lines.push(ctxLine);
   if (compactTarget != null) {
-    const plan = uiSettings[UI_SETTING_KEYS.compactAt] === 'auto' ? clampCompactionPlan(snap.compactionPlan, limit) : null;
-    const band = plan && plan.hi > plan.lo ? ` (Auto · band ${fmtTok(plan.lo)}–${fmtTok(plan.hi)})` : '';
-    lines.push(`Compact alert: ${fmtTok(compactTarget)}${band}${compactReached ? ' — **reached**' : ''}`);
+    const plan = autoPlan;
+    const basis = plan ? `${plan.params?.source === 'learned' ? 'learned' : 'estimated'}, ${plan.params?.weighting === 'dollar' ? 'dollar' : 'token'}-weighted` : '';
+    if (belowFloor) {
+      lines.push(
+        `Compact alert: ${fmtTok(compactTarget)} (Auto · safety cap: window below the ~${fmtTok(snap.compactionPlan?.floor ?? plan.floor)} floor, compacting costs more than it saves)${ctx >= compactTarget ? ' — **at cap**' : ''}`,
+      );
+    } else {
+      const band = plan && plan.hi > plan.lo ? ` (Auto · band ${fmtTok(plan.lo)}–${fmtTok(plan.hi)} · ${basis})` : plan ? ` (Auto · ${basis})` : '';
+      lines.push(`Compact alert: ${fmtTok(compactTarget)}${band}${compactReached ? ' — **reached**' : ''}`);
+    }
   }
   lines.push(`Cache: **${cachePct}%** · Turns: **${snap.turnCount || 0}**`);
   const ttlParts = [describeTtl(cache.ttl)];
@@ -271,15 +322,15 @@ function buildStatusBarView(
   lines.push(`Cache TTL: ${ttlParts.join(' · ')}`);
 
   const busts = cache.busts || {};
-  const drops = (busts.ttlExpired || 0) + (busts.prefixMutated || 0);
+  const drops = ['ttlExpired', 'likelyTtlExpired', 'evicted', 'unknown', 'prefixMutated'].reduce((a, k) => a + (busts[k] || 0), 0);
   if (drops > 0) {
     let dropLine = `Cache drops: **${drops}×**`;
     if (busts.wastedTokens > 0) dropLine += ` · ${fmtTok(busts.wastedTokens)} re-prefilled`;
     const turns = Array.isArray(snap.turns) ? snap.turns : [];
     for (let i = turns.length - 1; i >= 0; i--) {
       const t = turns[i];
-      if (t.cacheEvent === 'ttl_expired' || t.cacheEvent === 'prefix_mutated') {
-        const why = t.cacheEvent === 'ttl_expired' ? 'TTL expired' : 'prefix changed';
+      const why = DROP_REASONS[t.cacheEvent];
+      if (why) {
         const gap = t.gapMs != null ? ` after ${fmtDurationShort(t.gapMs)}` : '';
         dropLine += ` · last: turn ${t.turn}, ${why}${gap}`;
         break;

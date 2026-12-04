@@ -1243,6 +1243,38 @@ test('cache drops tooltip breaks prefix mutations down by cause', async () => {
   );
 });
 
+test('uncertain cache misses are labelled as uncertain and follow a manual TTL override', async () => {
+  const turns = [
+    turn(1, 10_000),
+    turn(2, 20_000, { deltaTokens: 10_000 }),
+    turn(3, 21_000, { cacheEvent: 'cache_evicted', missUnattributed: true, missTtlMs: 600_000, missTtlSource: 'learned', gapMs: 400_000, cacheRate: 0, missedCacheTokens: 20_000, cacheBreak: { kind: 'user', label: 'New user message', detail: 'x', others: [], missedTokens: 20_000 } }),
+  ];
+  const s = snap({ turns });
+  s.cache.busts = { ttlExpired: 0, likelyTtlExpired: 0, evicted: 1, unknown: 1, prefixMutated: 0, wastedTokens: 40_000, causes: {} };
+  const app = await bootApp({ snapshot: s, search: historyQuery });
+  assert.equal(app.$('kv-drops').textContent, '2× · 40.0K');
+  assert.equal(
+    app.$('kv-drops').title,
+    '1 evicted before the TTL (uncertain: no visible cause), 1 cause unknown (no timestamps) · 40.0K tokens re-prefilled',
+  );
+  pointer(app.$('history-chart'), 'pointermove', 319);
+  assert.match(app.$('turn-detail-secondary').textContent, /Cache evicted\? \(6m 40s < learned TTL ~10m, no visible cause\)$/);
+  assert.equal(app.$('chart-dots').children[2].getAttribute('data-bust'), 'cache_evicted');
+  assert.equal(app.$('turn-detail-secondary').title, '', 'no cause tooltip on an unattributed miss');
+
+  // Nothing learned yet: the 5m default is not called learned.
+  const prior = await bootApp({ snapshot: snap({ turns: [turns[0], turns[1], { ...turns[2], missTtlMs: 300_000, missTtlSource: 'prior', gapMs: 60_000 }] }), search: historyQuery });
+  pointer(prior.$('history-chart'), 'pointermove', 319);
+  assert.match(prior.$('turn-detail-secondary').textContent, /Cache evicted\? \(1m < default TTL ~5m, no visible cause\)$/);
+
+  // A 5m manual TTL makes the same 6m 40s miss an expiry.
+  const manual = await bootApp({ snapshot: s, search: historyQuery, storage: { 'agy-ctx-ttl': '300000' } });
+  assert.match(manual.$('kv-drops').title, /^1 TTL expired, 1 cause unknown/);
+  pointer(manual.$('history-chart'), 'pointermove', 319);
+  assert.match(manual.$('turn-detail-secondary').textContent, /TTL expired \(6m 40s ≥ manual TTL ~5m\)$/);
+  assert.equal(manual.$('chart-dots').children[2].getAttribute('data-bust'), 'ttl_expired');
+});
+
 function costSummary(extra = {}) {
   return {
     currency: 'USD',
@@ -1428,6 +1460,37 @@ test('Auto alert is clamped to 85% of the window and reports Compact ready past 
   const ready = await bootApp({ snapshot: autoSnap(250_000), storage: { 'agy-ctx-compact-at': 'auto' } });
   assert.equal(ready.$('compact-status').textContent, 'Compact ready');
   assert.ok(ready.$('compact-status').classList.contains('reached'));
+});
+
+test('a window below the floor never shows Compact ready, and says why', async () => {
+  // 128K ceiling: the 85% cap (108.8K) is below the 113K floor.
+  const plan = planFixture({ floor: 113_000 });
+  const app = await bootApp({ snapshot: autoSnap(110_000, { plan }), storage: { 'agy-ctx-compact-at': 'auto', 'agy-ctx-limit': '128000' } });
+  const status = app.$('compact-status');
+  assert.equal(status.textContent, 'Window < floor');
+  assert.equal(status.classList.contains('reached'), false);
+  assert.match(status.title, /below the learned floor \(~113\.0K\): compacting costs more than it saves/);
+  assert.equal(app.$('compact-marker').classList.contains('reached'), false);
+  assert.match(app.$('compact-marker').title, /^Safety cap at 108\.8K/);
+  assert.match(app.$('compact-btn').title, /This window is too small/);
+
+  // Below the cap: nothing to say yet, and the countdown is to full, not to compact.
+  const growth = { turnsSinceCompact: 6, models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 100_000, perTurn: 5_000, sampleTurns: 5 }] };
+  const early = await bootApp({ snapshot: autoSnap(100_000, { plan, growth }), storage: { 'agy-ctx-compact-at': 'auto', 'agy-ctx-limit': '128000' } });
+  assert.equal(early.$('compact-status').classList.contains('hidden'), true);
+  assert.equal(early.$('burn-hint').textContent, '~6 turns to full');
+  assert.equal(early.$('burn-hint').classList.contains('soon'), false);
+});
+
+test('the Auto tooltip says it is a heuristic and how it weighs cost', async () => {
+  const tokenPlan = await bootApp({ snapshot: autoSnap(100_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.match(tokenPlan.$('compact-btn').title, /^Heuristic estimate: optimal/);
+  assert.match(tokenPlan.$('compact-btn').title, /Token-weighted: no pricing for this model/);
+
+  const weights = { input: 10, output: 80, estimated: true, rates: { cachedInput: 0.125, input: 1.25, output: 10 } };
+  const priced = planFixture({ params: { ...planFixture().params, weighting: 'dollar', weights, g: 15_000, K: 300_000 } });
+  const dollar = await bootApp({ snapshot: autoSnap(100_000, { plan: priced }), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.match(dollar.$('compact-btn').title, /Dollar-weighted \(estimated prices\): cached re-reads \$0\.125 vs fresh input \$1\.25 \(10×\) and output \$10 \(80×\) per MTok/);
 });
 
 test('inside the band, a cold cache or heavy dead weight makes it a Good window', async () => {

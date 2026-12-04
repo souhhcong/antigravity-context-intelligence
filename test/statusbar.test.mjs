@@ -150,6 +150,14 @@ test('status bar tooltip: learned TTL, live warmth and recent cache drops', () =
   assert.doesNotMatch(view(snap()).tooltip, /Cache drops/);
 });
 
+test('status bar tooltip counts uncertain cache misses and says they are uncertain', () => {
+  const s = snap({
+    turns: [{ turn: 4, cacheEvent: 'cache_evicted', gapMs: 60_000 }],
+    cache: { busts: { ttlExpired: 1, evicted: 1, unknown: 1, prefixMutated: 0, wastedTokens: 30_000 } },
+  });
+  assert.match(view(s).tooltip, /Cache drops: \*\*3×\*\* · 30\.0K re-prefilled · last: turn 4, evicted before the TTL \(cause uncertain\) after 1m/);
+});
+
 test('status bar warning state: threshold, growth rate and config', () => {
   const full = snap({ currentContext: 870_000 });
   const v = view(full);
@@ -327,19 +335,32 @@ test('the extension\'s turnsToTarget matches the parser\'s estimateTurnsToTarget
   }
 });
 
-test('the webview bridge mirrors only the limit and compact alert to the extension', () => {
+test('the webview bridge mirrors only the limit, compact alert and TTL override to the extension', () => {
   const src = ext.buildBridgeScript();
-  assert.match(src, /const MIRRORED = \["agy-ctx-limit","agy-ctx-compact-at"\];/);
+  assert.match(src, /const MIRRORED = \["agy-ctx-limit","agy-ctx-compact-at","agy-ctx-ttl"\];/);
   // Run the bridge against a fake webview: existing state is mirrored on load,
   // later writes as they happen, other keys never.
   const posted = [];
   const fakeWindow = { addEventListener() {} };
   const run = new Function('window', 'acquireVsCodeApi', 'URL', src); // test-only: executes the generated bridge
-  run(fakeWindow, () => ({ getState: () => ({ 'agy-ctx-limit': '400000', 'agy-ctx-ttl': '600000' }), setState() {}, postMessage: (m) => posted.push(m) }), URL);
-  assert.deepEqual(posted, [{ type: 'uiSetting', key: 'agy-ctx-limit', value: '400000' }]);
+  run(fakeWindow, () => ({ getState: () => ({ 'agy-ctx-limit': '400000', 'agy-ctx-ttl': '600000', 'agy-ctx-other': 'x' }), setState() {}, postMessage: (m) => posted.push(m) }), URL);
+  assert.deepEqual(posted, [
+    { type: 'uiSetting', key: 'agy-ctx-limit', value: '400000' },
+    { type: 'uiSetting', key: 'agy-ctx-ttl', value: '600000' },
+  ]);
   fakeWindow.sidecar.storage.setItem('agy-ctx-compact-at', 'pct:80');
-  fakeWindow.sidecar.storage.setItem('agy-ctx-ttl', 'auto');
-  assert.deepEqual(posted.slice(1), [{ type: 'uiSetting', key: 'agy-ctx-compact-at', value: 'pct:80' }]);
+  fakeWindow.sidecar.storage.setItem('agy-ctx-other', 'y');
+  assert.deepEqual(posted.slice(2), [{ type: 'uiSetting', key: 'agy-ctx-compact-at', value: 'pct:80' }]);
+});
+
+test('the status bar follows the panel\'s manual TTL override', () => {
+  const s = snap({
+    turns: [{ turn: 4, model: 'gemini-4-hydrogen-high', cacheEvent: 'cache_evicted', missUnattributed: true, missTtlMs: 600_000, missTtlSource: 'learned', gapMs: 400_000 }],
+    cache: { busts: { ttlExpired: 0, evicted: 1, prefixMutated: 0, wastedTokens: 30_000 } },
+  });
+  assert.match(view(s).tooltip, /last: turn 4, evicted before the TTL \(cause uncertain\) after 6m 40s/);
+  const manual = view(s, {}, { uiSettings: { 'agy-ctx-ttl': '300000' } }).tooltip;
+  assert.match(manual, /Cache drops: \*\*1×\*\* · 30\.0K re-prefilled · last: turn 4, TTL expired after 6m 40s/);
 });
 
 // ---- Chart export bridge ----------------------------------------------------
@@ -464,17 +485,34 @@ test('status bar Auto compact alert follows the learned plan, capped at 85% of t
   const plan = { target: 300_000, optimum: 300_000, floor: 140_000, lo: 228_000, hi: 434_000 };
   const s = { ...snap(), compactionPlan: plan };
   const auto = view(s, {}, { uiSettings: { 'agy-ctx-compact-at': 'auto' } });
-  assert.match(auto.tooltip, /Compact alert: 300\.0K \(Auto · band 228\.0K–434\.0K\)/);
+  assert.match(auto.tooltip, /Compact alert: 300\.0K \(Auto · band 228\.0K–434\.0K · estimated, token-weighted\)/);
 
   // Capped: the band shown is the clamped one, so the target never sits outside it.
   const params = { S: 30_000, D: 2_000, SUMM: 3_000, P: 58 };
   const capped = view({ ...s, compactionPlan: { ...plan, floor: 146_000, params } }, {}, { uiSettings: { 'agy-ctx-limit': '200000', 'agy-ctx-compact-at': 'auto' } });
-  const m = capped.tooltip.match(/Compact alert: 170\.0K \(Auto · band (\d+\.\dK)–170\.0K\)/);
+  const m = capped.tooltip.match(/Compact alert: 170\.0K \(Auto · band (\d+\.\dK)–170\.0K · estimated, token-weighted\)/);
   assert.ok(m, capped.tooltip);
   assert.ok(parseFloat(m[1]) > 146 && parseFloat(m[1]) < 170, m[1]);
 
   // No plan yet → no alert.
   assert.doesNotMatch(view(snap(), {}, { uiSettings: { 'agy-ctx-compact-at': 'auto' } }).tooltip, /Compact alert/);
+});
+
+test('status bar never says a below-floor window is ready to compact', () => {
+  // 128K window: the 85% cap (108.8K) sits below a 113K floor.
+  const plan = { target: 243_000, optimum: 243_000, floor: 113_000, lo: 184_000, hi: 351_000, params: { S: 30_000, D: 1_500, SUMM: 3_000, P: 55, source: 'prior' } };
+  const s = { ...snap({ currentContext: 110_000 }), compactionPlan: plan };
+  const v = view(s, { warnAtPercent: 95 }, { uiSettings: { 'agy-ctx-limit': '128000', 'agy-ctx-compact-at': 'auto' } });
+  assert.doesNotMatch(v.tooltip, /reached/);
+  assert.match(v.tooltip, /Compact alert: 108\.8K \(Auto · safety cap: window below the ~113\.0K floor, compacting costs more than it saves\) — \*\*at cap\*\*/);
+  assert.equal(v.warning, false, 'reaching the safety cap is not a compact warning');
+
+  // Growing toward the cap: count down to full, and don't warn about compacting.
+  const growth = { turnsSinceCompact: 6, models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 100_000, perTurn: 5_000, sampleTurns: 5 }] };
+  const near = view({ ...snap({ currentContext: 100_000, growth }), compactionPlan: plan }, { warnAtPercent: 95 }, { uiSettings: { 'agy-ctx-limit': '128000', 'agy-ctx-compact-at': 'auto' } });
+  assert.match(near.tooltip, /~6 turns to full at \+5\.0K\/turn/);
+  assert.doesNotMatch(near.tooltip, /turns to compact/);
+  assert.equal(near.warning, false);
 });
 
 test('the extension\'s clampCompactionPlan matches the parser\'s', async () => {
@@ -483,6 +521,10 @@ test('the extension\'s clampCompactionPlan matches the parser\'s', async () => {
   const plan = planCompaction({ S: 30_000, D: 2_000, SUMM: 3_000, P: 58 });
   for (const limit of [0, 128_000, 150_000, 200_000, 360_000, 1_000_000]) {
     assert.deepEqual(clampCompactionPlan(plan, limit), parserClamp(plan, limit), String(limit));
+  }
+  const priced = planCompaction({ S: 30_000, D: 2_000, SUMM: 3_000, P: 58 }, { pricing: { input: 4, cachedInput: 0.4, output: 20 } });
+  for (const limit of [128_000, 200_000, 360_000, 420_000, 1_000_000]) {
+    assert.deepEqual(clampCompactionPlan(priced, limit), parserClamp(priced, limit), `priced ${limit}`);
   }
   const edge = planCompaction({ S: 30_000, D: 1_496, SUMM: 3_000, P: 55 });
   const bare = { target: 243_000, lo: 184_000, hi: 351_000, floor: 113_000 };
