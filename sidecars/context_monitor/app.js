@@ -1206,13 +1206,18 @@
     sec.classList.toggle('hidden', !items.length);
     listEl.innerHTML = '';
     if (!items.length) return;
-    const metaParts = [String(sub.count)];
+    // Totals only cover the children read when the rollup was capped: mark them as lower bounds.
+    const truncated = Boolean(sub.truncated);
+    const atLeast = truncated ? '≥' : '';
+    const metaParts = [truncated ? `${sub.count} (first ${sub.shown ?? items.length} shown)` : String(sub.count)];
     if (sub.found > 0) {
-      metaParts.push(`${fmtTok(sub.totalTokens)} tok`, `${Math.round((sub.cacheRate || 0) * 100)}% cached`);
-      if (sub.cost > 0) metaParts.push(`${sub.costEstimated ? '≈' : ''}${fmtUsd(sub.cost)}`);
+      metaParts.push(`${atLeast}${fmtTok(sub.totalTokens)} tok`, `${Math.round((sub.cacheRate || 0) * 100)}% cached`);
+      if (sub.cost > 0) metaParts.push(`${atLeast || (sub.costEstimated ? '≈' : '')}${fmtUsd(sub.cost)}`);
     }
     $('subagents-meta').textContent = metaParts.join(' · ');
-    $('subagents-meta').title = `${sub.count} subagent${sub.count === 1 ? '' : 's'} · ${fmtTok(sub.inputTokens)} input (${fmtTok(sub.cachedTokens)} cached) · ${fmtTok(sub.outputTokens)} output across ${sub.turns} turns`;
+    $('subagents-meta').title =
+      `${sub.count} subagent${sub.count === 1 ? '' : 's'} · ${atLeast}${fmtTok(sub.inputTokens)} input (${fmtTok(sub.cachedTokens)} cached) · ${atLeast}${fmtTok(sub.outputTokens)} output across ${atLeast}${sub.turns} turns` +
+      (truncated ? ` · totals cover only the first ${sub.shown ?? items.length} subagents, so they are lower bounds` : '');
 
     const turnNumbers = new Set((snap.turns || []).filter((t) => !t.isCheckpoint).map((t) => t.turn));
     for (const it of items) {

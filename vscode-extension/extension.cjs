@@ -522,7 +522,8 @@ function activate(context) {
       }
       pinnedConvId = null;
     }
-    const latest = parser.listRecentConversations({ limit: 1 })[0];
+    // Subagent transcripts are excluded so Auto stays on the parent session.
+    const latest = parser.listRecentConversations({ limit: 1, excludeSubagents: true })[0];
     if (!latest) return { id: '', title: '' };
     return { id: latest.id, title: latest.title || '' };
   }
@@ -687,17 +688,18 @@ function activate(context) {
   context.subscriptions.push(
     vscode.commands.registerCommand('antigravityContextMonitor.selectSession', async () => {
       const parser = await parserReady;
-      const sessions = parser.listRecentConversations({ limit: 20 });
+      // Subagents stay pickable here (they are only excluded from Auto).
+      const sessions = parser.listRecentConversations({ limit: 20, excludeSubagents: false });
       const items = [
         {
           id: '',
           label: `${!pinnedConvId ? '$(check) ' : ''}Auto (follow latest session)`,
-          description: 'Automatically tracks whichever Antigravity conversation updated last',
+          description: 'Automatically tracks whichever Antigravity conversation updated last (subagents excluded)',
         },
         ...sessions.map((s) => ({
           id: s.id,
           label: `${pinnedConvId === s.id ? '$(check) ' : ''}${s.title || s.id.slice(0, 8)}`,
-          description: `${s.appName} · ${formatRelTime(s.mtimeMs)} · ${formatBytes(s.size)}`,
+          description: `${s.isSubagent ? 'subagent · ' : ''}${s.appName} · ${formatRelTime(s.mtimeMs)} · ${formatBytes(s.size)}`,
           detail: s.id,
         })),
       ];
