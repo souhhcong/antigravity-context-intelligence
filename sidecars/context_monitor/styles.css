@@ -1138,6 +1138,17 @@ button.waste-row:focus-visible {
   stroke: var(--c-ttl-mutated);
 }
 
+/* Misses whose cause is uncertain (evicted early, unknown, or only likely expired). */
+.chart-dot-bust[data-bust="cache_evicted"],
+.chart-dot-bust[data-bust="cache_miss"] {
+  stroke: var(--cm-fg-muted, currentColor);
+  stroke-dasharray: 2 1.5;
+}
+
+.chart-dot-bust[data-bust="likely_ttl_expired"] {
+  stroke-dasharray: 2 1.5;
+}
+
 .chart-active-dot {
   stroke: var(--cm-bg);
   stroke-width: 2;

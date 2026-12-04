@@ -756,7 +756,7 @@ test('parseTranscript computes prefix retention, Cache-Bust Autopsy tags, and fi
         cache_read_tokens: 20000,
         output_tokens: 150,
       }),
-      // 15s later -> prefix mutated (<30s drop), should NOT pollute TTL observations
+      // 18s later, no visible prefix change -> cache_evicted (well below the TTL), should NOT pollute TTL observations
       JSON.stringify({ step_index: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-03T10:02:25Z', content: 'retry' }),
       JSON.stringify({
         step_index: 5,
@@ -767,7 +767,7 @@ test('parseTranscript computes prefix retention, Cache-Bust Autopsy tags, and fi
         cache_read_tokens: 0,
         output_tokens: 100,
       }),
-      // 8 minutes later -> ttl_expired (>=30s drop), adds cold TTL observation
+      // 8 minutes later -> ttl_expired (past the TTL), adds cold TTL observation
       JSON.stringify({ step_index: 6, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-03T10:10:28Z', content: 'back' }),
       JSON.stringify({
         step_index: 7,
@@ -807,14 +807,16 @@ test('parseTranscript computes prefix retention, Cache-Bust Autopsy tags, and fi
 
   assert.equal(res.turns[0].cacheEvent, null);
   assert.equal(res.turns[1].cacheEvent, null);
-  assert.equal(res.turns[2].cacheEvent, 'prefix_mutated');
+  assert.equal(res.turns[2].cacheEvent, 'cache_evicted');
+  assert.equal(res.turns[2].missUnattributed, true);
   assert.equal(res.turns[3].cacheEvent, 'ttl_expired');
   assert.equal(res.turns[3].gapMs, 485_000);
   assert.equal(res.turns[4].cacheEvent, 'model_switch');
   assert.equal(res.turns[5].cacheEvent, 'compacted');
 
   assert.equal(res.cache.totalCacheRead, 20000);
-  assert.equal(res.cache.busts.prefixMutated, 1);
+  assert.equal(res.cache.busts.prefixMutated, 0);
+  assert.equal(res.cache.busts.evicted, 1);
   assert.equal(res.cache.busts.ttlExpired, 1);
   assert.equal(res.cache.busts.wastedTokens, 80000 + 80000);
 
@@ -1566,6 +1568,41 @@ test('listRecentConversations keeps a newer subagent transcript out of Auto sele
     // A transcript that spawns nothing still lists as a normal session.
     readContextSnapshot(parent, { appDataDirs: [appDir], pricing: {} });
     assert.deepEqual(listRecentConversations({ appDataDirs: [appDir], limit: 1 }).map((c) => c.id), [parent], 'reuses the cached snapshot');
+  } finally {
+    clearParserCaches();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a parent with more newer subagents than the scan limit still keeps Auto selection', () => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-manykids-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const parent = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const kids = Array.from({ length: 45 }, (_, i) => `${(0xb0000000 + i).toString(16)}-1111-2222-3333-444444444444`);
+    const file = (id) => {
+      const dir = join(appDir, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      return join(dir, 'transcript.jsonl');
+    };
+    const steps = [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'parent' }];
+    for (const id of kids) {
+      steps.push({ step_index: steps.length, type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 0, tool_calls: [{ name: 'invoke_subagent', args: { Role: 'R' } }] });
+      steps.push({ step_index: steps.length, type: 'GENERIC', status: 'DONE', content: `{ "conversationId": "${id}" }` });
+    }
+    writeFileSync(file(parent), steps.map((x) => JSON.stringify(x)).join('\n') + '\n');
+    const t0 = Date.parse('2026-12-03T10:00:00Z');
+    utimesSync(file(parent), new Date(t0), new Date(t0));
+    // The parent is followed while it spawns them...
+    assert.deepEqual(listRecentConversations({ appDataDirs: [appDir], limit: 1 }).map((c) => c.id), [parent]);
+    // ...then all 45 children write after it, pushing it past the 40-transcript scan.
+    kids.forEach((id, i) => {
+      writeFileSync(file(id), JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'child' }) + '\n');
+      const at = new Date(t0 + (i + 1) * 1000);
+      utimesSync(file(id), at, at);
+    });
+    assert.deepEqual(listRecentConversations({ appDataDirs: [appDir], limit: 1 }).map((c) => c.id), [parent]);
   } finally {
     clearParserCaches();
     rmSync(root, { recursive: true, force: true });

@@ -63,6 +63,7 @@
     resolvedConvId: '',
     etag: '',
     snapshot: null,
+    rawSnapshot: null,
     tab: initialTab,
     limitSetting: loadLimitSetting(),
     compactSetting: loadCompactSetting(),
@@ -271,9 +272,12 @@
       out.lo = cap;
     } else if (plan.lo >= cap) {
       const p = plan.params || {};
+      // Dollar-weighted plans carry g and K; older ones are token-weighted.
+      const g = Number.isFinite(p.K) ? p.g || 0 : 0;
+      const K = Number.isFinite(p.K) ? p.K : p.SUMM + p.P * p.S;
       const cost = (T) => {
         const n = (T - p.S) / p.D;
-        return n > p.P ? (n * ((p.S + T) / 2) + T + p.SUMM + p.P * p.S) / (n - p.P) : Infinity;
+        return n > p.P ? (n * ((p.S + T) / 2 + g) + T + K) / (n - p.P) : Infinity;
       };
       const level = cost(cap) * 1.1;
       if (!Number.isFinite(level)) {
@@ -299,12 +303,21 @@
     pr: 'leans earlier: PR driving needs little verbatim history',
   };
 
+  /** Whether the plan weighs tokens equally or by what each kind costs. */
+  function compactionWeightingText(p) {
+    const w = p.weights;
+    if (p.weighting !== 'dollar' || !w) return 'Token-weighted: no pricing for this model, so cached re-reads count as much as fresh input';
+    const r = w.rates || {};
+    const rate = (v) => `$${Number(v || 0).toFixed(Number(v) < 1 ? 3 : 2).replace(/\.?0+$/, '')}`;
+    return `Dollar-weighted${w.estimated ? ' (estimated prices)' : ''}: cached re-reads ${rate(r.cachedInput)} vs fresh input ${rate(r.input)} (${Math.round(w.input)}×) and output ${rate(r.output)} (${Math.round(w.output)}×) per MTok`;
+  }
+
   /** Why the Auto alert sits where it does, from the user's own numbers. */
   function compactionPlanText(plan, raw = state.snapshot?.compactionPlan || plan) {
     if (!plan) return '';
     const p = plan.params || {};
     const lines = [
-      `Optimal ~${fmtTok(raw.optimum)} · near-optimal band ${fmtTok(raw.lo)}–${fmtTok(raw.hi)} · floor ${fmtTok(raw.floor)}`,
+      `Heuristic estimate: optimal ~${fmtTok(raw.optimum)} · near-optimal band ${fmtTok(raw.lo)}–${fmtTok(raw.hi)} · floor ${fmtTok(raw.floor)}`,
     ];
     const basis =
       p.source === 'prior'
@@ -313,11 +326,12 @@
     lines.push(
       `${basis} (base ${fmtTok(p.S)}, +${fmtTok(p.D)}/turn, summary ${fmtTok(p.SUMM)}, ~${Math.round(p.P)}-turn recovery${p.measuredP != null ? `, ${Math.round(p.measuredP)} measured` : ''})`,
     );
+    lines.push(compactionWeightingText(p));
     if (plan.taskProfile && TASK_NOTES[plan.task]) {
       lines.push(`Task: ${plan.taskProfile.label} → ${fmtTok(raw.target)} (${TASK_NOTES[plan.task]})`);
     }
     if (plan.floorAboveCap) {
-      lines.push(`This window is too small: 85% of it (${fmtTok(plan.target)}) is below the floor, so every compaction costs more than it saves`);
+      lines.push(`This window is too small: 85% of it (${fmtTok(plan.target)}) is below the floor (~${fmtTok(raw.floor)}), so every compaction costs more than it saves. Compact only to avoid running out`);
     } else if (plan.capped) {
       lines.push(`Capped at 85% of the window: ${fmtTok(plan.target)} (within 10% of that from ${fmtTok(plan.lo)})`);
     }
@@ -467,9 +481,17 @@
       return;
     }
 
-    const reached = ctx >= target;
-    const reasons = auto && plan && !reached && ctx >= plan.lo && !snap?.compactedPending ? goodWindowReasons(snap, ctx) : [];
-    if (reached) {
+    // When the whole window sits below the floor, Auto's target is only the
+    // safety cap: reaching it is not a cheap moment to compact.
+    const belowFloor = Boolean(auto && plan?.floorAboveCap);
+    const reached = ctx >= target && !belowFloor;
+    const reasons = auto && plan && !reached && !belowFloor && ctx >= plan.lo && !snap?.compactedPending ? goodWindowReasons(snap, ctx) : [];
+    if (belowFloor && ctx >= target) {
+      statusEl.textContent = 'Window < floor';
+      statusEl.title = `At the 85% safety cap (${fmtTok(target)}), but this window is below the learned floor (~${fmtTok(snap?.compactionPlan?.floor ?? plan.floor)}): compacting costs more than it saves. Compact only to avoid running out, or raise the context limit`;
+      statusEl.classList.remove('hidden', 'reached');
+      statusEl.classList.add('window');
+    } else if (reached) {
       statusEl.textContent = 'Compact ready';
       statusEl.classList.remove('hidden');
       statusEl.classList.add('reached');
@@ -492,7 +514,9 @@
     if (limit > 0 && target < limit) {
       const pct = Math.min(100, Math.max(0, (target / limit) * 100));
       marker.style.left = `${pct.toFixed(2)}%`;
-      marker.title = `Compact alert at ${fmtTok(target)} (${Math.round(pct)}%)`;
+      marker.title = belowFloor
+        ? `Safety cap at ${fmtTok(target)} (${Math.round(pct)}%): this window is below the compaction floor`
+        : `Compact alert at ${fmtTok(target)} (${Math.round(pct)}%)`;
       marker.classList.remove('hidden');
       marker.classList.toggle('reached', reached);
       renderCompactLabel(pct, target, auto && plan && plan.hi > plan.lo ? plan : null);
@@ -548,7 +572,9 @@
   /** Turns until the compact alert (or the window limit when the alert is off). */
   function estimateTurnsLeft(snap, limit) {
     if (!snap || snap.compactedPending) return null;
-    const compactTarget = resolveCompactTarget(limit);
+    // A below-floor window's Auto target is only a safety cap: count down to full instead.
+    const belowFloor = state.compactSetting === 'auto' && Boolean(compactionPlanFor(snap, limit)?.floorAboveCap);
+    const compactTarget = belowFloor ? null : resolveCompactTarget(limit, snap);
     const target = compactTarget || limit;
     const est = turnsToTarget(snap.growth, target);
     return est ? { ...est, target, toCompact: Boolean(compactTarget) } : null;
@@ -650,6 +676,58 @@
     error: 'API retry',
     unknown: 'no visible cause',
   };
+
+  // Cache misses with no visible prefix change are classified by their gap
+  // against the effective TTL (mirrors classifyUnattributedMiss in parser.mjs).
+  const LIKELY_TTL_FRACTION = 0.8;
+  const MISS_FIELDS = { ttl_expired: 'ttlExpired', likely_ttl_expired: 'likelyTtlExpired', cache_evicted: 'evicted', cache_miss: 'unknown' };
+  const DROP_EVENTS = new Set([...Object.keys(MISS_FIELDS), 'prefix_mutated']);
+  const isCacheDrop = (t) => DROP_EVENTS.has(t?.cacheEvent);
+
+  function classifyMiss(gapMs, ttlMs) {
+    if (gapMs == null || !Number.isFinite(gapMs)) return 'cache_miss';
+    const ttl = ttlMs > 0 ? ttlMs : DEFAULT_TTL_MS;
+    if (gapMs >= ttl) return 'ttl_expired';
+    if (gapMs >= ttl * LIKELY_TTL_FRACTION) return 'likely_ttl_expired';
+    return 'cache_evicted';
+  }
+
+  /** With a manual TTL override, re-classify unattributed misses against it. */
+  function applyManualTtl(snap) {
+    const manualMs = state.ttlSetting !== 'auto' ? Number(state.ttlSetting) : 0;
+    if (!manualMs || !snap?.hasData || !Array.isArray(snap.turns)) return snap;
+    const busts = snap.cache?.busts || {};
+    const counts = { ttlExpired: busts.ttlExpired || 0, likelyTtlExpired: busts.likelyTtlExpired || 0, evicted: busts.evicted || 0, unknown: busts.unknown || 0 };
+    const turns = snap.turns.map((t) => {
+      if (!t?.missUnattributed) return t;
+      const cacheEvent = classifyMiss(t.gapMs, manualMs);
+      // Move the turn between counts rather than recount (turns may be a window).
+      if (MISS_FIELDS[t.cacheEvent]) counts[MISS_FIELDS[t.cacheEvent]] = Math.max(0, counts[MISS_FIELDS[t.cacheEvent]] - 1);
+      counts[MISS_FIELDS[cacheEvent]] += 1;
+      return { ...t, cacheEvent, missTtlMs: manualMs, missTtlSource: 'manual' };
+    });
+    const cache = snap.cache ? { ...snap.cache, busts: { ...busts, ...counts } } : snap.cache;
+    return { ...snap, turns, cache };
+  }
+
+  /** Hover tag for a cache drop, saying how sure the cause is. */
+  function cacheDropTag(t) {
+    const gap = t.gapMs != null ? fmtDurationShort(t.gapMs) : '';
+    const ttlWord = { manual: 'manual TTL', learned: 'learned TTL' }[t.missTtlSource] || 'default TTL';
+    const ttl = t.missTtlMs ? `${ttlWord} ~${fmtDurationShort(t.missTtlMs)}` : '';
+    switch (t.cacheEvent) {
+      case 'ttl_expired':
+        return gap ? `TTL expired (${gap}${ttl ? ` ≥ ${ttl}` : ''})` : 'TTL expired';
+      case 'likely_ttl_expired':
+        return `Likely TTL expired (${gap}${ttl ? `, near ${ttl}` : ''})`;
+      case 'cache_evicted':
+        return `Cache evicted? (${gap}${ttl ? ` < ${ttl}` : ''}, no visible cause)`;
+      case 'cache_miss':
+        return 'Cache miss (cause unknown, no timestamps)';
+      default:
+        return '';
+    }
+  }
 
   function cacheBreakTitle(b) {
     if (!b) return '';
@@ -1070,13 +1148,19 @@
 
     const ttlExpired = busts.ttlExpired || 0;
     const prefixMutated = busts.prefixMutated || 0;
-    const totalDrops = ttlExpired + prefixMutated;
+    const likelyTtl = busts.likelyTtlExpired || 0;
+    const evicted = busts.evicted || 0;
+    const unknownMiss = busts.unknown || 0;
+    const totalDrops = ttlExpired + prefixMutated + likelyTtl + evicted + unknownMiss;
     if (totalDrops > 0) {
       dropsRow.classList.remove('hidden');
       dropsEl.textContent =
         busts.wastedTokens > 0 ? `${totalDrops}× · ${fmtTok(busts.wastedTokens)}` : `${totalDrops}×`;
       const detailParts = [];
       if (ttlExpired > 0) detailParts.push(`${ttlExpired} TTL expired`);
+      if (likelyTtl > 0) detailParts.push(`${likelyTtl} likely TTL expired (just under the TTL)`);
+      if (evicted > 0) detailParts.push(`${evicted} evicted before the TTL (uncertain: no visible cause)`);
+      if (unknownMiss > 0) detailParts.push(`${unknownMiss} cause unknown (no timestamps)`);
       if (prefixMutated > 0) {
         const causes = Object.entries(busts.causes || {})
           .filter(([, n]) => n > 0)
@@ -1165,7 +1249,8 @@
     const metaParts = [truncated ? `${sub.count} (first ${sub.shown ?? items.length} shown)` : String(sub.count)];
     if (sub.found > 0) {
       metaParts.push(`${atLeast}${fmtTok(sub.totalTokens)} tok`, `${Math.round((sub.cacheRate || 0) * 100)}% cached`);
-      if (sub.cost > 0) metaParts.push(`${atLeast || (sub.costEstimated ? '≈' : '')}${fmtUsd(sub.cost)}`);
+      // A capped, estimated cost is both a lower bound and an estimate.
+      if (sub.cost > 0) metaParts.push(`${atLeast}${sub.costEstimated ? '≈' : ''}${fmtUsd(sub.cost)}`);
     }
     $('subagents-meta').textContent = metaParts.join(' · ');
     $('subagents-meta').title =
@@ -1425,8 +1510,8 @@
     let eventTag = '';
     if (t.compacted) {
       eventTag = 'compacted';
-    } else if (t.cacheEvent === 'ttl_expired') {
-      eventTag = t.gapMs != null ? `TTL expired (${fmtDurationShort(t.gapMs)})` : 'TTL expired';
+    } else if (MISS_FIELDS[t.cacheEvent]) {
+      eventTag = cacheDropTag(t);
     } else if (t.cacheEvent === 'prefix_mutated') {
       eventTag = t.gapMs != null ? `Prefix mutated (${fmtDurationShort(t.gapMs)})` : 'Prefix mutated';
       if (t.cacheBreak?.label) eventTag += `: ${t.cacheBreak.label}`;
@@ -1468,7 +1553,7 @@
       ]
         .filter(Boolean)
         .join(' · ');
-      if (t.cacheBreak) secondary.title = cacheBreakTitle(t.cacheBreak);
+      if (t.cacheBreak && (t.cacheEvent === 'prefix_mutated' || !t.cacheEvent)) secondary.title = cacheBreakTitle(t.cacheBreak);
     }
     box.classList.add('active');
   }
@@ -1756,7 +1841,7 @@
     for (let i = 0; i < pts.length; i++) {
       const p = pts[i];
       const t = turns[p.idx];
-      const isBust = t?.cacheEvent === 'ttl_expired' || t?.cacheEvent === 'prefix_mutated';
+      const isBust = isCacheDrop(t);
       const c = document.createElementNS(SVG_NS, 'circle');
       c.setAttribute('cx', String(p.x));
       c.setAttribute('cy', String(p.y));
@@ -2445,7 +2530,9 @@
     renderCurveDetail(snap);
   }
 
-  function render(snap) {
+  function render(rawSnap) {
+    state.rawSnapshot = rawSnap;
+    const snap = applyManualTtl(rawSnap);
     state.snapshot = snap;
     const modelEl = $('model-name');
     if (!snap || !snap.hasData) {
@@ -2789,15 +2876,18 @@
       const dotR = pts.length <= 24 ? 2.8 : pts.length <= 60 ? 2.1 : 1.6;
       for (const p of pts) {
         const ev = p.t.cacheEvent;
-        if (ev === 'ttl_expired' || ev === 'prefix_mutated') {
+        if (isCacheDrop(p.t)) {
+          // Uncertain causes get a dashed, muted ring.
+          const uncertain = ev === 'cache_evicted' || ev === 'cache_miss' || ev === 'likely_ttl_expired';
           parts.push(
             svgStr('circle', {
               cx: p.x,
               cy: p.y,
               r: Math.max(dotR + 0.8, 3),
               fill: pal.bg,
-              stroke: ev === 'prefix_mutated' ? pal.mutated : pal.bust,
+              stroke: ev === 'prefix_mutated' ? pal.mutated : ev === 'ttl_expired' || ev === 'likely_ttl_expired' ? pal.bust : pal.muted,
               'stroke-width': 1.75,
+              ...(uncertain ? { 'stroke-dasharray': '2 1.5' } : {}),
             }),
           );
         } else if (p.t.compacted) {
@@ -2817,7 +2907,7 @@
       }
     }
 
-    const busts = activeTurns.filter((t) => t.cacheEvent === 'ttl_expired' || t.cacheEvent === 'prefix_mutated').length;
+    const busts = activeTurns.filter(isCacheDrop).length;
     const compactions = activeTurns.filter((t) => t.compacted).length;
     const nowCtx = activeFilter ? activeTurns[activeTurns.length - 1]?.contextTokens || 0 : snap?.currentContext || 0;
     const footer = [
@@ -3204,7 +3294,7 @@
       if (!opt) return;
       saveTtlSetting(opt.dataset.ttl || 'auto');
       closeMenus();
-      if (state.snapshot) render(state.snapshot);
+      if (state.rawSnapshot) render(state.rawSnapshot);
     });
   }
   wireTtlPopover(ttlBtn, ttlMenu);
@@ -3225,7 +3315,7 @@
     if (!opt) return;
     saveLimitSetting(opt.dataset.limit || 'auto');
     closeMenus();
-    if (state.snapshot) render(state.snapshot);
+    if (state.rawSnapshot) render(state.rawSnapshot);
   });
 
   compactBtn.addEventListener('click', (e) => {
@@ -3243,7 +3333,7 @@
     if (!opt) return;
     saveCompactSetting(opt.dataset.compact || 'off');
     closeMenus();
-    if (state.snapshot) render(state.snapshot);
+    if (state.rawSnapshot) render(state.rawSnapshot);
   });
 
   document.addEventListener('click', (e) => {

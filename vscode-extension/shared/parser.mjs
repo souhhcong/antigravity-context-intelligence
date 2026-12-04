@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 13;
+const PARSER_VERSION = 14;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -306,6 +307,16 @@ function createCompactionRoiTracker() {
 // recovery. Its minimum is closed-form; the curve is a bathtub with a steep
 // left wall, so when unsure we lean late. S, D, SUMM and P are learned from the
 // user's own transcripts; the curve's shape is what carries over.
+//
+// That form counts every token alike. Billed in dollars, steady-state re-reads
+// are cache reads (10-20x cheaper than fresh input), while a compaction pays
+// output for the summary and fresh input to rewrite the base, and every turn
+// pays fresh input for its growth D. With prices known, costs are counted in
+// cached-read units (a = input / cached, b = output / cached):
+//   f(T) = (n·((S+T)/2 + g) + T + K) / (n − P)
+//   token: g = 0,   K = SUMM + P·S
+//   dollar: g = a·D, K = b·SUMM + a·S + P·S
+// still minimized in closed form (see planCompaction).
 
 /** Turns after a compaction counted as rediscovery when measuring P. */
 export const RECOVERY_WINDOW = 25;
@@ -509,11 +520,39 @@ export function learnCompactionParams(learnings = []) {
   };
 }
 
-/** Amortized context tokens per productive turn for threshold T (Infinity at or below the floor). */
-export function cycleCost(T, { S, D, SUMM, P }) {
+/**
+ * Cost weights relative to a cached-read token from a model's $/MTok pricing,
+ * or null when pricing is unknown (the planner then weighs tokens equally).
+ */
+export function compactionCostWeights(pricing) {
+  const r = Number(pricing?.cachedInput);
+  const i = Number(pricing?.input);
+  const o = Number(pricing?.output);
+  if (!(r > 0 && i > 0 && o > 0)) return null;
+  return {
+    input: Number((i / r).toFixed(3)),
+    output: Number((o / r).toFixed(3)),
+    estimated: Boolean(pricing.estimated),
+    rates: { cachedInput: r, input: i, output: o },
+  };
+}
+
+/** Per-turn growth cost g and per-compaction overhead K of the cycle-cost model. */
+function cycleCostTerms({ S, D, SUMM, P, weights }) {
+  if (!weights) return { g: 0, K: SUMM + P * S };
+  return { g: weights.input * D, K: weights.output * SUMM + weights.input * S + P * S };
+}
+
+/**
+ * Amortized cost per productive turn for threshold T (Infinity at or below the
+ * floor): context tokens, or cached-read-token units when `weights` is set.
+ */
+export function cycleCost(T, params) {
+  const { S, D, P } = params;
   const n = (T - S) / D;
   if (!(n > P)) return Infinity;
-  return (n * ((S + T) / 2) + T + SUMM + P * S) / (n - P);
+  const { g, K } = Number.isFinite(params.K) ? { g: params.g || 0, K: params.K } : cycleCostTerms(params);
+  return (n * ((S + T) / 2 + g) + T + K) / (n - P);
 }
 
 function solveBand(params, from, to, level) {
@@ -537,17 +576,25 @@ function solveBand(params, from, to, level) {
  * clamped to any window: the UI clamps with `clampCompactionPlan` against the
  * limit actually in use.
  */
-export function planCompaction(rawParams, { task = 'mixed', repeatDistances = null } = {}) {
+export function planCompaction(rawParams, { task = 'mixed', repeatDistances = null, pricing = null } = {}) {
   const num = (v, fallback, min) => (Number.isFinite(v) && v >= min ? v : fallback);
+  const weights = compactionCostWeights(pricing);
   const params = {
     ...rawParams,
     S: num(rawParams?.S, PRIOR_PARAMS.S, 0),
     D: num(rawParams?.D, PRIOR_PARAMS.D, 1),
     SUMM: num(rawParams?.SUMM, PRIOR_PARAMS.SUMM, 0),
     P: num(rawParams?.P, PRIOR_PARAMS.P, 0),
+    weights,
   };
-  const { S, D, SUMM, P } = params;
-  const u = Math.sqrt(P * P + 2 * P + (2 * (2 * P + 1) * S + 2 * SUMM) / D);
+  const { S, D, P } = params;
+  const { g, K } = cycleCostTerms(params);
+  params.g = g;
+  params.K = K;
+  // With m = n − P, f = (D/2)·m + const + C/m, minimized at m = √(2C/D).
+  // (Token weighting reduces to √(P² + 2P + (2(2P+1)S + 2·SUMM)/D).)
+  const C = (D / 2) * P * P + (S + g + D) * P + S + K;
+  const u = Math.sqrt((2 * C) / D);
   const floor = S + D * P;
   const optimum = S + D * (P + u);
   const best = cycleCost(optimum, params);
@@ -576,6 +623,10 @@ export function planCompaction(rawParams, { task = 'mixed', repeatDistances = nu
       D: params.D,
       SUMM: params.SUMM,
       P: params.P,
+      g: Number(g.toFixed(3)),
+      K: Number(K.toFixed(3)),
+      weighting: weights ? 'dollar' : 'token',
+      weights,
       measuredP: params.measuredP ?? null,
       source: params.source || 'prior',
       compactions: params.compactions || 0,
@@ -612,10 +663,7 @@ export function clampCompactionPlan(plan, limit) {
     out.lo = cap;
   } else if (plan.lo >= cap) {
     const p = plan.params || {};
-    const cost = (T) => {
-      const n = (T - p.S) / p.D;
-      return n > p.P ? (n * ((p.S + T) / 2) + T + p.SUMM + p.P * p.S) / (n - p.P) : Infinity;
-    };
+    const cost = (T) => cycleCost(T, p);
     const level = cost(cap) * NEAR_OPTIMAL;
     if (!Number.isFinite(level)) {
       // No params, or the cap sits between the rounded floor and the true one.
@@ -775,6 +823,64 @@ export function attributeCacheBreak({ between = [], prevToolCalls = [], prevStep
   }
   const [first, ...rest] = causes;
   return { ...first, others: rest.map((c) => c.label) };
+}
+
+// attributeCacheBreak kinds that really rewrite the prompt prefix. A new user
+// message only appends, and "unknown" means nothing visible changed.
+const PREFIX_BREAK_KINDS = new Set(['rewind', 'skill', 'tools', 'plan_mode', 'system_message', 'reprompt', 'error']);
+// A miss this close below the effective TTL is still most likely an expiry.
+const LIKELY_TTL_FRACTION = 0.8;
+
+/** Cache-miss events with no visible prefix change, classified against a TTL. */
+export const UNATTRIBUTED_MISS_EVENTS = new Set(['ttl_expired', 'likely_ttl_expired', 'cache_evicted', 'cache_miss']);
+/** Every per-turn cacheEvent that re-billed a cached prefix (a "cache drop"). */
+export const CACHE_DROP_EVENTS = new Set([...UNATTRIBUTED_MISS_EVENTS, 'prefix_mutated']);
+
+/**
+ * Classify a cache miss that has no visible prefix mutation by its gap against
+ * the model's effective TTL (learned profile or manual override):
+ * `ttl_expired` (at or past it), `likely_ttl_expired` (just below it),
+ * `cache_evicted` (well below it: provider eviction or routing, not expiry), or
+ * `cache_miss` when the gap is unknown (no usable timestamps).
+ */
+export function classifyUnattributedMiss(gapMs, ttlMs) {
+  if (gapMs == null || !Number.isFinite(gapMs)) return 'cache_miss';
+  const ttl = Number(ttlMs) > 0 ? Number(ttlMs) : DEFAULT_TTL_MS;
+  if (gapMs >= ttl) return 'ttl_expired';
+  if (gapMs >= ttl * LIKELY_TTL_FRACTION) return 'likely_ttl_expired';
+  return 'cache_evicted';
+}
+
+/**
+ * Re-classify turns' unattributed cache misses (`missUnattributed: true`)
+ * against `ttlForKey(modelKey)` (a TTL profile or a number of ms) and recount
+ * the drop totals. Returns `{ turns, busts }`; inputs are not mutated.
+ */
+export function classifyCacheMisses(turns = [], busts = {}, ttlForKey = () => null) {
+  const counts = { ttlExpired: 0, likelyTtlExpired: 0, evicted: 0, unknown: 0 };
+  const field = { ttl_expired: 'ttlExpired', likely_ttl_expired: 'likelyTtlExpired', cache_evicted: 'evicted', cache_miss: 'unknown' };
+  const memo = new Map();
+  const ttlFor = (model) => {
+    const k = normalizeModelKey(model);
+    if (!memo.has(k)) {
+      const v = ttlForKey(k);
+      // Where the TTL came from: 'manual' (a number), 'learned', or 'prior' (nothing learned yet).
+      if (typeof v === 'number') memo.set(k, { ms: v, source: 'manual' });
+      else if (Number(v?.ttlMs) > 0) memo.set(k, { ms: Number(v.ttlMs), source: v.source === 'prior' ? 'prior' : 'learned' });
+      else memo.set(k, { ms: DEFAULT_TTL_MS, source: 'prior' });
+    }
+    return memo.get(k);
+  };
+  const out = turns.map((t) => {
+    if (!t?.missUnattributed) return t;
+    const { ms: missTtlMs, source: missTtlSource } = ttlFor(t.model);
+    const cacheEvent = classifyUnattributedMiss(t.gapMs, missTtlMs);
+    counts[field[cacheEvent]] += 1;
+    return cacheEvent === t.cacheEvent && missTtlMs === t.missTtlMs && missTtlSource === t.missTtlSource
+      ? t
+      : { ...t, cacheEvent, missTtlMs, missTtlSource };
+  });
+  return { turns: out, busts: { ...busts, ...counts } };
 }
 
 /**
@@ -1009,7 +1115,8 @@ function transcriptChildIds(c) {
   if (ids) return ids;
   try {
     if (lineCache.has(c.path)) {
-      ids = findSubagentLinks(readTranscriptSteps(c.path)).map((l) => l.id);
+      // The candidate's own stat, so the ids are cached under the key they were read at.
+      ids = findSubagentLinks(readTranscriptSteps(c.path, c)).map((l) => l.id);
     } else {
       const text = readFileSync(c.path, 'utf-8');
       ids = text.includes('invoke_subagent') ? findSubagentLinks(parseJsonLines(text)).map((l) => l.id) : [];
@@ -1021,22 +1128,34 @@ function transcriptChildIds(c) {
   return ids;
 }
 
-/** Ids of conversations that a recent transcript spawned as a subagent. */
+// Child ids seen in any transcript read so far (insertion-ordered, bounded).
+// A child stays a child after its parent drops out of the recent window, e.g.
+// behind 40+ newer children of its own.
+const knownChildIds = new Set();
+const MAX_KNOWN_CHILD_IDS = 4096;
+
+/**
+ * Ids of conversations that a transcript spawned as a subagent. Transcripts
+ * with cached child ids cost nothing; unseen ones are read newest first (a
+ * child that just wrote usually has a recently active parent) until
+ * `deadline`, at least one per call, and the rest are left for a later call.
+ */
 function knownSubagentIds(candidates, { deadline = Infinity } = {}) {
-  const ids = new Set();
   let read = 0;
-  // Newest first: a child that just wrote usually has a recently active parent.
   for (const c of candidates.slice(0, CROSS_SESSION_LIMIT)) {
     let childIds = cachedChildIds(c);
     if (!childIds) {
-      // Past the deadline, leave the rest for a later call (after at least one read).
       if (read > 0 && performance.now() >= deadline) continue;
       childIds = transcriptChildIds(c);
       read += 1;
     }
-    for (const id of childIds) ids.add(id);
+    for (const id of childIds) {
+      knownChildIds.delete(id);
+      knownChildIds.add(id);
+      if (knownChildIds.size > MAX_KNOWN_CHILD_IDS) knownChildIds.delete(knownChildIds.values().next().value);
+    }
   }
-  return ids;
+  return knownChildIds;
 }
 
 /**
@@ -1401,6 +1520,7 @@ export function clearParserCaches() {
   crossSessionScanCache.clear();
   subagentCache.clear();
   childIdCache.clear();
+  knownChildIds.clear();
   pricingFileCache = { path: '', sig: '', overrides: {} };
   lineCache.clear();
   parserStats.fullReads = 0;
@@ -1609,7 +1729,7 @@ export function computeCostSummary(turns = [], { overrides = {}, plannerModelNam
     m.cost += priceTurn(t, p);
     const discount = Math.max(0, p.input - p.cachedInput) / 1e6;
     m.saved += (t.cacheReadTokens || 0) * discount;
-    if (t.cacheEvent === 'ttl_expired' || t.cacheEvent === 'prefix_mutated') {
+    if (CACHE_DROP_EVENTS.has(t.cacheEvent)) {
       m.lost += (t.missedCacheTokens || 0) * discount;
     }
   }
@@ -1888,6 +2008,11 @@ const SIG_BYTES = 256;
 // ANCHOR_BYTES at even fractions of the committed offset.
 const ANCHOR_COUNT = 7;
 const ANCHOR_BYTES = 64;
+// Up to this size the whole committed prefix is re-hashed on every read, so
+// any rewrite is caught (about a millisecond). Past it, head, tail and the
+// anchors are a best-effort guard: a same-length edit that misses all of them
+// goes unnoticed until the file is replaced or shrinks.
+const FULL_CHECK_BYTES = 1 << 20;
 const MAX_LINE_CACHE_ENTRIES = 8;
 const lineCache = new Map();
 const parserStats = { fullReads: 0, incrementalReads: 0, siblingParses: 0 };
@@ -1930,6 +2055,7 @@ export function readTranscriptSteps(path, stat = statSync(path)) {
     const ino = String(fstatSync(fd, { bigint: true }).ino);
     let entry = lineCache.get(path);
     let start = 0;
+    let prefixHasher = null;
     const mtimeMs = Number(stat.mtimeMs);
     if (
       entry &&
@@ -1944,7 +2070,13 @@ export function readTranscriptSteps(path, stat = statSync(path)) {
       const tailLen = Math.min(SIG_BYTES, entry.offset);
       const head = readBytes(fd, 0, headLen);
       const tail = readBytes(fd, entry.offset - tailLen, tailLen);
+      let prefixOk = true;
+      if (entry.prefixHash) {
+        prefixHasher = createHash('sha1').update(readBytes(fd, 0, entry.offset));
+        prefixOk = prefixHasher.copy().digest().equals(entry.prefixHash);
+      }
       if (
+        prefixOk &&
         head.equals(entry.headSig) &&
         tail.equals(entry.tailSig) &&
         entry.anchors.every((a) => readBytes(fd, a.pos, a.sig.length).equals(a.sig))
@@ -1989,6 +2121,12 @@ export function readTranscriptSteps(path, stat = statSync(path)) {
           anchors.push({ pos, sig });
         }
       }
+      let prefixHash = null;
+      if (offset <= FULL_CHECK_BYTES) {
+        // Extend the hash of the verified prefix with the newly committed bytes.
+        const hasher = entry ? prefixHasher : start === 0 ? createHash('sha1') : null;
+        if (hasher) prefixHash = hasher.update(chunk.subarray(0, committedEnd)).digest();
+      }
       lineCache.delete(path);
       if (lineCache.size >= MAX_LINE_CACHE_ENTRIES) lineCache.delete(lineCache.keys().next().value);
       lineCache.set(path, {
@@ -2001,6 +2139,7 @@ export function readTranscriptSteps(path, stat = statSync(path)) {
         headSig,
         tailSig,
         anchors,
+        prefixHash,
       });
     } else {
       lineCache.delete(path);
@@ -2062,6 +2201,9 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
   let compactionCount = 0;
   const busts = {
     ttlExpired: 0,
+    likelyTtlExpired: 0,
+    evicted: 0,
+    unknown: 0,
     prefixMutated: 0,
     wastedTokens: 0,
   };
@@ -2487,6 +2629,14 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
         turnEffort !== prevSame.effort,
     );
     let selfEviction = false;
+    // What visibly changed the prefix since this model's previous turn (computed once, on demand).
+    let visibleBreak = null;
+    const findBreak = () =>
+      (visibleBreak ??= attributeCacheBreak({
+        between,
+        prevToolCalls: prevSameStep && Array.isArray(prevSameStep.tool_calls) ? prevSameStep.tool_calls : prevToolCalls,
+        prevStepIndex: prevSameStep && Number.isFinite(prevSameStep.step_index) ? prevSameStep.step_index : null,
+      }));
 
     if (
       !compacted &&
@@ -2511,7 +2661,9 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
           missedTokens: Math.max(0, prevSame.ctx - cacheRead),
           observedAtMs: turnMs,
         });
-      } else if (retention >= 0.5 || retention < 0.1) {
+      } else if ((retention >= 0.5 || retention < 0.1) && !(retention < 0.1 && PREFIX_BREAK_KINDS.has(findBreak().kind))) {
+        // A miss with a visible prefix change says nothing about how long the
+        // cache lives: keep it out of TTL learning and the survival curve.
         const warm = retention >= 0.5;
         selfEviction = Boolean(!warm && prevRunMs >= 45_000 && idleMs !== null && idleMs <= 5_000);
         survivalEvents.push({
@@ -2551,16 +2703,10 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
 
     totalCacheRead += cacheRead;
     let cacheEvent = null;
+    let missUnattributed = false;
     let missedCacheTokens = 0;
     let cacheBreak = null;
-    const explainBreak = (missedTokens) => ({
-      ...attributeCacheBreak({
-        between,
-        prevToolCalls: prevSameStep && Array.isArray(prevSameStep.tool_calls) ? prevSameStep.tool_calls : prevToolCalls,
-        prevStepIndex: prevSameStep && Number.isFinite(prevSameStep.step_index) ? prevSameStep.step_index : null,
-      }),
-      missedTokens,
-    });
+    const explainBreak = (missedTokens) => ({ ...findBreak(), missedTokens });
     if (compacted) {
       cacheEvent = 'compacted';
     } else if (prevTurnIdx >= 0 && (turnModelKey !== prevModelKey || phase !== prevPhase)) {
@@ -2575,16 +2721,18 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       retention < 0.25
     ) {
       missedCacheTokens = Math.max(0, prevSame.ctx - cacheRead);
-      if (turnGapMs !== null && turnGapMs < 30_000) {
+      busts.wastedTokens += missedCacheTokens;
+      // Look for a visible prefix change whatever the gap: a skill load or a
+      // rewind after a minute is still a mutation, not an expiry.
+      if (PREFIX_BREAK_KINDS.has(findBreak().kind)) {
+        cacheBreak = explainBreak(missedCacheTokens);
         cacheEvent = 'prefix_mutated';
         busts.prefixMutated += 1;
-        busts.wastedTokens += missedCacheTokens;
-        cacheBreak = explainBreak(missedCacheTokens);
         breakCauses[cacheBreak.kind] = (breakCauses[cacheBreak.kind] || 0) + 1;
       } else {
-        cacheEvent = 'ttl_expired';
-        busts.ttlExpired += 1;
-        busts.wastedTokens += missedCacheTokens;
+        // Classified against the model's TTL once it is known (classifyCacheMisses).
+        cacheEvent = 'cache_miss';
+        missUnattributed = true;
       }
     } else if (
       !compacted &&
@@ -2649,6 +2797,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       toolCount,
       compacted,
       cacheEvent,
+      ...(missUnattributed ? { missUnattributed } : {}),
       gapMs: turnGapMs,
       missedCacheTokens,
       ...(topContributors ? { topContributors } : {}),
@@ -2795,6 +2944,14 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       ? cacheModels[cacheModels.length - 1].survival
       : buildSurvivalSummary([], { excludedCompactions: compactionCount }));
 
+  // This session's own TTL profile for now; readContextSnapshot re-classifies
+  // with the cross-session profile, and the UI with a manual TTL override.
+  const classified = classifyCacheMisses(turns, busts, ttlProfileForKey);
+  classified.turns.forEach((t, i) => {
+    turns[i] = t;
+  });
+  Object.assign(busts, classified.busts);
+
   const cost = computeCostSummary(turns, { plannerModelName, usedPlanExecute });
   const compactionLearning = buildCompactionLearning(turns, {
     model: cost.models[0]?.modelName || '',
@@ -2803,6 +2960,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
   const taskProfile = classifyTaskMix(taskMix);
   const readAmplification = computeReadAmplification(turns);
   const compactionPlan = planCompaction(learnCompactionParams([compactionLearning]), {
+    pricing: cost.models[0]?.pricing || null,
     task: taskProfile.kind,
     repeatDistances,
   });
@@ -3065,7 +3223,8 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
   const activeCompactions = activeEntry.compactionCount;
   setLruCache(ttlObsCache, activePath, activeEntry);
 
-  const nowMs = Date.now();
+  // The caller's clock (readContextSnapshot's nowMs) also ages TTL observations.
+  const nowMs = Number.isFinite(scanOpts.nowMs) ? scanOpts.nowMs : Date.now();
   const scanEntry = getCrossSessionScan(dirs, scanOpts);
 
   const obsByModel = new Map();
@@ -3116,12 +3275,12 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
   };
 }
 
-function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs, scanOpts = {}) {
+function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs, { planPricing = null, scanOpts = {} } = {}) {
   const { ttlObservations, survivalEvents, compactionCount, compactionLearning, ...publicSnap } = snapshot;
   const { profileForKey, survivalForKey, compactionParams } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot, scanOpts);
   const ownPlan = publicSnap.compactionPlan || {};
   const compactionPlan = {
-    ...planCompaction(compactionParams, { task: ownPlan.taskProfile?.kind || 'mixed' }),
+    ...planCompaction(compactionParams, { task: ownPlan.taskProfile?.kind || 'mixed', pricing: planPricing }),
     taskProfile: ownPlan.taskProfile,
     readAmplification: ownPlan.readAmplification ?? null,
   };
@@ -3141,11 +3300,15 @@ function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs, scanOpts = {})
     (activeKeyNorm ? survivalForKey(activeKeyNorm) : null) ||
     (models.length > 0 ? models[models.length - 1].survival : publicSnap.cache?.survival);
 
+  const classified = classifyCacheMisses(publicSnap.turns || [], publicSnap.cache?.busts || {}, profileForKey);
+
   return {
     ...publicSnap,
+    turns: classified.turns,
     compactionPlan,
     cache: {
       ...publicSnap.cache,
+      busts: classified.busts,
       ttl: activeTtl,
       survival: activeSurvival,
       models,
@@ -3353,16 +3516,21 @@ export function readContextSnapshot(
     return { conversationId, unchanged: true, etag: nextEtag };
   }
 
-  const { subagentLinks, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs, { nowMs, parseMissing: !budgeted });
+  const cost = Object.keys(prices).length
+    ? computeCostSummary(snapshot.turns, { overrides: prices, plannerModelName: snapshot.plannerModelName, usedPlanExecute: Boolean(snapshot.executorModelName) })
+    : snapshot.cost;
+  // The compaction plan is priced at the model that costs the most.
+  const { subagentLinks, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs, {
+    planPricing: cost?.models?.[0]?.pricing || null,
+    scanOpts: { nowMs, parseMissing: !budgeted },
+  });
   const subagents = summarizeSubagents(subagentLinks, { appDataDirs: dirs, pricing: prices });
   return {
     conversationId,
     etag: nextEtag,
     learningPending: pending,
     ...rest,
-    cost: Object.keys(prices).length
-      ? computeCostSummary(rest.turns, { overrides: prices, plannerModelName: rest.plannerModelName, usedPlanExecute: Boolean(rest.executorModelName) })
-      : rest.cost,
+    cost,
     subagents,
   };
 }
