@@ -229,7 +229,9 @@ test('Auto mode stays on the parent session when a subagent transcript is writte
   utimesSync(parentFile, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
   process.env.HOME = home;
   process.env.USERPROFILE = home;
-  delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  // Isolate from /mnt/<drive>/Users/*/.gemini on WSL, where a recently
+  // written Windows-side session would otherwise beat the backdated parent.
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(home, '.gemini', 'antigravity', 'sidecar_data', 'test');
 
   const { vscode, calls } = makeVscodeStub();
   let pickItems = null;
