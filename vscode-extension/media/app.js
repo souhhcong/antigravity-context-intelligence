@@ -193,6 +193,11 @@
     return String(v);
   }
 
+  function fmtSignedTok(n) {
+    const v = Math.round(Number(n) || 0);
+    return `${v < 0 ? '-' : '+'}${fmtTok(Math.abs(v))}`;
+  }
+
   function fmtLimit(n) {
     const v = Number(n) || 128_000;
     if (v >= 1_000_000) {
@@ -835,11 +840,10 @@
     const t = turns[state.hoverTurnIdx];
     const limit = resolveLimit(snap);
     const pct = limit > 0 ? ((t.contextTokens / limit) * 100).toFixed(1) : '0.0';
-    const deltaPrefix = t.deltaTokens >= 0 ? '+' : '';
     if (t.isCheckpoint) {
       dotEl.classList.add('hidden');
       titleEl.textContent = 'Compacted';
-      secondary.textContent = `~${fmtTok(t.contextTokens)} (${pct}%) · ${deltaPrefix}${fmtTok(t.deltaTokens)} · summary ${fmtTok(t.outputTokens)}`;
+      secondary.textContent = `~${fmtTok(t.contextTokens)} (${pct}%) · ${fmtSignedTok(t.deltaTokens)} · summary ${fmtTok(t.outputTokens)}`;
       box.classList.add('active');
       return;
     }
@@ -851,7 +855,7 @@
       dotEl.classList.add('hidden');
     }
 
-    let deltaPart = `${deltaPrefix}${fmtTok(t.deltaTokens)}`;
+    let deltaPart = fmtSignedTok(t.deltaTokens);
     if (colorMap.size > 1 && t.modelName) {
       let prevSame = null;
       for (let j = state.hoverTurnIdx - 1; j >= 0; j--) {
@@ -862,7 +866,7 @@
       }
       if (prevSame) {
         const d = t.contextTokens - prevSame.contextTokens;
-        deltaPart = `${d >= 0 ? '+' : ''}${fmtTok(d)}`;
+        deltaPart = fmtSignedTok(d);
       } else if (state.hoverTurnIdx > 0) {
         deltaPart = '';
       }
@@ -2141,6 +2145,29 @@
     }
     schedulePoll();
   });
+
+  // Web fonts load as media="print" so they never block first paint; switch
+  // them on here instead of an inline onload handler (CSP-safe).
+  for (const link of document.querySelectorAll('link[data-async-font]')) {
+    link.media = 'all';
+  }
+
+  // Test-only seam: the node:test harness passes a hooks object in; browsers never do.
+  if (window.__agyCtxTestHooks && typeof window.__agyCtxTestHooks === 'object') {
+    Object.assign(window.__agyCtxTestHooks, {
+      state,
+      poll,
+      render,
+      renderChart,
+      renderTurnDetail,
+      renderSurvivalChart,
+      renderCurveDetail,
+      niceAxisMax,
+      fmtAxisTok,
+      mapGapToX,
+      SURVIVAL_BANDS,
+    });
+  }
 
   poll().then(schedulePoll);
 })();

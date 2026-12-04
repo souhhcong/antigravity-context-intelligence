@@ -1,0 +1,418 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { buildSurvivalSummary } from '../sidecars/context_monitor/parser.mjs';
+import { bootApp, pointer, texts } from './helpers/dom.mjs';
+import { repoDir } from './helpers/zip.mjs';
+
+// Boots the real app.js against the real index.html in a tiny fake DOM
+// (test/helpers/dom.mjs) and checks what it draws.
+
+const CONV = 'aaaaaaaa-1111-2222-3333-444444444444';
+const DARK_AMBER = '#f59e0b';
+const DARK_BLUE = '#4c8bf5';
+const DARK_ORANGE = '#f97316';
+
+function turn(n, ctx, extra = {}) {
+  return {
+    turn: n,
+    modelName: 'Gemini 4 Hydrogen',
+    model: 'gemini-4-hydrogen-high',
+    contextTokens: ctx,
+    cacheReadTokens: Math.round(ctx * 0.8),
+    newInputTokens: Math.round(ctx * 0.2),
+    outputTokens: 400,
+    deltaTokens: 0,
+    cacheRate: 0.8,
+    toolCount: 0,
+    compacted: false,
+    cacheEvent: null,
+    gapMs: null,
+    missedCacheTokens: 0,
+    ...extra,
+  };
+}
+
+function snap({ turns, survival, ttl, models, lastTurnMs = Date.now() - 60_000, compacted = false, ...rest } = {}) {
+  const ts = turns || [turn(1, 10_000), turn(2, 20_000), turn(3, 40_000)];
+  const last = ts[ts.length - 1];
+  return {
+    conversationId: CONV,
+    etag: `e-${Math.random()}`,
+    hasData: true,
+    rawModel: 'gemini-4-hydrogen-high',
+    modelName: 'Gemini 4 Hydrogen',
+    plannerModelName: '',
+    executorModelName: '',
+    modelContextLimit: 1_000_000,
+    currentContext: last.contextTokens,
+    compactedPending: Boolean(last.isCheckpoint),
+    breakdown: { systemPrompt: 5_000, files: last.contextTokens - 5_000 },
+    cache: {
+      cachedPrefix: last.cacheReadTokens,
+      newInput: last.newInputTokens,
+      cacheRate: last.cacheRate,
+      lastOutput: 400,
+      peakContext: Math.max(...ts.map((t) => t.contextTokens)),
+      totalOutput: 1200,
+      totalCacheRead: 50_000,
+      busts: { ttlExpired: 0, prefixMutated: 0, wastedTokens: 0 },
+      ttl: ttl || { ttlMs: 300_000, source: 'prior', regime: 'fixed', sharpness: 8, sampleCount: 0, warmCount: 0, coldCount: 0, longestWarmMs: 0, shortestColdMs: 0, points: [] },
+      survival: survival || buildSurvivalSummary([]),
+      lastTurnMs,
+      compacted,
+      models: models || [],
+    },
+    topHogs: [],
+    turnCount: ts.filter((t) => !t.isCheckpoint).length,
+    turns: ts,
+    ...rest,
+  };
+}
+
+function orchestratorSnap(count = 6) {
+  const turns = [];
+  for (let i = 1; i <= count; i++) {
+    const orch = i % 2 === 1;
+    turns.push(
+      turn(i, 10_000 * i, {
+        modelName: orch ? 'Orchestrator' : 'Gemini 4 Hydrogen',
+        model: orch ? 'gemini-4-neon-high' : 'gemini-4-hydrogen-high',
+      }),
+    );
+  }
+  return snap({
+    turns,
+    rawModel: 'gemini-4-hydrogen-high',
+    modelName: 'Orchestrator · Hydrogen',
+    plannerModelName: 'Orchestrator',
+    executorModelName: 'Gemini 4 Hydrogen',
+  });
+}
+
+const historyQuery = `?conversationId=${CONV}&tab=history`;
+const cacheQuery = `?conversationId=${CONV}&tab=cache`;
+
+test('niceAxisMax rounds up to a readable axis top and fmtAxisTok labels it compactly', async () => {
+  const { hooks } = await bootApp();
+  const { niceAxisMax, fmtAxisTok } = hooks;
+  assert.equal(niceAxisMax(0), 100);
+  assert.equal(niceAxisMax(NaN), 100);
+  assert.equal(niceAxisMax(106), 120);
+  assert.equal(niceAxisMax(2_100), 2_500);
+  assert.equal(niceAxisMax(42_400), 50_000);
+  assert.equal(niceAxisMax(95_000), 100_000);
+  assert.equal(niceAxisMax(910_000), 1_000_000);
+  assert.equal(niceAxisMax(1_000_000), 1_000_000);
+
+  assert.equal(fmtAxisTok(0), '0');
+  assert.equal(fmtAxisTok(-5), '0');
+  assert.equal(fmtAxisTok(500), '500');
+  assert.equal(fmtAxisTok(1_500), '1.5K');
+  assert.equal(fmtAxisTok(12_000), '12K');
+  assert.equal(fmtAxisTok(25_000), '25K');
+  assert.equal(fmtAxisTok(1_000_000), '1M');
+  assert.equal(fmtAxisTok(1_250_000), '1.3M');
+});
+
+test('renderChart draws Y/X axis ticks and tints the single-series gradient', async () => {
+  const app = await bootApp({ snapshot: snap(), search: historyQuery });
+  const grid = texts(app.$('chart-grid'));
+  assert.deepEqual(grid, ['50K', '25K', '0']); // 40K * 1.06 → nice 50K
+  assert.deepEqual(texts(app.$('chart-axis')), ['T1', 'T2', 'T3']);
+  assert.equal(app.$('chart-legend').classList.contains('hidden'), true);
+  assert.equal(app.hooks.state.chartModelFilter, undefined);
+
+  const stops = app.doc.querySelectorAll('#ctx-area-grad stop');
+  assert.equal(stops.length, 2);
+  for (const s of stops) assert.equal(s.style.stopColor, DARK_BLUE);
+  assert.match(app.$('chart-area').getAttribute('d'), /^M36 .* Z$/);
+  assert.equal(app.$('chart-segments').children.length, 2);
+  assert.equal(app.$('chart-dots').children.length, 3);
+  assert.equal(app.$('chart-active-dot').classList.contains('hidden'), false);
+  assert.equal(app.$('chart-crosshair').classList.contains('hidden'), true);
+});
+
+test('renderChart thins X ticks on long sessions and keeps the last turn label', async () => {
+  const turns = Array.from({ length: 120 }, (_, i) => turn(i + 1, 1_000 * (i + 1)));
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  const labels = texts(app.$('chart-axis'));
+  assert.equal(labels[0], 'T1');
+  assert.equal(labels[labels.length - 1], 'T120');
+  assert.ok(labels.length <= 6, `at most 6 ticks, got ${labels.length}`);
+  // Each label after the first is a multiple of a nice step.
+  const nums = labels.slice(1, -1).map((l) => Number(l.slice(1)) - 1);
+  const step = nums[0];
+  assert.ok([1, 2, 5, 10, 20, 25, 50].includes(step));
+  for (const n of nums) assert.equal(n % step, 0);
+  // Long series use the smallest dot radius.
+  assert.equal(app.$('chart-dots').children[0].getAttribute('r'), '1.5');
+});
+
+test('renderChart handles a single turn: one end-anchored tick and a flat line from the left edge', async () => {
+  const app = await bootApp({ snapshot: snap({ turns: [turn(1, 12_000)] }), search: historyQuery });
+  const axisTexts = app.$('chart-axis').querySelectorAll('text');
+  assert.equal(axisTexts.length, 1);
+  assert.equal(axisTexts[0].textContent, 'T1');
+  assert.equal(axisTexts[0].getAttribute('text-anchor'), 'end');
+  const segs = app.$('chart-segments').children;
+  assert.equal(segs.length, 1);
+  assert.equal(segs[0].getAttribute('x1'), '36');
+  assert.equal(segs[0].getAttribute('x2'), String(320 - 8));
+  assert.match(app.$('chart-area').getAttribute('d'), /^M36 [\d.]+ L312 /);
+});
+
+test('renderChart draws a pending checkpoint as an amber compact segment with its own detail', async () => {
+  const turns = [
+    turn(1, 100_000),
+    turn(2, 180_000),
+    { ...turn(3, 30_000), modelName: '', model: '', isCheckpoint: true, compacted: true, cacheEvent: 'compacted', deltaTokens: -150_000, outputTokens: 8_000 },
+  ];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  const segs = app.$('chart-segments').children;
+  const compactSeg = segs.find((s) => s.getAttribute('class') === 'chart-seg chart-seg-compact');
+  assert.ok(compactSeg, 'compact segment drawn');
+  assert.equal(compactSeg.getAttribute('stroke'), DARK_AMBER);
+  // The active dot sits on the checkpoint (the last point) in amber.
+  assert.equal(app.$('chart-active-dot').getAttribute('fill'), DARK_AMBER);
+
+  pointer(app.$('history-chart'), 'pointermove', 400);
+  assert.equal(app.hooks.state.hoverTurnIdx, 2);
+  assert.equal(app.$('turn-detail-title').textContent, 'Compacted');
+  assert.match(app.$('turn-detail-secondary').textContent, /^~30\.0K \(3\.0%\) · -150\.0K · summary 8\.0K$/);
+});
+
+test('hovering a turn fills the turn detail and pointerleave clears it', async () => {
+  const turns = [
+    turn(1, 10_000),
+    turn(2, 20_000, { deltaTokens: 10_000 }),
+    turn(3, 15_000, { deltaTokens: -5_000, cacheEvent: 'ttl_expired', gapMs: 400_000, cacheRate: 0 }),
+  ];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  const chart = app.$('history-chart');
+  pointer(chart, 'pointermove', 170);
+  assert.equal(app.$('turn-detail-title').textContent, 'Turn 2 · Gemini 4 Hydrogen');
+  assert.equal(app.$('turn-detail-secondary').textContent, '20.0K (2.0%) · +10.0K · 80% cached · 400 out');
+  assert.equal(app.$('chart-crosshair').classList.contains('hidden'), false);
+
+  pointer(chart, 'pointermove', 319);
+  assert.match(app.$('turn-detail-secondary').textContent, /TTL expired \(6m 40s\)$/);
+  // Cache-bust turns render as hollow bust dots.
+  assert.equal(app.$('chart-dots').children[2].getAttribute('data-bust'), 'ttl_expired');
+
+  pointer(chart, 'pointerleave', 0);
+  assert.equal(app.hooks.state.hoverTurnIdx, null);
+  assert.equal(app.$('turn-detail-title').textContent, 'Hover a turn for details');
+});
+
+test('multi-model sessions isolate the Orchestrator by default; toggling it off persists across polls', async () => {
+  const app = await bootApp({ snapshot: orchestratorSnap(6), search: historyQuery });
+  const legend = app.$('chart-legend');
+  assert.equal(legend.classList.contains('hidden'), false);
+  const pills = legend.querySelectorAll('.legend-item');
+  assert.deepEqual(pills.map((p) => p.textContent), ['Orchestrator', 'Gemini 4 Hydrogen']);
+  assert.equal(pills[0].getAttribute('aria-pressed'), 'true');
+  assert.ok(pills[1].classList.contains('is-dimmed'));
+  assert.equal(app.hooks.state.chartModelFilter, 'Orchestrator');
+  assert.deepEqual(app.hooks.state.chartPoints.map((p) => p.idx), [0, 2, 4]);
+  // One series → gradient tinted to the Orchestrator colour.
+  for (const s of app.doc.querySelectorAll('#ctx-area-grad stop')) assert.equal(s.style.stopColor, DARK_BLUE);
+
+  // Click the active pill: show all models (explicit null, not undefined).
+  legend.querySelectorAll('.legend-item')[0].click();
+  assert.equal(app.hooks.state.chartModelFilter, null);
+  assert.equal(app.hooks.state.chartPoints.length, 6);
+  // Two series → no shared area fill.
+  assert.equal(app.$('chart-area').getAttribute('d'), '');
+  for (const s of app.doc.querySelectorAll('#ctx-area-grad stop')) assert.equal(s.style.stopColor, '');
+  const strokes = new Set(app.$('chart-segments').children.map((s) => s.getAttribute('stroke')));
+  assert.deepEqual([...strokes].sort(), [DARK_BLUE, DARK_ORANGE].sort());
+
+  // A new turn arrives: the user's "show all" choice survives the re-render.
+  app.setSnapshot(orchestratorSnap(7));
+  await app.pollNow();
+  assert.equal(app.hooks.state.chartModelFilter, null);
+  assert.equal(app.hooks.state.chartPoints.length, 7);
+  assert.ok(app.$('chart-legend').querySelectorAll('.legend-item').every((p) => p.getAttribute('aria-pressed') === 'false'));
+
+  // Isolating the executor drops a hovered Orchestrator turn.
+  pointer(app.$('history-chart'), 'pointermove', 36);
+  assert.equal(app.hooks.state.hoverTurnIdx, 0);
+  app.$('chart-legend').querySelectorAll('.legend-item')[1].click();
+  assert.equal(app.hooks.state.chartModelFilter, 'Gemini 4 Hydrogen');
+  assert.equal(app.hooks.state.hoverTurnIdx, null);
+});
+
+test('plan/execute sessions without an Orchestrator default to the planner model', async () => {
+  const turns = [
+    turn(1, 10_000, { modelName: 'Claude Sonnet 4.5' }),
+    turn(2, 20_000, { modelName: 'Gemini 4 Hydrogen' }),
+  ];
+  const app = await bootApp({
+    snapshot: snap({ turns, plannerModelName: 'Claude Sonnet 4.5', executorModelName: 'Gemini 4 Hydrogen' }),
+    search: historyQuery,
+  });
+  assert.equal(app.hooks.state.chartModelFilter, 'Claude Sonnet 4.5');
+
+  // Same names without a plan/execute split → show everything.
+  const app2 = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  assert.equal(app2.hooks.state.chartModelFilter, null);
+});
+
+test('mapGapToX is piecewise: linear inside each band, >15m pinned to the overflow column', async () => {
+  const { hooks } = await bootApp();
+  const { mapGapToX, SURVIVAL_BANDS } = hooks;
+  const L = 30;
+  const W = 284;
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+  close(mapGapToX(0, L, W), L);
+  close(mapGapToX(-10, L, W), L);
+  close(mapGapToX('junk', L, W), L);
+  close(mapGapToX(30_000, L, W), L + 0.0575 * W);
+  close(mapGapToX(60_000, L, W), L + 0.115 * W);
+  close(mapGapToX(300_000, L, W), L + 0.575 * W);
+  close(mapGapToX(450_000, L, W), L + (0.575 + 0.5 * 0.14) * W);
+  close(mapGapToX(899_999, L, W), L + (0.715 + (299_999 / 300_000) * 0.14) * W);
+  close(mapGapToX(900_000, L, W), L + 0.94 * W);
+  close(mapGapToX(86_400_000, L, W), L + 0.94 * W);
+  // Bands tile [0, 1] in order with only the overflow gap between 10–15m and >15m.
+  for (let i = 1; i < 7; i++) assert.equal(SURVIVAL_BANDS[i].startFrac, SURVIVAL_BANDS[i - 1].endFrac);
+  assert.ok(SURVIVAL_BANDS[7].startFrac > SURVIVAL_BANDS[6].endFrac);
+});
+
+function survivalFixture() {
+  const now = Date.now();
+  const ev = (gapMs, warm, extra = {}) => ({
+    modelKey: 'gemini-4-hydrogen',
+    gapMs,
+    warm,
+    retention: warm ? 0.95 : 0.02,
+    observedAtMs: now - gapMs,
+    ...extra,
+  });
+  return buildSurvivalSummary([
+    ev(130_000, true),
+    ev(150_000, true),
+    ev(170_000, true),
+    ev(175_000, false),
+    ev(20_000, true),
+    ev(1_200_000, false),
+    { ...ev(200_000, false), effortSwitch: true, fromEffort: 'high', toEffort: 'low', missedTokens: 9_000, idleMs: 190_000 },
+    { ...ev(1_000_000, false), effortSwitch: true, fromEffort: 'low', toEffort: 'high' },
+  ]);
+}
+
+test('survival chart: bins report "x hits, y misses" on hover and empty bins say so', async () => {
+  const survival = survivalFixture();
+  const app = await bootApp({ snapshot: snap({ survival }), search: cacheQuery });
+  const svg = app.$('curve-chart');
+  const geom = app.hooks.state.curvePlotGeom;
+  assert.deepEqual({ ...geom }, { plotLeft: 30, plotRight: 314, plotW: 284, padTop: 14, baseY: 128, usableH: 114 });
+  assert.equal(app.$('curve-meta').textContent, '6 calls');
+
+  // Middle of the 2–3m band, between the hit row and the miss row (no dot there).
+  const xBin = geom.plotLeft + ((0.23 + 0.345) / 2) * geom.plotW;
+  pointer(svg, 'pointermove', xBin, 70);
+  assert.equal(app.hooks.state.curveHoverBinIdx, 2);
+  assert.equal(app.$('curve-detail-title').textContent, '2–3m interval');
+  assert.equal(app.$('curve-detail-secondary').textContent, '3 hits, 1 miss');
+  assert.ok(app.$('curve-overflow-bg').querySelector('.curve-bin-active'), 'active bin highlighted');
+  assert.equal(app.$('curve-crosshair').classList.contains('hidden'), false);
+
+  const xEmpty = geom.plotLeft + ((0.715 + 0.855) / 2) * geom.plotW;
+  pointer(svg, 'pointermove', xEmpty, 70);
+  assert.equal(app.$('curve-detail-title').textContent, '10–15m interval');
+  assert.equal(app.$('curve-detail-secondary').textContent, 'No calls in this interval yet');
+
+  // The step line covers bins with data, and each wide-enough bin gets a % label.
+  assert.notEqual(app.$('curve-step-line').getAttribute('d'), '');
+  assert.ok(texts(app.$('curve-bin-labels')).includes('75%'));
+  assert.ok(texts(app.$('curve-bin-labels')).includes('1 miss'));
+  assert.deepEqual(texts(app.$('curve-axis')), ['0', '1', '2', '3', '4', '5', '10', '15', '>15m']);
+
+  pointer(svg, 'pointerleave', 0, 0);
+  assert.equal(app.hooks.state.curveHoverBinIdx, null);
+  assert.equal(app.$('curve-crosshair').classList.contains('hidden'), true);
+});
+
+test('survival chart: effort switches draw diamonds (<15m only) and hover describes them', async () => {
+  const survival = survivalFixture();
+  const app = await bootApp({ snapshot: snap({ survival }), search: cacheQuery });
+  const diamonds = app.$('curve-obs').querySelectorAll('.curve-obs-effort');
+  assert.equal(diamonds.length, 1, 'the >15m switch is off-chart');
+  const geom = app.hooks.state.curvePlotGeom;
+  const x = app.hooks.mapGapToX(200_000, geom.plotLeft, geom.plotW);
+  pointer(app.$('curve-chart'), 'pointermove', x, geom.baseY);
+  assert.equal(app.$('curve-detail-title').textContent, 'Effort switch · high → low');
+  assert.equal(app.$('curve-detail-secondary').textContent, '3m 20s elapsed · 3m 10s idle · missed (9.0K)');
+  const callout = app.$('curve-callouts');
+  assert.equal(callout.classList.contains('hidden'), false);
+  assert.match(callout.textContent, /^2 effort switches \(.* → .*\) · excluded from curve$/);
+  assert.match(app.$('curve-stat-range').title, /2 effort switches/);
+});
+
+test('survival chart: idle detail shows the live "Now" warm probability', async () => {
+  const ttl = { ttlMs: 300_000, source: 'learned', regime: 'fixed', sharpness: 8, sampleCount: 9, warmCount: 6, coldCount: 3, longestWarmMs: 280_000, shortestColdMs: 320_000, points: [] };
+  const app = await bootApp({ snapshot: snap({ ttl, lastTurnMs: Date.now() - 300_000 }), search: cacheQuery });
+  assert.equal(app.$('curve-detail-title').textContent, 'Now · 5m elapsed');
+  assert.equal(app.$('curve-detail-secondary').textContent, '~50% warm');
+  assert.equal(app.$('curve-now-line').getAttribute('class'), 'curve-now-line is-expiring');
+  assert.equal(app.$('curve-stat-ttl').textContent, '~5m (fixed)');
+  assert.equal(app.$('curve-stat-range').textContent, 'warm ≤ 4m 40s · cold ≥ 5m 20s');
+
+  const fresh = await bootApp({ snapshot: snap({ ttl, lastTurnMs: Date.now() - 10_000 }), search: cacheQuery });
+  assert.equal(fresh.$('curve-detail-secondary').textContent, '~100% warm');
+  assert.equal(fresh.$('curve-now-line').getAttribute('class'), 'curve-now-line');
+});
+
+test('survival chart: prior and compacted states', async () => {
+  const app = await bootApp({ snapshot: snap({ compacted: true }), search: cacheQuery });
+  assert.equal(app.$('curve-meta').textContent, 'Prior · 5m');
+  assert.equal(app.$('curve-stat-ttl').textContent, 'Default 5m');
+  assert.equal(app.$('curve-stat-range').textContent, '—');
+  assert.equal(app.$('curve-detail-title').textContent, 'Cache reset after compact');
+  assert.equal(app.$('curve-detail-secondary').textContent, '0 recorded calls');
+  assert.equal(app.$('curve-step-line').getAttribute('d'), '');
+  assert.equal(app.$('curve-now-line').classList.contains('hidden'), true);
+  assert.equal(app.$('curve-callouts').classList.contains('hidden'), true);
+
+  // Snapshot with no survival data at all still renders the empty curve.
+  const bare = snap();
+  delete bare.cache.survival;
+  delete bare.cache.ttl;
+  const app2 = await bootApp({ snapshot: bare, search: cacheQuery });
+  assert.equal(app2.$('curve-meta').textContent, 'Prior · 5m');
+  assert.equal(app2.$('curve-stat-ttl').textContent, 'Default 5m');
+});
+
+test('polling sends the etag back and skips re-render on unchanged', async () => {
+  let n = 0;
+  const first = snap();
+  const app = await bootApp({
+    respond: (q) => {
+      n += 1;
+      return q.etag === first.etag ? { conversationId: CONV, unchanged: true, etag: first.etag } : first;
+    },
+  });
+  assert.equal(app.requests[0].conversationId, CONV);
+  assert.equal(app.requests[0].etag, undefined);
+  assert.equal(app.$('used-tokens').textContent, '40.0K');
+  app.$('used-tokens').textContent = 'sentinel';
+  await app.pollNow();
+  assert.equal(app.requests[1].etag, first.etag);
+  assert.equal(app.$('used-tokens').textContent, 'sentinel', 'unchanged reply does not re-render');
+  assert.equal(n, 2);
+});
+
+test('UI sources stay CSP-safe: no inline handlers, javascript: URLs or eval', () => {
+  const dir = join(repoDir, 'sidecars', 'context_monitor');
+  const html = readFileSync(join(dir, 'index.html'), 'utf-8');
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'inline event handler in index.html');
+  assert.doesNotMatch(html, /javascript:/i);
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i, 'inline <script> in index.html');
+  const js = readFileSync(join(dir, 'app.js'), 'utf-8');
+  assert.doesNotMatch(js, /\beval\s*\(|new\s+Function\s*\(|setTimeout\s*\(\s*['"`]/);
+  assert.doesNotMatch(js, /\.on[a-z]+\s*=/, 'property event handlers');
+  assert.doesNotMatch(js, /setAttribute\(\s*['"]on/i);
+});
