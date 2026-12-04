@@ -8,6 +8,7 @@ import {
   classifyTool,
   clearParserCaches,
   computeContextGrowth,
+  estimateTurnsToTarget,
   describeToolCall,
   estimateTtlProfile,
   extractConversationTitle,
@@ -1208,50 +1209,129 @@ test('parseTranscript attributes a turn\'s growth to its top 1–2 tool calls', 
   assert.ok(top[0].tokens > 3_000);
 });
 
-test('computeContextGrowth: median recent growth since the last compaction, per active model', () => {
+test('computeContextGrowth: per-model median growth since the last compaction, per session turn', () => {
   const t = (contextTokens, extra = {}) => ({ contextTokens, modelName: 'A', ...extra });
-  assert.deepEqual(computeContextGrowth([]), { perTurn: 0, sampleTurns: 0, turnsSinceCompact: 0, modelName: '' });
+  assert.deepEqual(computeContextGrowth([]), { turnsSinceCompact: 0, models: [] });
 
   // Deltas 2K, 3K, 1K, 4K → median 2.5K; a single spike barely moves it.
   assert.deepEqual(computeContextGrowth([t(10_000), t(12_000), t(15_000), t(16_000), t(20_000)]), {
-    perTurn: 2_500,
-    sampleTurns: 4,
     turnsSinceCompact: 5,
-    modelName: 'A',
+    models: [{ modelName: 'A', contextTokens: 20_000, perTurn: 2_500, sampleTurns: 4 }],
   });
-  assert.equal(computeContextGrowth([t(10_000), t(11_000), t(12_000), t(90_000)]).perTurn, 1_000);
+  assert.equal(computeContextGrowth([t(10_000), t(11_000), t(12_000), t(90_000)]).models[0].perTurn, 1_000);
 
   // Only the last 8 deltas count.
-  const long = [t(0 + 1)];
+  const long = [t(1)];
   for (let i = 1; i <= 20; i++) long.push(t(long[i - 1].contextTokens + (i <= 12 ? 10_000 : 1_000)));
-  assert.equal(computeContextGrowth(long).perTurn, 1_000);
-  assert.equal(computeContextGrowth(long).sampleTurns, 8);
+  assert.deepEqual(computeContextGrowth(long).models[0], { modelName: 'A', contextTokens: long[20].contextTokens, perTurn: 1_000, sampleTurns: 8 });
 
   // The first turn after a compaction is the new baseline.
-  const afterCompact = computeContextGrowth([t(100_000), t(150_000), t(8_000, { compacted: true }), t(9_000), t(11_000)]);
-  assert.deepEqual(afterCompact, { perTurn: 1_500, sampleTurns: 2, turnsSinceCompact: 3, modelName: 'A' });
-
-  // A pending checkpoint resets everything.
-  assert.deepEqual(computeContextGrowth([t(100_000), t(120_000), { isCheckpoint: true, compacted: true, contextTokens: 9_000, modelName: '' }]), {
-    perTurn: 0,
-    sampleTurns: 0,
-    turnsSinceCompact: 0,
-    modelName: '',
+  assert.deepEqual(computeContextGrowth([t(100_000), t(150_000), t(8_000, { compacted: true }), t(9_000), t(11_000)]), {
+    turnsSinceCompact: 3,
+    models: [{ modelName: 'A', contextTokens: 11_000, perTurn: 1_500, sampleTurns: 2 }],
   });
 
-  // Multi-model sessions measure the active model's own context, not the interleaving.
-  const mixed = [t(50_000, { modelName: 'Orch' }), t(10_000), t(52_000, { modelName: 'Orch' }), t(13_000), t(54_000, { modelName: 'Orch' }), t(16_000)];
-  assert.deepEqual(computeContextGrowth(mixed), { perTurn: 3_000, sampleTurns: 2, turnsSinceCompact: 6, modelName: 'A' });
+  // A pending checkpoint resets everything.
+  assert.deepEqual(
+    computeContextGrowth([t(100_000), t(120_000), { isCheckpoint: true, compacted: true, contextTokens: 9_000, modelName: '' }]),
+    { turnsSinceCompact: 0, models: [] },
+  );
 
-  // Incomplete (zero-context) turns are ignored; shrinking context gives a negative rate.
-  assert.equal(computeContextGrowth([t(30_000), t(0), t(28_000), t(26_000)]).perTurn, -2_000);
+  // Incomplete (zero-context) turns are skipped; shrinking context gives a negative rate.
+  assert.equal(computeContextGrowth([t(30_000), t(0), t(28_000), t(26_000)]).models[0].perTurn, -1_500); // the skipped turn still counts as a session turn
+});
+
+test('Orchestrator sessions: growth is per session turn, so the estimate does not flip between planner and executor turns', () => {
+  // Orchestrator plans once (+6K) per five Hydrogen executor turns (+2K each).
+  const turns = [];
+  let orch = 200_000;
+  let exec = 40_000;
+  for (let i = 0; i < 36; i++) {
+    if (i % 6 === 0) turns.push({ modelName: 'Orchestrator', contextTokens: (orch += 6_000) });
+    else turns.push({ modelName: 'Gemini 4 Hydrogen', contextTokens: (exec += 2_000) });
+  }
+  const growth = computeContextGrowth(turns);
+  const byName = Object.fromEntries(growth.models.map((m) => [m.modelName, m]));
+  assert.equal(byName.Orchestrator.perTurn, 1_000, '6K per 6 session turns');
+  assert.equal(byName['Gemini 4 Hydrogen'].perTurn, 2_000, 'one Hydrogen gap spans the Orchestrator turn: median stays 2K');
+
+  // Ending on either model gives the same answer: Orchestrator hits 300K first.
+  const endOrch = estimateTurnsToTarget(computeContextGrowth(turns.slice(0, 31)), 300_000);
+  const endExec = estimateTurnsToTarget(computeContextGrowth(turns.slice(0, 32)), 300_000);
+  assert.equal(endOrch.modelName, 'Orchestrator');
+  assert.equal(endExec.modelName, 'Orchestrator');
+  assert.equal(endOrch.perTurn, endExec.perTurn);
+  assert.ok(Math.abs(endOrch.turns - endExec.turns) <= 1, `${endOrch.turns} vs ${endExec.turns}`);
+  assert.equal(endOrch.multiModel, true);
+});
+
+test('estimateTurnsToTarget hides noise', () => {
+  const g = (models, turnsSinceCompact = 5) => ({ turnsSinceCompact, models });
+  const m = (contextTokens, perTurn, sampleTurns = 4, modelName = 'A') => ({ modelName, contextTokens, perTurn, sampleTurns });
+  assert.deepEqual(estimateTurnsToTarget(g([m(100_000, 10_000)]), 150_000), { turns: 5, perTurn: 10_000, sampleTurns: 4, modelName: 'A', multiModel: false });
+  assert.equal(estimateTurnsToTarget(g([m(100_000, 10_000)], 2), 150_000), null, 'too soon after compact');
+  assert.equal(estimateTurnsToTarget(g([m(100_000, 10_000, 1)]), 150_000), null, 'one sample');
+  assert.equal(estimateTurnsToTarget(g([m(100_000, 0)]), 150_000), null, 'flat');
+  assert.equal(estimateTurnsToTarget(g([m(100_000, 100)]), 150_000), null, '> 200 turns');
+  assert.equal(estimateTurnsToTarget(g([m(160_000, 10_000)]), 150_000), null, 'already past');
+  assert.equal(estimateTurnsToTarget(g([m(100_000, 10_000), m(160_000, 0, 4, 'B')]), 150_000), null, 'another model already past');
+  assert.equal(estimateTurnsToTarget(null, 150_000), null);
+  assert.equal(estimateTurnsToTarget(g([m(100_000, 10_000)]), 0), null);
+});
+
+function plannerStep(i, model, cached, extra = {}) {
+  return JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: 1_000, cache_read_tokens: cached, output_tokens: 50, ...extra });
+}
+
+test('hand-offs between models: attribution uses the model\'s own context, and a smaller context is not a compaction', () => {
+  const readCall = { tool_calls: [{ name: 'view_file', args: { AbsolutePath: '"/src/big.mjs"' } }] };
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' }),
+      plannerStep(1, 'gemini-4-neon-high', 99_000), // Orchestrator 100K
+      plannerStep(2, 'gemini-4-hydrogen-high', 19_000, readCall), // Hydrogen 20K: big drop, first Hydrogen turn
+      JSON.stringify({ step_index: 3, type: 'TOOL_RESULT', content: 'a'.repeat(12_800) }),
+      plannerStep(4, 'gemini-4-hydrogen-high', 23_500, readCall), // Hydrogen 24.5K: real +4.5K spike
+      JSON.stringify({ step_index: 5, type: 'TOOL_RESULT', content: 'b'.repeat(12_800) }),
+      plannerStep(6, 'gemini-4-neon-high', 100_000, readCall), // Orchestrator 101K: raw +76.5K, own +1K
+      JSON.stringify({ step_index: 7, type: 'TOOL_RESULT', content: 'd'.repeat(12_800) }),
+      plannerStep(7, 'gemini-4-hydrogen-high', 28_000, readCall), // back to Hydrogen 29K: raw -72K, own +4.5K
+      JSON.stringify({ step_index: 8, type: 'TOOL_RESULT', content: 'c'.repeat(12_800) }),
+      plannerStep(9, 'gemini-4-hydrogen-high', 33_000), // Hydrogen 34K
+    ].join('\n'),
+  );
+  const [t1, t2, t3, t4, t5, t6] = res.turns;
+  assert.equal(t2.compacted, false, 'Orchestrator → Hydrogen drop is not a compaction');
+  assert.equal(t2.topContributors, undefined, 'no own baseline yet');
+  assert.ok(t3.topContributors[0].tokens > 3_000, 'same-model spike attributed');
+
+  // Orchestrator's +76.5K raw jump is mostly Hydrogen's file read, not its own growth.
+  assert.ok(t4.deltaTokens > 70_000);
+  const t4Blame = (t4.topContributors || []).reduce((a, c) => a + c.tokens, 0);
+  assert.ok(t4Blame <= 1_000, `Orchestrator blame capped at its own +1K, got ${t4Blame}`);
+
+  // Hydrogen's real +4.5K is still explained even though the raw delta is negative.
+  assert.ok(t5.deltaTokens < 0);
+  assert.equal(t5.compacted, false);
+  assert.equal(t5.topContributors?.[0]?.label, 'big.mjs');
+  assert.ok(t6.topContributors[0].tokens > 3_000);
+  assert.equal(res.compactionCount, 0);
+  assert.equal(t1.compacted, false);
+
+  // A real shrink of the model's own context on a hand-off is still a compaction.
+  const shrink = parseTranscript(
+    [plannerStep(1, 'gemini-4-hydrogen-high', 99_000), plannerStep(2, 'gemini-4-neon-high', 49_000), plannerStep(3, 'gemini-4-hydrogen-high', 20_000)].join('\n'),
+  );
+  assert.equal(shrink.turns[1].compacted, false);
+  assert.equal(shrink.turns[2].compacted, true);
 });
 
 test('parseTranscript reports growth alongside turns', () => {
   const lines = [JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' })];
-  for (let i = 0; i < 5; i++) {
-    lines.push(JSON.stringify({ step_index: i + 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-high', input_tokens: 1_000, cache_read_tokens: 10_000 + i * 3_000, output_tokens: 50 }));
-  }
+  for (let i = 0; i < 5; i++) lines.push(plannerStep(i + 1, 'gemini-4-hydrogen-high', 10_000 + i * 3_000));
   const res = parseTranscript(lines.join('\n'));
-  assert.deepEqual(res.growth, { perTurn: 3_000, sampleTurns: 4, turnsSinceCompact: 5, modelName: 'Gemini 4 Hydrogen' });
+  assert.deepEqual(res.growth, {
+    turnsSinceCompact: 5,
+    models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 23_000, perTurn: 3_000, sampleTurns: 4 }],
+  });
 });

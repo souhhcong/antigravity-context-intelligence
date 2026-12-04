@@ -119,38 +119,91 @@ function cacheWarmth(snap, nowMs = Date.now()) {
   return { state: 'cold', short: 'cold', label: `cold · ${fmtDurationShort(elapsedMs)} idle` };
 }
 
-/** Turns until the window is full at the recent growth rate, or null when that would be noise. */
-function turnsUntilFull(snap, limit) {
-  const g = snap?.growth;
-  if (!g || snap.compactedPending) return null;
-  if ((g.turnsSinceCompact || 0) < 3 || (g.sampleTurns || 0) < 2 || !(g.perTurn > 0)) return null;
-  const ctx = snap.currentContext || 0;
-  if (!(limit > ctx)) return null;
-  const turns = Math.ceil((limit - ctx) / g.perTurn);
-  return turns > 200 ? null : turns;
+/**
+ * Turns until the first model's context reaches `target` at its recent rate
+ * (mirrors estimateTurnsToTarget in the shared parser), or null when noise.
+ */
+function turnsToTarget(growth, target) {
+  if (!growth || !(target > 0) || (growth.turnsSinceCompact || 0) < 3) return null;
+  const models = Array.isArray(growth.models) ? growth.models : [];
+  let best = null;
+  for (const m of models) {
+    if (!(m.contextTokens < target)) return null;
+    if ((m.sampleTurns || 0) < 2 || !(m.perTurn > 0)) continue;
+    const turns = Math.ceil((target - m.contextTokens) / m.perTurn);
+    if (!best || turns < best.turns) best = { turns, perTurn: m.perTurn, modelName: m.modelName };
+  }
+  if (!best || best.turns > 200) return null;
+  return { ...best, multiModel: models.length > 1 };
 }
 
 const CACHE_ICONS = { warm: '$(database)', expiring: '$(watch)', cold: '$(database)' };
 
+// Settings the webview keeps in its own storage; it mirrors them here so the
+// status bar uses the same window limit and compact alert as the panel.
+const UI_SETTING_KEYS = { limit: 'agy-ctx-limit', compactAt: 'agy-ctx-compact-at' };
+
+function sanitizeUiSetting(key, value) {
+  const v = String(value ?? '');
+  if (key === UI_SETTING_KEYS.limit) {
+    const n = Number(v);
+    return v === 'auto' || (Number.isFinite(n) && n > 0 && n <= 10_000_000) ? v : null;
+  }
+  if (key === UI_SETTING_KEYS.compactAt) {
+    if (v === 'off') return v;
+    const pct = /^pct:(\d{1,3})$/.exec(v);
+    if (pct) return Number(pct[1]) > 0 && Number(pct[1]) <= 100 ? v : null;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 && n <= 10_000_000 ? v : null;
+  }
+  return null;
+}
+
+/** The window limit the panel shows: the user's custom limit, else the auto tier. */
+function resolveLimit(snap, limitSetting) {
+  const n = Number(limitSetting);
+  if (limitSetting && limitSetting !== 'auto' && Number.isFinite(n) && n > 0) return n;
+  return resolveAutoLimit(snap);
+}
+
+/** The panel's compact alert threshold in tokens, or null when off. */
+function resolveCompactTarget(compactSetting, limit) {
+  const s = String(compactSetting || 'off');
+  if (s === 'off') return null;
+  if (s.startsWith('pct:')) {
+    const pct = Number(s.slice(4));
+    return Number.isFinite(pct) && pct > 0 && limit > 0 ? Math.round((limit * pct) / 100) : null;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 /**
  * Everything the status bar shows for a snapshot, as plain data: `text`,
  * `tooltip` (Markdown), and `warning` (true when context is at or above
- * `warnAtPercent`, or about three turns from full at the current rate).
+ * `warnAtPercent`, has reached the panel's compact alert, or is about three
+ * turns from it — or from full when the alert is off).
  */
-function buildStatusBarView(snap, { title = '', pinned = false, nowMs = Date.now(), config = {} } = {}) {
+function buildStatusBarView(
+  snap,
+  { title = '', pinned = false, nowMs = Date.now(), config = {}, uiSettings = {} } = {},
+) {
   const warnAtPercent = Number.isFinite(config.warnAtPercent) ? config.warnAtPercent : DEFAULT_WARN_AT_PERCENT;
   const warnings = config.statusBarWarnings !== false;
   if (!snap || !snap.hasData) {
     return { text: '$(pulse) Context', tooltip: null, warning: false };
   }
-  const limit = resolveAutoLimit(snap);
+  const limit = resolveLimit(snap, uiSettings[UI_SETTING_KEYS.limit]);
+  const compactTarget = resolveCompactTarget(uiSettings[UI_SETTING_KEYS.compactAt], limit);
   const ctx = snap.currentContext || 0;
   const pct = limit > 0 ? Math.round((ctx / limit) * 100) : 0;
   const cache = snap.cache || {};
   const cachePct = Math.round((cache.cacheRate || 0) * 100);
   const warmth = cacheWarmth(snap, nowMs);
-  const turnsLeft = turnsUntilFull(snap, limit);
-  const warning = warnings && (pct >= warnAtPercent || (turnsLeft != null && turnsLeft <= 3));
+  const compactReached = compactTarget != null && ctx >= compactTarget;
+  const turnsLeft = snap.compactedPending ? null : turnsToTarget(snap.growth, compactTarget || limit);
+  const warning =
+    warnings && (pct >= warnAtPercent || compactReached || (turnsLeft != null && turnsLeft.turns <= 3));
 
   let text = `${warning ? '$(warning)' : '$(pulse)'} ${pct}% · ${fmtTok(ctx)}/${fmtLimit(limit)}`;
   if (config.showCacheIndicator && warmth && warmth.short) {
@@ -161,9 +214,16 @@ function buildStatusBarView(snap, { title = '', pinned = false, nowMs = Date.now
   if (title) lines.push(`Session: \`${title.replace(/`/g, '')}\``);
   if (snap.modelName) lines.push(`Model: ${snap.modelName}`);
   let ctxLine = `Context: **${fmtTok(ctx)} / ${fmtLimit(limit)}** (${pct}%)`;
-  if (turnsLeft != null) ctxLine += ` · ~${turnsLeft} turn${turnsLeft === 1 ? '' : 's'} to full at +${fmtTok(snap.growth.perTurn)}/turn`;
+  if (turnsLeft != null) {
+    const n = turnsLeft.turns;
+    const who = turnsLeft.multiModel && turnsLeft.modelName ? ` (${turnsLeft.modelName})` : '';
+    ctxLine += ` · ~${n} turn${n === 1 ? '' : 's'} to ${compactTarget ? 'compact' : 'full'} at +${fmtTok(turnsLeft.perTurn)}/turn${who}`;
+  }
   if (warning) ctxLine = `$(warning) ${ctxLine}`;
   lines.push(ctxLine);
+  if (compactTarget != null) {
+    lines.push(`Compact alert: ${fmtTok(compactTarget)}${compactReached ? ' — **reached**' : ''}`);
+  }
   lines.push(`Cache: **${cachePct}%** · Turns: **${snap.turnCount || 0}**`);
   const ttlParts = [describeTtl(cache.ttl)];
   if (warmth) ttlParts.push(warmth.label);
@@ -214,6 +274,10 @@ function buildBridgeScript() {
     });
 
     const memState = Object.assign({}, vscode.getState() || {});
+    const MIRRORED = ${JSON.stringify(Object.values(UI_SETTING_KEYS))};
+    for (const key of MIRRORED) {
+      if (memState[key] != null) vscode.postMessage({ type: 'uiSetting', key, value: String(memState[key]) });
+    }
     window.sidecar = {
       conversationId: 'auto',
       storage: {
@@ -224,6 +288,7 @@ function buildBridgeScript() {
         setItem(key, val) {
           memState[key] = String(val);
           vscode.setState(memState);
+          if (MIRRORED.includes(key)) vscode.postMessage({ type: 'uiSetting', key, value: String(val) });
         },
       },
       onRefresh(cb) {
@@ -304,6 +369,7 @@ function activate(context) {
   let lastStatusEtag = '';
   let lastStatusMeta = null;
   let webviewViewRef = null;
+  const uiSettings = { ...(context.globalState?.get?.('uiSettings') || {}) };
 
   const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = 'antigravityContextMonitor.open';
@@ -343,7 +409,7 @@ function activate(context) {
       statusBarItem.hide();
       return;
     }
-    const view = buildStatusBarView(snap, { title: sessionTitle, pinned: Boolean(pinnedConvId), config });
+    const view = buildStatusBarView(snap, { title: sessionTitle, pinned: Boolean(pinnedConvId), config, uiSettings });
     statusBarItem.text = view.text;
     if (view.tooltip == null) {
       statusBarItem.tooltip = 'Waiting for Antigravity session data — click to open';
@@ -416,6 +482,15 @@ function activate(context) {
       });
 
       webviewView.webview.onDidReceiveMessage(async (msg) => {
+        if (msg && msg.type === 'uiSetting') {
+          const value = sanitizeUiSetting(msg.key, msg.value);
+          if (value != null && uiSettings[msg.key] !== value) {
+            uiSettings[msg.key] = value;
+            context.globalState?.update?.('uiSettings', { ...uiSettings });
+            if (lastStatusMeta) applyStatusBar(lastStatusMeta.snap, lastStatusMeta.title);
+          }
+          return;
+        }
         if (!msg || msg.type !== 'fetchContext') return;
         try {
           const parser = await parserReady;
@@ -531,6 +606,8 @@ module.exports = {
   deactivate,
   // Pure helpers, exported for tests.
   buildStatusBarView,
+  buildBridgeScript,
   cacheWarmth,
+  turnsToTarget,
   describeTtl,
 };

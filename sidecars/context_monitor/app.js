@@ -365,29 +365,40 @@
   }
 
   /**
-   * Estimated turns until the compact alert (or the window limit when the
-   * alert is off) at the recent growth rate. Null when the estimate would be
-   * noise: too few turns since the last compact, flat/shrinking context, or
-   * more than 200 turns away.
+   * Turns until the first model's context reaches `target` at its recent
+   * rate (mirrors estimateTurnsToTarget in parser.mjs). Null when that would
+   * be noise: < 3 turns since the last compact, nothing growing, a model
+   * already at the target, or > 200 turns away.
    */
-  function estimateTurnsLeft(snap, ctx, limit) {
-    const g = snap?.growth;
-    if (!g || snap.compactedPending) return null;
-    if ((g.turnsSinceCompact || 0) < 3 || (g.sampleTurns || 0) < 2) return null;
-    const perTurn = Number(g.perTurn) || 0;
-    if (perTurn <= 0) return null;
-    const compactTarget = resolveCompactTarget(limit);
-    const target = compactTarget || limit;
-    if (!(target > ctx)) return null;
-    const turns = Math.ceil((target - ctx) / perTurn);
-    if (turns > 200) return null;
-    return { turns, perTurn, target, toCompact: Boolean(compactTarget), sampleTurns: g.sampleTurns };
+  function turnsToTarget(growth, target) {
+    if (!growth || !(target > 0) || (growth.turnsSinceCompact || 0) < 3) return null;
+    const models = Array.isArray(growth.models) ? growth.models : [];
+    let best = null;
+    for (const m of models) {
+      if (!(m.contextTokens < target)) return null;
+      if ((m.sampleTurns || 0) < 2 || !(m.perTurn > 0)) continue;
+      const turns = Math.ceil((target - m.contextTokens) / m.perTurn);
+      if (!best || turns < best.turns) {
+        best = { turns, perTurn: m.perTurn, sampleTurns: m.sampleTurns, modelName: m.modelName };
+      }
+    }
+    if (!best || best.turns > 200) return null;
+    return { ...best, multiModel: models.length > 1 };
   }
 
-  function renderBurnHint(snap, ctx, limit) {
+  /** Turns until the compact alert (or the window limit when the alert is off). */
+  function estimateTurnsLeft(snap, limit) {
+    if (!snap || snap.compactedPending) return null;
+    const compactTarget = resolveCompactTarget(limit);
+    const target = compactTarget || limit;
+    const est = turnsToTarget(snap.growth, target);
+    return est ? { ...est, target, toCompact: Boolean(compactTarget) } : null;
+  }
+
+  function renderBurnHint(snap, limit) {
     const el = $('burn-hint');
     if (!el) return;
-    const est = estimateTurnsLeft(snap, ctx, limit);
+    const est = estimateTurnsLeft(snap, limit);
     if (!est) {
       el.textContent = '';
       el.title = '';
@@ -397,7 +408,8 @@
     }
     const n = est.turns;
     el.textContent = `~${n} turn${n === 1 ? '' : 's'} to ${est.toCompact ? 'compact' : 'full'}`;
-    el.title = `Growing ~${fmtTok(est.perTurn)}/turn (median of last ${est.sampleTurns}) · ${
+    const who = est.multiModel && est.modelName ? `${est.modelName} growing` : 'Growing';
+    el.title = `${who} ~${fmtTok(est.perTurn)}/turn (median of last ${est.sampleTurns}) · ${
       est.toCompact ? 'compact alert' : 'limit'
     } at ${fmtTok(est.target)}`;
     el.classList.toggle('soon', n <= 3);
@@ -919,6 +931,8 @@
     }
 
     let deltaPart = fmtSignedTok(t.deltaTokens);
+    // Growth this model's own context saw (null when it has no earlier turn).
+    let ownDelta = t.deltaTokens;
     if (colorMap.size > 1 && t.modelName) {
       let prevSame = null;
       for (let j = state.hoverTurnIdx - 1; j >= 0; j--) {
@@ -930,8 +944,10 @@
       if (prevSame) {
         const d = t.contextTokens - prevSame.contextTokens;
         deltaPart = fmtSignedTok(d);
+        ownDelta = d;
       } else if (state.hoverTurnIdx > 0) {
         deltaPart = '';
+        ownDelta = null;
       }
     }
 
@@ -950,7 +966,7 @@
     }
     titleEl.textContent = `Turn ${t.turn}${t.modelName ? ` · ${t.modelName}` : ''}`;
     const top = Array.isArray(t.topContributors) ? t.topContributors[0] : null;
-    if (top && t.deltaTokens >= SPIKE_MIN_TOKENS && top.tokens > 0) {
+    if (top && ownDelta != null && ownDelta >= SPIKE_MIN_TOKENS && top.tokens > 0) {
       causeEl.textContent = `${top.label} ~${fmtTok(top.tokens)}`;
       causeEl.title = `Largest additions this turn: ${t.topContributors
         .map((c) => `${c.label} (~${fmtTok(c.tokens)})`)
@@ -1948,7 +1964,7 @@
 
     renderBreakdown(bd, limit, free);
     renderCompactControl(ctx, limit);
-    renderBurnHint(snap, ctx, limit);
+    renderBurnHint(snap, limit);
     renderCacheSection(snap);
     renderHogs(snap);
 
@@ -2274,7 +2290,7 @@
       const geom = state.curvePlotGeom;
       if (!geom || !state.snapshot?.hasData) return;
       if (e.key === 'Escape') {
-        if (state.curveHoverBinIdx == null) return;
+        if (state.curveHoverBinIdx == null && state.curveHoverDot == null) return;
         e.preventDefault();
         clearCurveHover();
         return;
@@ -2336,6 +2352,7 @@
       niceAxisMax,
       fmtAxisTok,
       estimateTurnsLeft,
+      turnsToTarget,
       mapGapToX,
       SURVIVAL_BANDS,
     });

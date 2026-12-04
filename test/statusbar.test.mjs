@@ -19,7 +19,7 @@ class ThemeColor {
 }
 
 function makeVscode(config) {
-  const calls = { statusBar: null, configListeners: [] };
+  const calls = { statusBar: null, configListeners: [], views: new Map() };
   const disposable = { dispose() {} };
   const vscode = {
     StatusBarAlignment: { Left: 1, Right: 2 },
@@ -39,7 +39,10 @@ function makeVscode(config) {
         calls.statusBar = { text: '', tooltip: '', visible: false, backgroundColor: undefined, show() { this.visible = true; }, hide() { this.visible = false; }, dispose() {} };
         return calls.statusBar;
       },
-      registerWebviewViewProvider: () => disposable,
+      registerWebviewViewProvider: (id, provider) => {
+        calls.views.set(id, provider);
+        return disposable;
+      },
       showQuickPick: async () => undefined,
     },
     commands: { registerCommand: () => disposable, executeCommand: async () => {} },
@@ -159,19 +162,22 @@ test('status bar warning state: threshold, growth rate and config', () => {
   assert.equal(view(full, { statusBarWarnings: false }).text, '$(pulse) 87% · 870.0K/1M');
 
   // ~3 turns from full at the current rate warns even below the threshold.
-  const growth = { perTurn: 30_000, sampleTurns: 5, turnsSinceCompact: 6 };
-  const fast = snap({ currentContext: 920_000, growth });
+  const rate = (contextTokens, perTurn = 30_000, turnsSinceCompact = 6) => ({
+    turnsSinceCompact,
+    models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens, perTurn, sampleTurns: 5 }],
+  });
+  const fast = snap({ currentContext: 920_000, growth: rate(920_000) });
   const fastView = view(fast, { warnAtPercent: 99 });
   assert.equal(fastView.warning, true);
   assert.match(fastView.tooltip, /~3 turns to full at \+30\.0K\/turn/);
 
   // Further away: shown in the tooltip, no warning.
-  const slow = view(snap({ growth }), {});
+  const slow = view(snap({ growth: rate(240_000) }), {});
   assert.equal(slow.warning, false);
   assert.match(slow.tooltip, /\(24%\) · ~26 turns to full at \+30\.0K\/turn/);
 
   // Not enough turns since the last compaction → no estimate.
-  assert.doesNotMatch(view(snap({ growth: { ...growth, turnsSinceCompact: 2 } })).tooltip, /turns to full/);
+  assert.doesNotMatch(view(snap({ growth: rate(240_000, 30_000, 2) })).tooltip, /turns to full/);
 });
 
 test('activated extension applies the new settings and reacts to config changes', async (t) => {
@@ -204,7 +210,9 @@ test('activated extension applies the new settings and reacts to config changes'
   process.env.USERPROFILE = root;
   delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
 
-  live.activate({ extensionPath: extDir, extensionUri: { fsPath: extDir }, subscriptions: [] });
+  const store = new Map();
+  const globalState = { get: (k) => store.get(k), update: async (k, v) => store.set(k, v) };
+  live.activate({ extensionPath: extDir, extensionUri: { fsPath: extDir }, subscriptions: [], globalState });
   const waitFor = async (check, what) => {
     for (let i = 0; i < 250; i++) {
       if (check()) return;
@@ -228,6 +236,23 @@ test('activated extension applies the new settings and reacts to config changes'
   assert.match(calls.statusBar.text, /^\$\(pulse\) 87% · 870\.0K\/1M · \$\(database\) 4:\d\d$/);
   assert.equal(calls.statusBar.backgroundColor, undefined);
 
+  // The panel mirrors its compact alert: junk is ignored, valid values apply and persist.
+  const view = calls.views.get('antigravityContextMonitor.view');
+  let onMessage = null;
+  view.resolveWebviewView({
+    visible: true,
+    webview: { options: {}, html: '', cspSource: 'x', asWebviewUri: (u) => u.fsPath, postMessage: async () => true, onDidReceiveMessage: (fn) => ((onMessage = fn), { dispose() {} }) },
+    onDidDispose: () => ({ dispose() {} }),
+    onDidChangeVisibility: () => ({ dispose() {} }),
+  });
+  await onMessage({ type: 'uiSetting', key: 'agy-ctx-compact-at', value: 'javascript:alert(1)' });
+  await onMessage({ type: 'uiSetting', key: 'agy-ctx-evil', value: '1' });
+  assert.deepEqual(globalState.get('uiSettings'), undefined);
+  await onMessage({ type: 'uiSetting', key: 'agy-ctx-compact-at', value: '512000' });
+  assert.deepEqual(globalState.get('uiSettings'), { 'agy-ctx-compact-at': '512000' });
+  assert.equal(calls.statusBar.backgroundColor?.id, 'statusBarItem.warningBackground', '870K is past the 512K alert');
+  assert.match(calls.statusBar.tooltip.value, /Compact alert: 512\.0K — \*\*reached\*\*/);
+
   // Hiding the status bar entirely still wins.
   config.showStatusBar = false;
   for (const fn of calls.configListeners) fn({ affectsConfiguration: () => true });
@@ -248,4 +273,71 @@ test('package.json declares the status bar settings the extension reads', () => 
     const short = key.replace('antigravityContextMonitor.', '');
     assert.ok(src.includes(`'${short}'`), `extension.cjs reads ${short}`);
   }
+});
+
+test('status bar follows the panel\'s window limit and compact alert', () => {
+  const growth = { turnsSinceCompact: 6, models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 240_000, perTurn: 30_000, sampleTurns: 5 }] };
+  const s = snap({ growth });
+
+  // Custom 400K limit: percentage and "to full" follow it.
+  const custom = view(s, {}, { uiSettings: { 'agy-ctx-limit': '400000' } });
+  assert.equal(custom.text, '$(pulse) 60% · 240.0K/400K');
+  assert.match(custom.tooltip, /~6 turns to full at \+30\.0K\/turn/);
+
+  // Compact alert at 512K: measured against the alert, named in the tooltip.
+  const alert = view(s, {}, { uiSettings: { 'agy-ctx-compact-at': '512000' } });
+  assert.equal(alert.warning, false);
+  assert.match(alert.tooltip, /\(24%\) · ~10 turns to compact at \+30\.0K\/turn\n\n/);
+  assert.match(alert.tooltip, /Compact alert: 512\.0K\n/);
+
+  // Percentage alerts resolve against the effective limit.
+  assert.match(view(s, {}, { uiSettings: { 'agy-ctx-limit': '400000', 'agy-ctx-compact-at': 'pct:75' } }).tooltip, /~2 turns to compact/);
+  assert.equal(view(s, {}, { uiSettings: { 'agy-ctx-limit': '400000', 'agy-ctx-compact-at': 'pct:75' } }).warning, true, '≤ 3 turns to the alert');
+
+  // Past the alert: warn even below warnAtPercent.
+  const reached = view(snap(), {}, { uiSettings: { 'agy-ctx-compact-at': '200000' } });
+  assert.equal(reached.warning, true);
+  assert.match(reached.tooltip, /Compact alert: 200\.0K — \*\*reached\*\*/);
+  assert.equal(view(snap(), { statusBarWarnings: false }, { uiSettings: { 'agy-ctx-compact-at': '200000' } }).warning, false);
+
+  // Multi-model sessions name the model that gets there first.
+  const multi = {
+    turnsSinceCompact: 9,
+    models: [
+      { modelName: 'Gemini 4 Hydrogen', contextTokens: 60_000, perTurn: 2_000, sampleTurns: 6 },
+      { modelName: 'Orchestrator', contextTokens: 240_000, perTurn: 1_000, sampleTurns: 4 },
+    ],
+  };
+  assert.match(view(snap({ growth: multi }), {}, { uiSettings: { 'agy-ctx-compact-at': '400000' } }).tooltip, /~160 turns to compact at \+1\.0K\/turn \(Orchestrator\)/);
+});
+
+test('the extension\'s turnsToTarget matches the parser\'s estimateTurnsToTarget', async () => {
+  const { estimateTurnsToTarget } = await import('../sidecars/context_monitor/parser.mjs');
+  const m = (contextTokens, perTurn, sampleTurns = 4, modelName = 'A') => ({ modelName, contextTokens, perTurn, sampleTurns });
+  for (const [g, target] of [
+    [{ turnsSinceCompact: 5, models: [m(100_000, 10_000)] }, 150_000],
+    [{ turnsSinceCompact: 5, models: [m(100_000, 10_000), m(50_000, 30_000, 3, 'B')] }, 150_000],
+    [{ turnsSinceCompact: 2, models: [m(100_000, 10_000)] }, 150_000],
+    [{ turnsSinceCompact: 5, models: [m(160_000, 10_000)] }, 150_000],
+    [{ turnsSinceCompact: 5, models: [m(100_000, 100)] }, 150_000],
+  ]) {
+    const want = estimateTurnsToTarget(g, target);
+    const got = ext.turnsToTarget(g, target);
+    assert.deepEqual(got && { turns: got.turns, perTurn: got.perTurn, modelName: got.modelName, multiModel: got.multiModel }, want && { turns: want.turns, perTurn: want.perTurn, modelName: want.modelName, multiModel: want.multiModel });
+  }
+});
+
+test('the webview bridge mirrors only the limit and compact alert to the extension', () => {
+  const src = ext.buildBridgeScript();
+  assert.match(src, /const MIRRORED = \["agy-ctx-limit","agy-ctx-compact-at"\];/);
+  // Run the bridge against a fake webview: existing state is mirrored on load,
+  // later writes as they happen, other keys never.
+  const posted = [];
+  const fakeWindow = { addEventListener() {} };
+  const run = new Function('window', 'acquireVsCodeApi', 'URL', src); // test-only: executes the generated bridge
+  run(fakeWindow, () => ({ getState: () => ({ 'agy-ctx-limit': '400000', 'agy-ctx-ttl': '600000' }), setState() {}, postMessage: (m) => posted.push(m) }), URL);
+  assert.deepEqual(posted, [{ type: 'uiSetting', key: 'agy-ctx-limit', value: '400000' }]);
+  fakeWindow.sidecar.storage.setItem('agy-ctx-compact-at', 'pct:80');
+  fakeWindow.sidecar.storage.setItem('agy-ctx-ttl', 'auto');
+  assert.deepEqual(posted.slice(1), [{ type: 'uiSetting', key: 'agy-ctx-compact-at', value: 'pct:80' }]);
 });

@@ -418,7 +418,9 @@ test('UI sources stay CSP-safe: no inline handlers, javascript: URLs or eval', (
 });
 
 test('Overview shows a turns-to-compact hint only when the estimate is meaningful', async () => {
-  const growth = { perTurn: 20_000, sampleTurns: 4, turnsSinceCompact: 5, modelName: 'Gemini 4 Hydrogen' };
+  const model = { modelName: 'Gemini 4 Hydrogen', contextTokens: 140_000, perTurn: 20_000, sampleTurns: 4 };
+  const withRate = (perTurn, turnsSinceCompact = 5) => ({ turnsSinceCompact, models: [{ ...model, perTurn }] });
+  const growth = withRate(20_000);
   const base = (over = {}) => snap({ turns: [turn(1, 100_000), turn(2, 120_000), turn(3, 140_000)], growth, ...over });
 
   // Compact alert at 200K: (200K - 140K) / 20K = 3 turns → highlighted as soon.
@@ -430,7 +432,7 @@ test('Overview shows a turns-to-compact hint only when the estimate is meaningfu
   assert.equal(hint.title, 'Growing ~20.0K/turn (median of last 4) · compact alert at 200.0K');
 
   // Alert off → measured against the context limit (1M): far away → hidden (>200 turns)…
-  const off = await bootApp({ snapshot: base({ growth: { ...growth, perTurn: 2_000 } }) });
+  const off = await bootApp({ snapshot: base({ growth: withRate(2_000) }) });
   assert.equal(off.$('burn-hint').classList.contains('hidden'), true);
   // …but shown when within reach.
   const near = await bootApp({ snapshot: base() });
@@ -439,9 +441,9 @@ test('Overview shows a turns-to-compact hint only when the estimate is meaningfu
 
   // Too soon after a compaction, flat growth, or already past the alert → hidden.
   for (const [label, over, storage] of [
-    ['few turns', { growth: { ...growth, turnsSinceCompact: 2 } }, {}],
-    ['flat', { growth: { ...growth, perTurn: 0 } }, {}],
-    ['shrinking', { growth: { ...growth, perTurn: -500 } }, {}],
+    ['few turns', { growth: withRate(20_000, 2) }, {}],
+    ['flat', { growth: withRate(0) }, {}],
+    ['shrinking', { growth: withRate(-500) }, {}],
     ['no growth data', { growth: undefined }, {}],
     ['past alert', {}, { 'agy-ctx-compact-at': '128000' }],
   ]) {
@@ -626,4 +628,71 @@ test('narrow sidebars: survival axis drops the "15" label before it touches ">15
     // Overflow column is too narrow for "12 miss" → just the count.
     assert.ok(texts(app.$('curve-bin-labels')).includes('12'), `w=${width}`);
   }
+});
+
+test('turns-to-compact in multi-model sessions names the model that gets there first', async () => {
+  const growth = {
+    turnsSinceCompact: 12,
+    models: [
+      { modelName: 'Gemini 4 Hydrogen', contextTokens: 60_000, perTurn: 2_000, sampleTurns: 8 },
+      { modelName: 'Orchestrator', contextTokens: 236_000, perTurn: 1_000, sampleTurns: 5 },
+    ],
+  };
+  const app = await bootApp({ snapshot: { ...orchestratorSnap(6), growth }, storage: { 'agy-ctx-compact-at': '400000' } });
+  // Orchestrator: 164 turns; Hydrogen: 170 turns.
+  assert.equal(app.$('burn-hint').textContent, '~164 turns to compact');
+  assert.equal(app.$('burn-hint').title, 'Orchestrator growing ~1.0K/turn (median of last 5) · compact alert at 400.0K');
+});
+
+test('app.js turnsToTarget matches the parser\'s estimateTurnsToTarget', async () => {
+  const { estimateTurnsToTarget } = await import('../sidecars/context_monitor/parser.mjs');
+  const { hooks } = await bootApp();
+  const m = (contextTokens, perTurn, sampleTurns = 4, modelName = 'A') => ({ modelName, contextTokens, perTurn, sampleTurns });
+  const cases = [
+    [{ turnsSinceCompact: 5, models: [m(100_000, 10_000)] }, 150_000],
+    [{ turnsSinceCompact: 5, models: [m(100_000, 10_000), m(50_000, 30_000, 3, 'B')] }, 150_000],
+    [{ turnsSinceCompact: 2, models: [m(100_000, 10_000)] }, 150_000],
+    [{ turnsSinceCompact: 5, models: [m(160_000, 10_000)] }, 150_000],
+    [{ turnsSinceCompact: 5, models: [m(100_000, 100)] }, 150_000],
+    [undefined, 150_000],
+  ];
+  for (const [g, target] of cases) {
+    assert.deepEqual(JSON.parse(JSON.stringify(hooks.turnsToTarget(g, target))), estimateTurnsToTarget(g, target));
+  }
+});
+
+test('spike cause uses the same-model delta across Orchestrator hand-offs', async () => {
+  const cause = [{ label: 'big.mjs', category: 'files', tokens: 4_000 }];
+  const turns = [
+    turn(1, 100_000, { modelName: 'Orchestrator' }),
+    turn(2, 20_000, { deltaTokens: -80_000 }),
+    turn(3, 24_500, { deltaTokens: 4_500 }),
+    // Back to Orchestrator: raw +76.5K, but its own context grew only 500.
+    turn(4, 100_500, { modelName: 'Orchestrator', deltaTokens: 76_000, topContributors: [{ label: 'small.txt', category: 'files', tokens: 400 }] }),
+    // Back to Hydrogen: raw −71K, but its own context grew +4.5K.
+    turn(5, 29_000, { deltaTokens: -71_500, topContributors: cause }),
+  ];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  app.$('chart-legend').querySelectorAll('.legend-item')[0].click(); // show all models
+  const chart = app.$('history-chart');
+  key(chart, 'End');
+  assert.equal(app.$('turn-detail-secondary').textContent.split(' · ')[1], '+4.5K');
+  assert.equal(app.$('turn-detail-cause').textContent, 'big.mjs ~4.0K');
+  key(chart, 'ArrowLeft');
+  assert.equal(app.$('turn-detail-secondary').textContent.split(' · ')[1], '+500');
+  assert.equal(app.$('turn-detail-cause').classList.contains('hidden'), true, 'no false spike on the hand-off');
+});
+
+test('Escape clears a hovered survival dot, not just a selected interval', async () => {
+  const app = await bootApp({ snapshot: snap({ survival: survivalFixture() }), search: cacheQuery });
+  const svg = app.$('curve-chart');
+  const geom = app.hooks.state.curvePlotGeom;
+  // Hover the effort diamond, then leave the bins: only the dot stays selected.
+  pointer(svg, 'pointermove', app.hooks.mapGapToX(200_000, geom.plotLeft, geom.plotW), geom.baseY);
+  app.hooks.state.curveHoverBinIdx = null;
+  assert.equal(app.hooks.state.curveHoverDot.kind, 'effort');
+  const ev = key(svg, 'Escape');
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(app.hooks.state.curveHoverDot, null);
+  assert.notEqual(app.$('curve-detail-title').textContent, 'Effort switch · high → low');
 });

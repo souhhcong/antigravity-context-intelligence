@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -912,10 +912,12 @@ function readBytes(fd, position, length) {
  */
 export function readTranscriptSteps(path, stat = statSync(path)) {
   const size = Math.max(0, Number(stat.size) || 0);
-  const ino = stat.ino;
   let fd;
   try {
     fd = openSync(path, 'r');
+    // 64-bit NTFS file IDs lose low bits as a Number; compare the exact value.
+    // (Some filesystems report 0; the head/tail signatures still guard those.)
+    const ino = String(fstatSync(fd, { bigint: true }).ino);
     let entry = lineCache.get(path);
     let start = 0;
     if (
@@ -1014,6 +1016,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
   const allHogs = [];
   const modelCaches = new Map();
   const lastByModelPhase = new Map();
+  const lastCtxByModel = new Map();
   const ttlObservations = [];
   const survivalEvents = [];
   let compactionCount = 0;
@@ -1038,6 +1041,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       inExecutionPhase = false;
       compactionCount += 1;
       lastByModelPhase.clear();
+      lastCtxByModel.clear();
       const summaryTokens =
         Number.isFinite(step.output_tokens) && step.output_tokens > 0
           ? tokenCount(step.output_tokens)
@@ -1273,7 +1277,6 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
         buckets[k] += additions[k];
       }
       const scale = totalEst > 0 ? delta / totalEst : 1;
-      topContributors = rankContributors(pendingHogs, scale);
       for (const hog of pendingHogs) {
         const tokens = Math.round(hog.estTokens * scale);
         if (tokens >= 50) {
@@ -1289,7 +1292,10 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       }
     } else {
       const sameModel = !prevModel || (step.model || rawModel) === prevModel;
-      compacted = sameModel || ctx < prevCtx * 0.7;
+      // A drop on a hand-off to another model only means compaction if that
+      // model's own context shrank; otherwise it is just a smaller context.
+      const prevOwnCtx = lastCtxByModel.get(normalizeModelKey(step.model || rawModel));
+      compacted = sameModel || (prevOwnCtx != null && ctx < prevOwnCtx * 0.7);
       buckets.systemPrompt = Math.min(buckets.systemPrompt, ctx);
       const rem = Math.max(0, ctx - buckets.systemPrompt);
       const priorNonSys = SCALABLE_KEYS.reduce((acc, k) => acc + buckets[k], 0);
@@ -1310,6 +1316,23 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     const turnModelKey = normalizeModelKey(turnModel);
     const turnEffort = extractModelEffort(turnModel);
     const phase = inExecutionPhase ? 'exec' : 'plan';
+
+    // Blame this turn's growth on its tool calls, measured against this
+    // model's own previous context: on a hand-off between models (e.g.
+    // Orchestrator ↔ executor) the raw delta mostly reflects the other
+    // model's context size, not what was added.
+    if (!compacted && topContributors == null && prevTurnIdx >= 0) {
+      const crossModel = turnModelKey !== prevModelKey;
+      const prevOwnCtx = lastCtxByModel.get(turnModelKey);
+      const ownDelta = crossModel ? (prevOwnCtx != null ? ctx - prevOwnCtx : null) : delta;
+      const totalEst = DYNAMIC_KEYS.reduce((acc, k) => acc + est[k], 0);
+      if (ownDelta != null && ownDelta > 0 && totalEst > 0) {
+        // Across a hand-off the delta also spans the other model's turns, so
+        // never scale estimates up beyond what was actually read.
+        const scale = crossModel ? Math.min(1, ownDelta / totalEst) : ownDelta / totalEst;
+        topContributors = rankContributors(pendingHogs, scale);
+      }
+    }
     const modelPhaseKey = `${turnModelKey}:${phase}`;
     const prevSame = lastByModelPhase.get(modelPhaseKey) || null;
 
@@ -1472,6 +1495,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     }
 
     if (!isIncompleteTurn) {
+      lastCtxByModel.set(turnModelKey, ctx);
       lastByModelPhase.set(modelPhaseKey, {
         ctx,
         turnStartMs: turnMs,
@@ -1664,9 +1688,11 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
 const GROWTH_WINDOW = 8;
 
 /**
- * Recent context growth for the active model since the last compaction: the
- * median turn-over-turn change across its last few turns, plus how many real
- * turns have run since the context was last compacted.
+ * Recent context growth since the last compaction, per model. Each model's
+ * rate is the median of its last few context changes, each divided by the
+ * number of session turns between them, so it is in tokens per session turn
+ * whichever model runs next (an Orchestrator planning once per five executor
+ * turns grows ~1/5 as fast per session turn as it does per own turn).
  */
 export function computeContextGrowth(turns = []) {
   let start = 0;
@@ -1676,23 +1702,56 @@ export function computeContextGrowth(turns = []) {
     if (turns[i]?.isCheckpoint) start = i + 1;
     else if (turns[i]?.compacted) start = i;
   }
-  const live = turns.slice(start).filter((t) => t && !t.isCheckpoint && t.contextTokens > 0);
-  const last = live[live.length - 1];
-  const series = last ? live.filter((t) => (t.modelName || '') === (last.modelName || '')) : [];
-  const deltas = [];
-  for (let i = 1; i < series.length; i++) deltas.push(series[i].contextTokens - series[i - 1].contextTokens);
-  const recent = deltas.slice(-GROWTH_WINDOW).sort((a, b) => a - b);
-  let perTurn = 0;
-  if (recent.length > 0) {
-    const mid = Math.floor(recent.length / 2);
-    perTurn = Math.round(recent.length % 2 ? recent[mid] : (recent[mid - 1] + recent[mid]) / 2);
+  const byModel = new Map();
+  let turnsSinceCompact = 0;
+  for (let i = start; i < turns.length; i++) {
+    const t = turns[i];
+    if (!t || t.isCheckpoint || !(t.contextTokens > 0)) continue;
+    turnsSinceCompact += 1;
+    const name = t.modelName || '';
+    let m = byModel.get(name);
+    if (!m) {
+      m = { modelName: name, points: [], lastIdx: -1 };
+      byModel.set(name, m);
+    }
+    m.points.push({ idx: i, ctx: t.contextTokens });
+    m.lastIdx = i;
   }
-  return {
-    perTurn,
-    sampleTurns: recent.length,
-    turnsSinceCompact: live.length,
-    modelName: last?.modelName || '',
-  };
+  const models = [...byModel.values()]
+    .sort((a, b) => b.lastIdx - a.lastIdx)
+    .map(({ modelName, points }) => {
+      const rates = [];
+      for (let i = 1; i < points.length; i++) {
+        rates.push((points[i].ctx - points[i - 1].ctx) / Math.max(1, points[i].idx - points[i - 1].idx));
+      }
+      const recent = rates.slice(-GROWTH_WINDOW).sort((a, b) => a - b);
+      let perTurn = 0;
+      if (recent.length > 0) {
+        const mid = Math.floor(recent.length / 2);
+        perTurn = Math.round(recent.length % 2 ? recent[mid] : (recent[mid - 1] + recent[mid]) / 2);
+      }
+      return { modelName, contextTokens: points[points.length - 1].ctx, perTurn, sampleTurns: recent.length };
+    });
+  return { turnsSinceCompact, models };
+}
+
+/**
+ * Turns until the first model's context reaches `target` at its recent rate.
+ * Null when that would be noise: too few turns since the last compaction, no
+ * model growing, a model already at the target, or more than 200 turns away.
+ */
+export function estimateTurnsToTarget(growth, target, { maxTurns = 200 } = {}) {
+  if (!growth || !(target > 0) || (growth.turnsSinceCompact || 0) < 3) return null;
+  const models = Array.isArray(growth.models) ? growth.models : [];
+  let best = null;
+  for (const m of models) {
+    if (!(m.contextTokens < target)) return null;
+    if ((m.sampleTurns || 0) < 2 || !(m.perTurn > 0)) continue;
+    const turns = Math.ceil((target - m.contextTokens) / m.perTurn);
+    if (!best || turns < best.turns) best = { turns, perTurn: m.perTurn, sampleTurns: m.sampleTurns, modelName: m.modelName };
+  }
+  if (!best || best.turns > maxTurns) return null;
+  return { ...best, multiModel: models.length > 1 };
 }
 
 function rankContributors(hogs, scale) {
