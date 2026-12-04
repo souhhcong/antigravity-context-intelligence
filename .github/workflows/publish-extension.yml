@@ -1,9 +1,14 @@
 name: Publish Extension
 
-# Runs on every push to main. Publishes vscode-extension/package.json's version
-# to each registry (Open VSX, VS Code Marketplace) that doesn't have it yet;
-# otherwise it just builds and skips. The Marketplace step is skipped with a
-# warning until the VSCE_PAT secret exists.
+# Runs on every push to main. One job tests and packages the .vsix; three
+# independent jobs then publish that same file wherever it is missing:
+#   - Open VSX (skipped when the version is already there),
+#   - the `v<version>` GitHub release (skipped when the release already has the
+#     .vsix asset; creates the release if needed),
+#   - the VS Code Marketplace (skipped when the version is already there, and
+#     with a warning until the VSCE_PAT secret exists).
+# A failure in one target never blocks the others, and re-running the workflow
+# retries only what is still missing.
 on:
   push:
     branches: [main]
@@ -14,17 +19,20 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
+
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        shell: bash -eo pipefail {0}
-    env:
-      OVSX_PAT: ${{ secrets.OVSX_PAT }}
-      GH_TOKEN: ${{ github.token }}
+    outputs:
+      name: ${{ steps.pkg.outputs.name }}
+      publisher: ${{ steps.pkg.outputs.publisher }}
+      version: ${{ steps.pkg.outputs.version }}
+      file: ${{ steps.pkg.outputs.file }}
     steps:
       - uses: actions/checkout@v7
 
@@ -45,19 +53,43 @@ jobs:
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "publisher=$publisher" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "vsix=vscode-extension/$name-$version.vsix" >> "$GITHUB_OUTPUT"
+          echo "file=$name-$version.vsix" >> "$GITHUB_OUTPUT"
 
+      - uses: actions/upload-artifact@v6
+        with:
+          name: vsix
+          path: vscode-extension/${{ steps.pkg.outputs.file }}
+          if-no-files-found: error
+
+  open-vsx:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      OVSX_PAT: ${{ secrets.OVSX_PAT }}
+      VSIX: ${{ needs.build.outputs.file }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
       - name: Check whether this version is already on Open VSX
         id: check
         run: |
           code=$(curl -s -o /dev/null -w '%{http_code}' \
-            "https://open-vsx.org/api/${{ steps.pkg.outputs.publisher }}/${{ steps.pkg.outputs.name }}/${{ steps.pkg.outputs.version }}")
+            "https://open-vsx.org/api/${{ needs.build.outputs.publisher }}/${{ needs.build.outputs.name }}/$VERSION")
           if [ "$code" = "200" ]; then
-            echo "Version ${{ steps.pkg.outputs.version }} already on Open VSX; skipping publish."
+            echo "Version $VERSION already on Open VSX; skipping publish."
             echo "publish=false" >> "$GITHUB_OUTPUT"
           else
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - uses: actions/download-artifact@v6
+        if: steps.check.outputs.publish == 'true'
+        with:
+          name: vsix
+
+      - uses: actions/setup-node@v7
+        if: steps.check.outputs.publish == 'true'
+        with:
+          node-version: 22
 
       - name: Publish to Open VSX
         if: steps.check.outputs.publish == 'true'
@@ -68,45 +100,89 @@ jobs:
           fi
           # A version that is already uploaded (e.g. still being scanned, so the
           # check above didn't see it) counts as done, not as a failure.
-          if ! npx --yes ovsx@1 publish --packagePath "${{ steps.pkg.outputs.vsix }}" 2>&1 | tee publish.log; then
+          if ! npx --yes ovsx@1 publish --packagePath "$VSIX" 2>&1 | tee publish.log; then
             if grep -qiE 'already (exists|published)' publish.log; then
-              echo "::notice::Open VSX already has ${{ steps.pkg.outputs.version }}."
+              echo "::notice::Open VSX already has $VERSION."
             else
               exit 1
             fi
           fi
 
-      - name: Attach .vsix to GitHub release
-        if: steps.check.outputs.publish == 'true'
+  github-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VSIX: ${{ needs.build.outputs.file }}
+      TAG: v${{ needs.build.outputs.version }}
+    steps:
+      - name: Check whether the release already has the .vsix
+        id: check
         run: |
-          tag="v${{ steps.pkg.outputs.version }}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "${{ steps.pkg.outputs.vsix }}" --clobber
+          if assets=$(gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null); then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            if printf '%s\n' "$assets" | grep -qxF "$VSIX"; then
+              echo "Release $TAG already has $VSIX; skipping."
+              echo "attach=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           else
-            gh release create "$tag" "${{ steps.pkg.outputs.vsix }}" \
-              --target "$GITHUB_SHA" --title "$tag" --generate-notes
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "attach=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v6
+        if: steps.check.outputs.attach == 'true'
+        with:
+          name: vsix
+
+      - name: Attach .vsix to GitHub release
+        if: steps.check.outputs.attach == 'true'
+        run: |
+          if [ "${{ steps.check.outputs.release }}" = "true" ]; then
+            gh release upload "$TAG" "$VSIX" --clobber
+          else
+            gh release create "$TAG" "$VSIX" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
           fi
 
+  vscode-marketplace:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      VSIX: ${{ needs.build.outputs.file }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
       - name: Check whether this version is on the VS Code Marketplace
-        id: check_vsce
+        id: check
         run: |
-          id="${{ steps.pkg.outputs.publisher }}.${{ steps.pkg.outputs.name }}"
+          id="${{ needs.build.outputs.publisher }}.${{ needs.build.outputs.name }}"
           versions=$(curl -s -X POST https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery \
             -H 'Content-Type: application/json' \
             -H 'Accept: application/json;api-version=7.2-preview.1' \
             -d "{\"filters\":[{\"criteria\":[{\"filterType\":7,\"value\":\"$id\"}]}],\"flags\":1}" \
             | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const e=JSON.parse(s).results[0].extensions;console.log(e.length?e[0].versions.map(v=>v.version).join(" "):"")})')
-          if printf ' %s ' "$versions" | grep -qF " ${{ steps.pkg.outputs.version }} "; then
-            echo "Version ${{ steps.pkg.outputs.version }} already on the VS Code Marketplace; skipping."
+          if printf ' %s ' "$versions" | grep -qF " $VERSION "; then
+            echo "Version $VERSION already on the VS Code Marketplace; skipping."
             echo "publish=false" >> "$GITHUB_OUTPUT"
           else
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - uses: actions/download-artifact@v6
+        if: steps.check.outputs.publish == 'true'
+        with:
+          name: vsix
+
       - name: Publish to VS Code Marketplace
-        if: steps.check_vsce.outputs.publish == 'true'
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        if: steps.check.outputs.publish == 'true'
         run: |
           if [ -z "$VSCE_PAT" ]; then
             echo "::warning::VSCE_PAT secret is not set, so the VS Code Marketplace publish was skipped. Add it under Settings → Secrets and variables → Actions, then re-run this workflow."
@@ -114,9 +190,9 @@ jobs:
           fi
           # The public API this run checks can lag behind the Marketplace by
           # hours, so "already exists" means an earlier run published it.
-          if ! npx --yes @vscode/vsce@3 publish --packagePath "${{ steps.pkg.outputs.vsix }}" 2>&1 | tee publish.log; then
+          if ! npx --yes @vscode/vsce@3 publish --packagePath "$VSIX" 2>&1 | tee publish.log; then
             if grep -qiE 'already (exists|published)' publish.log; then
-              echo "::notice::The VS Code Marketplace already has ${{ steps.pkg.outputs.version }}."
+              echo "::notice::The VS Code Marketplace already has $VERSION."
             else
               exit 1
             fi

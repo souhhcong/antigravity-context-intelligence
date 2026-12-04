@@ -733,12 +733,21 @@
     renderTurnDetail(snap);
   }
 
+  // What the headline and breakdown measure, shown as tooltips: the total is
+  // exact, the split across categories is not.
+  const HEADLINE_NOTE =
+    "Input tokens of the last recorded model request (cached + new). Tool results the model hasn't been sent yet count from the next request.";
+  const BREAKDOWN_NOTE =
+    'Estimated share: tokens are attributed to categories heuristically, then scaled so the categories add up to the exact total of the last request.';
+
   function renderBreakdown(bd, limit, free) {
     const segBar = $('seg-bar');
     const breakdownEl = $('breakdown');
     segBar.innerHTML = '';
     breakdownEl.innerHTML = '';
     delete segBar.dataset.hover;
+    segBar.title = BREAKDOWN_NOTE;
+    breakdownEl.title = BREAKDOWN_NOTE;
 
     const active = CATEGORIES
       .map((meta) => ({ ...meta, tokens: bd[meta.dataKey] || 0 }))
@@ -773,6 +782,7 @@
       pctEl.textContent = fmtPct(item.tokens, limit);
 
       row.append(swatch, label, val, pctEl);
+      row.title = `${item.label}: ~${fmtTok(item.tokens)} (estimated share of the last request's input)`;
 
       const onEnter = () => {
         segBar.dataset.hover = item.cat;
@@ -812,6 +822,7 @@
     freePct.textContent = fmtPct(free, limit);
 
     freeRow.append(freeSwatch, freeLabel, freeVal, freePct);
+    freeRow.title = "Window limit minus the last request's input tokens";
     breakdownEl.appendChild(freeRow);
   }
 
@@ -2459,7 +2470,8 @@
     $('used-tokens').textContent = fmtTok(ctx);
     $('used-tokens').title = snap.compactedPending
       ? 'Estimated after compaction (exact on next turn)'
-      : '';
+      : HEADLINE_NOTE;
+    $('used-pct').title = HEADLINE_NOTE;
     const limitBtn = $('limit-btn');
     limitBtn.textContent = fmtLimit(limit);
     limitBtn.title =
@@ -2509,24 +2521,29 @@
       return;
     }
     try {
-      const data = await fetchContext(convId, state.etag);
-      if (data.conversationId && data.conversationId !== state.resolvedConvId) {
-        if (state.resolvedConvId) {
-          state.hoverTurnIdx = null;
-          state.chartModelFilter = undefined;
-          state.curveModelName = null;
-          state.curveHoverBinIdx = null;
-          state.curveHoverDot = null;
-          state.curveHoverX = null;
-        }
-        state.resolvedConvId = data.conversationId;
-      }
-      if (data.etag) state.etag = data.etag;
-      if (data.unchanged) return;
-      render(data);
+      applySnapshot(await fetchContext(convId, state.etag));
     } catch {
       // Keep last good render during transient errors.
     }
+  }
+
+  /** Render a fetched or pushed snapshot (an `unchanged` reply only updates the etag). */
+  function applySnapshot(data) {
+    if (!data || typeof data !== 'object') return;
+    if (data.conversationId && data.conversationId !== state.resolvedConvId) {
+      if (state.resolvedConvId) {
+        state.hoverTurnIdx = null;
+        state.chartModelFilter = undefined;
+        state.curveModelName = null;
+        state.curveHoverBinIdx = null;
+        state.curveHoverDot = null;
+        state.curveHoverX = null;
+      }
+      state.resolvedConvId = data.conversationId;
+    }
+    if (data.etag) state.etag = data.etag;
+    if (data.unchanged) return;
+    render(data);
   }
 
   window.sidecar?.onRefresh?.(() => {
@@ -2534,8 +2551,23 @@
     poll();
   });
 
+  // Hosts that poll on their own (the VS Code extension, at its
+  // pollIntervalMs setting) push each changed snapshot instead; the page then
+  // runs no timer of its own and only fetches on load, refresh and re-show.
+  const hostPushes = typeof window.sidecar?.onSnapshot === 'function';
+  if (hostPushes) {
+    window.sidecar.onSnapshot((data) => {
+      try {
+        applySnapshot(data);
+      } catch {
+        // Keep last good render if a pushed snapshot fails to render.
+      }
+    });
+  }
+
   function schedulePoll() {
     if (state.pollTimer) clearTimeout(state.pollTimer);
+    if (hostPushes) return;
     const delay = document.hidden ? POLL_HIDDEN_MS : POLL_VISIBLE_MS;
     state.pollTimer = setTimeout(async () => {
       await poll();
@@ -3422,17 +3454,12 @@
     schedulePoll();
   });
 
-  // Web fonts load as media="print" so they never block first paint; switch
-  // them on here instead of an inline onload handler (CSP-safe).
-  for (const link of document.querySelectorAll('link[data-async-font]')) {
-    link.media = 'all';
-  }
-
   // Test-only seam: the node:test harness passes a hooks object in; browsers never do.
   if (window.__agyCtxTestHooks && typeof window.__agyCtxTestHooks === 'object') {
     Object.assign(window.__agyCtxTestHooks, {
       state,
       poll,
+      applySnapshot,
       render,
       renderChart,
       renderTurnDetail,

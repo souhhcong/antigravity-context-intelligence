@@ -219,6 +219,59 @@ test('closed sibling sessions are summarised once, not re-parsed on every active
   assert.equal(parserCacheStats().incrementalReads + parserCacheStats().fullReads, reads);
 });
 
+test('a sibling time budget serves the active session first and learns siblings a batch per call', (t) => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-budget-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const appDir = join(root, 'antigravity');
+  const write = (id, lines) => {
+    const logs = join(appDir, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, 'transcript.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  };
+  const lines = sessionLines();
+  const active = 'aaaaaaaa-0000-0000-0000-000000000001';
+  const siblings = ['bbbbbbbb-0000-0000-0000-000000000002', 'cccccccc-0000-0000-0000-000000000003', 'dddddddd-0000-0000-0000-000000000004'];
+  for (const id of siblings) write(id, lines);
+  write(active, lines.slice(0, 10));
+
+  // Reference: the default (unbudgeted) call learns from every sibling at once.
+  const full = readContextSnapshot(active, { appDataDirs: [appDir] });
+  assert.equal(full.learningPending, 0);
+  assert.equal(parserCacheStats().siblingParses, 3);
+  clearParserCaches();
+
+  // Cold load with no budget left: the active session only, nothing else parsed.
+  const cold = readContextSnapshot(active, { appDataDirs: [appDir], siblingBudgetMs: 0 });
+  assert.equal(cold.hasData, true);
+  assert.equal(cold.currentContext, full.currentContext);
+  assert.equal(cold.learningPending, 3);
+  assert.equal(parserCacheStats().siblingParses, 0);
+
+  // Each later poll learns at least one more sibling, and the etag moves so
+  // a client holding the old one gets the refined snapshot.
+  let etag = cold.etag;
+  let snap = cold;
+  for (let pending = 2; pending >= 0; pending--) {
+    snap = readContextSnapshot(active, { etag, appDataDirs: [appDir], siblingBudgetMs: 0 });
+    assert.notEqual(snap.unchanged, true);
+    assert.notEqual(snap.etag, etag);
+    assert.equal(snap.learningPending, pending);
+    etag = snap.etag;
+  }
+  assert.equal(parserCacheStats().siblingParses, 3, 'each sibling parsed once');
+  assert.deepEqual(snap.compactionPlan, full.compactionPlan);
+  assert.deepEqual(snap.cache.ttl, full.cache.ttl);
+  assert.equal(snap.etag, full.etag);
+
+  // Fully learned: back to the cheap unchanged answer.
+  assert.deepEqual(readContextSnapshot(active, { etag, appDataDirs: [appDir], siblingBudgetMs: 0 }), {
+    conversationId: active,
+    unchanged: true,
+    etag,
+  });
+});
+
 function assertAllFinite(value, path = 'snapshot') {
   if (typeof value === 'number') {
     if (path.endsWith('.maxMs')) return; // the open-ended >15m bin is Infinity by design

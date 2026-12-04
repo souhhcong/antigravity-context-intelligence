@@ -2844,18 +2844,11 @@ function learningEntry(key, snap, id = '') {
   };
 }
 
-function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapshot) {
-  const activeEntry = learningEntry(activeKey, activeSnapshot);
-  const activeObservations = activeEntry.observations;
-  const activeSurvivalEvents = activeEntry.survivalEvents;
-  const activeCompactions = activeEntry.compactionCount;
-  setLruCache(ttlObsCache, activePath, activeEntry);
-
-  const nowMs = Date.now();
+/** The cached list of recent transcripts cross-session learning reads, rescanned when stale. */
+function crossSessionScan(dirs, nowMs = Date.now()) {
   const dirKey = dirs.join('\0');
   let scanEntry = crossSessionScanCache.get(dirKey);
 
-  let currentBrainSigs = null;
   if (scanEntry && nowMs - scanEntry.scannedAtMs < CROSS_SESSION_SCAN_TTL_MS) {
     const sigParts = [];
     for (const d of dirs) {
@@ -2866,8 +2859,7 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
         // Ignore missing brain directory.
       }
     }
-    currentBrainSigs = sigParts.join('|');
-    if (currentBrainSigs !== scanEntry.brainSig) {
+    if (sigParts.join('|') !== scanEntry.brainSig) {
       scanEntry = null;
     }
   } else {
@@ -2883,6 +2875,72 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
     };
     setLruCache(crossSessionScanCache, dirKey, scanEntry);
   }
+  return scanEntry;
+}
+
+/** A sibling transcript's learning entry when it is already known, else null (it needs a parse). */
+function cachedSiblingEntry(file) {
+  const fileKey = `v${PARSER_VERSION}:${file.ino}:${file.size}:${file.mtimeMs}`;
+  const obsEntry = ttlObsCache.get(file.path);
+  if (obsEntry && obsEntry.key === fileKey) {
+    ttlObsCache.delete(file.path);
+    ttlObsCache.set(file.path, obsEntry);
+    return obsEntry;
+  }
+  const snapCached = snapshotCache.get(file.path);
+  if (snapCached && snapCached.key === fileKey) {
+    const entry = learningEntry(fileKey, snapCached.snapshot, file.id);
+    setLruCache(ttlObsCache, file.path, entry);
+    return entry;
+  }
+  return null;
+}
+
+/** Read and parse a sibling transcript for its learning entry (the slow path). */
+function parseSiblingEntry(file) {
+  const fileKey = `v${PARSER_VERSION}:${file.ino}:${file.size}:${file.mtimeMs}`;
+  let entry;
+  try {
+    const text = readFileSync(file.path, 'utf-8');
+    parserStats.siblingParses += 1;
+    entry = learningEntry(fileKey, parseTranscript(text, file.size, file.mtimeMs), file.id);
+  } catch {
+    entry = learningEntry(fileKey, null, file.id);
+  }
+  setLruCache(ttlObsCache, file.path, entry);
+  return entry;
+}
+
+/**
+ * Parse sibling transcripts cross-session learning has not seen yet, stopping
+ * once `deadline` (a `performance.now()` value) passes, after at least
+ * `minParses` of them. Returns how many are still waiting.
+ */
+function warmSiblingLearning(dirs, activePath, { deadline = Infinity, minParses = 0 } = {}) {
+  const scanEntry = crossSessionScan(dirs);
+  let pending = 0;
+  let parsed = 0;
+  for (const file of scanEntry.files) {
+    if (file.path === activePath || cachedSiblingEntry(file)) continue;
+    if (parsed < minParses || performance.now() < deadline) {
+      parseSiblingEntry(file);
+      parsed += 1;
+    } else {
+      pending += 1;
+    }
+  }
+  return pending;
+}
+
+function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapshot, { parseMissing = true } = {}) {
+  const activeEntry = learningEntry(activeKey, activeSnapshot);
+  const activeObservations = activeEntry.observations;
+  const activeSurvivalEvents = activeEntry.survivalEvents;
+  const activeCompactions = activeEntry.compactionCount;
+  setLruCache(ttlObsCache, activePath, activeEntry);
+
+  const nowMs = Date.now();
+  const scanEntry = crossSessionScan(dirs, nowMs);
 
   const obsByModel = new Map();
   const survByModel = new Map();
@@ -2907,26 +2965,9 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
 
   for (const file of scanEntry.files) {
     if (file.path === activePath) continue;
-    const fileKey = `v${PARSER_VERSION}:${file.ino}:${file.size}:${file.mtimeMs}`;
-    let obsEntry = ttlObsCache.get(file.path);
-    if (!obsEntry || obsEntry.key !== fileKey) {
-      const snapCached = snapshotCache.get(file.path);
-      if (snapCached && snapCached.key === fileKey) {
-        obsEntry = learningEntry(fileKey, snapCached.snapshot, file.id);
-      } else {
-        try {
-          const text = readFileSync(file.path, 'utf-8');
-          parserStats.siblingParses += 1;
-          obsEntry = learningEntry(fileKey, parseTranscript(text, file.size, file.mtimeMs), file.id);
-        } catch {
-          obsEntry = learningEntry(fileKey, null, file.id);
-        }
-      }
-      setLruCache(ttlObsCache, file.path, obsEntry);
-    } else {
-      ttlObsCache.delete(file.path);
-      ttlObsCache.set(file.path, obsEntry);
-    }
+    // Budgeted callers warm siblings separately; one not parsed yet is left out for now.
+    const obsEntry = cachedSiblingEntry(file) || (parseMissing ? parseSiblingEntry(file) : null);
+    if (!obsEntry) continue;
     pushGrouped(obsByModel, obsEntry.observations);
     pushGrouped(survByModel, obsEntry.survivalEvents);
     totalCompactions += obsEntry.compactionCount || 0;
@@ -2949,9 +2990,11 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
   };
 }
 
-function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs) {
+function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs, { parseMissing = true } = {}) {
   const { ttlObservations, survivalEvents, compactionCount, compactionLearning, ...publicSnap } = snapshot;
-  const { profileForKey, survivalForKey, compactionParams } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot);
+  const { profileForKey, survivalForKey, compactionParams } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot, {
+    parseMissing,
+  });
   const ownPlan = publicSnap.compactionPlan || {};
   const compactionPlan = {
     ...planCompaction(compactionParams, { task: ownPlan.taskProfile?.kind || 'mixed' }),
@@ -3109,8 +3152,15 @@ function pricingSignature(pricing) {
  *
  * `pricing`: $/MTok overrides (see `normalizePricingOverrides`); defaults to
  * `loadPricingOverrides()`.
+ *
+ * `siblingBudgetMs`: how long one call may spend parsing other recent
+ * transcripts for cross-session learning (TTL, survival, compaction priors).
+ * By default every sibling is parsed before returning. With a budget, the
+ * active session is served at once and siblings are learned a batch per call;
+ * `learningPending` counts the ones still waiting, and the etag changes as
+ * they land so a polling client picks up the refined numbers.
  */
-export function readContextSnapshot(conversationId, { etag = '', appDataDirs, pricing } = {}) {
+export function readContextSnapshot(conversationId, { etag = '', appDataDirs, pricing, siblingBudgetMs = Infinity } = {}) {
   const dirs = appDataDirs || findAppDataDirs();
   const found = findTranscriptFile(conversationId, dirs);
   if (!found) {
@@ -3120,6 +3170,17 @@ export function readContextSnapshot(conversationId, { etag = '', appDataDirs, pr
 
   const { path, stat } = found;
   const key = `v${PARSER_VERSION}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  const budgeted = Number.isFinite(siblingBudgetMs);
+  // A call that just parsed the active transcript returns without touching
+  // siblings once over budget; otherwise it learns at least one, so polling
+  // always makes progress.
+  const warm = (parsedActive) =>
+    budgeted
+      ? warmSiblingLearning(dirs, path, {
+          deadline: performance.now() + Math.max(0, siblingBudgetMs),
+          minParses: parsedActive ? 0 : 1,
+        })
+      : 0;
   const cached = snapshotCache.get(path);
   let snapshot;
   if (cached && cached.key === key) {
@@ -3127,30 +3188,38 @@ export function readContextSnapshot(conversationId, { etag = '', appDataDirs, pr
     snapshotCache.set(path, cached);
     snapshot = cached.snapshot;
   }
-  const fullEtag = (snap) => {
-    const extra = [pricingSignature(prices), snap?.subagentLinks?.length ? subagentSignature(snap.subagentLinks, dirs) : '']
+  const fullEtag = (snap, pending) => {
+    const extra = [
+      pricingSignature(prices),
+      snap?.subagentLinks?.length ? subagentSignature(snap.subagentLinks, dirs) : '',
+      pending > 0 ? `learn${pending}` : '',
+    ]
       .filter(Boolean)
       .join('|');
     return extra ? `${key}|${extra}` : key;
   };
-  if (snapshot && etag && etag === fullEtag(snapshot)) {
-    return { conversationId, unchanged: true, etag };
-  }
-
-  if (!snapshot) {
+  let pending;
+  if (snapshot) {
+    pending = warm(false);
+    if (etag && etag === fullEtag(snapshot, pending)) {
+      return { conversationId, unchanged: true, etag };
+    }
+  } else {
     snapshot = analyzeTranscriptSteps(readTranscriptSteps(path, stat), stat.size, stat.mtimeMs);
     setLruCache(snapshotCache, path, { key, snapshot });
+    pending = warm(true);
   }
-  const nextEtag = fullEtag(snapshot);
+  const nextEtag = fullEtag(snapshot, pending);
   if (etag && etag === nextEtag) {
     return { conversationId, unchanged: true, etag: nextEtag };
   }
 
-  const { subagentLinks, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs);
+  const { subagentLinks, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs, { parseMissing: !budgeted });
   const subagents = summarizeSubagents(subagentLinks, { appDataDirs: dirs, pricing: prices });
   return {
     conversationId,
     etag: nextEtag,
+    learningPending: pending,
     ...rest,
     cost: Object.keys(prices).length
       ? computeCostSummary(rest.turns, { overrides: prices, plannerModelName: rest.plannerModelName, usedPlanExecute: Boolean(rest.executorModelName) })
