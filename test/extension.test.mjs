@@ -215,7 +215,9 @@ test('one poll at pollIntervalMs feeds both the status bar and the webview', asy
   );
   process.env.HOME = home;
   process.env.USERPROFILE = home;
-  delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  // Isolate from /mnt/<drive>/Users/*/.gemini when running inside WSL, where the
+  // WSL workflow's Windows-side session would otherwise show up in quiet polls.
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(home, '.gemini', 'antigravity', 'sidecar_data', 'test');
 
   const { vscode, calls } = makeVscodeStub({ pollIntervalMs: 500 });
   Module._load = function load(request, ...rest) {
