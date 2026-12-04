@@ -117,6 +117,20 @@
           "minimum": 50,
           "maximum": 100,
           "description": "Context usage percentage at which the status bar item is highlighted (when status bar warnings are on)."
+        },
+        "antigravityContextMonitor.modelPricing": {
+          "type": "object",
+          "default": {},
+          "markdownDescription": "Override per-model prices (USD per million tokens) used for cost estimates. Keys match the model id or a fragment of it, e.g. `{ \"hydrogen\": { \"input\": 1.25, \"cachedInput\": 0.125, \"output\": 10 } }`. `cachedInput` defaults to 10% of `input`. Merged over `~/.gemini/context-monitor-pricing.json`.",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "input": { "type": "number", "minimum": 0 },
+              "cachedInput": { "type": "number", "minimum": 0 },
+              "output": { "type": "number", "minimum": 0 }
+            },
+            "required": ["input", "output"]
+          }
         }
       }
     }

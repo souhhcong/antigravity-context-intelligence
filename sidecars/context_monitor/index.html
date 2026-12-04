@@ -57,8 +57,18 @@
             <div id="seg-bar" class="seg-bar" role="img" aria-label="Context token distribution"></div>
             <div id="compact-marker" class="compact-marker hidden" title="Compact alert threshold"></div>
           </div>
+          <div id="compact-scale" class="compact-scale hidden" aria-hidden="true">
+            <div id="compact-band" class="compact-band hidden"></div>
+            <span id="compact-scale-label" class="compact-scale-label num"></span>
+          </div>
           <div id="burn-hint" class="burn-hint num hidden"></div>
-          <div id="waste-hint" class="waste-hint num hidden"></div>
+          <button type="button" id="waste-hint" class="waste-hint num hidden" aria-expanded="false" aria-controls="waste-list">
+            <span class="waste-text"></span>
+            <svg class="waste-chev" width="10" height="10" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <div id="waste-list" class="waste-list hidden"></div>
         </section>
 
         <section id="breakdown" class="breakdown" aria-label="Token breakdown"></section>
@@ -72,6 +82,7 @@
             <button id="compact-btn" type="button" class="limit-btn" aria-haspopup="menu" aria-expanded="false" title="Set compact alert threshold">Off</button>
             <div id="compact-menu" class="limit-menu hidden" role="menu" aria-label="Compact alert threshold">
               <button type="button" class="limit-opt" role="menuitemradio" data-compact="off">Off</button>
+              <button type="button" class="limit-opt" role="menuitemradio" data-compact="auto">Auto</button>
               <button type="button" class="limit-opt" role="menuitemradio" data-compact="128000">128K</button>
               <button type="button" class="limit-opt" role="menuitemradio" data-compact="150000">150K</button>
               <button type="button" class="limit-opt" role="menuitemradio" data-compact="200000">200K</button>
@@ -152,6 +163,32 @@
               <span class="kv-label">Cache drops</span>
               <span id="kv-drops" class="kv-val impact-bust num"></span>
             </div>
+            <div id="kv-cost-row" class="kv-row hidden">
+              <span class="kv-label">Est. cost</span>
+              <span id="kv-cost" class="kv-val num"></span>
+            </div>
+            <div id="kv-cache-saved-row" class="kv-row hidden">
+              <span class="kv-label">Cache savings</span>
+              <span id="kv-cache-saved" class="kv-val num"></span>
+            </div>
+            <div id="kv-delegation-row" class="kv-row hidden">
+              <span class="kv-label">Delegation</span>
+              <span id="kv-delegation" class="kv-val num"></span>
+            </div>
+          </div>
+        </section>
+
+        <section id="sec-subagents" class="collapsible collapsed hidden" data-section="subagents">
+          <button type="button" class="sec-toggle" aria-expanded="false" aria-controls="sec-subagents-body">
+            <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="sec-title">Subagents</span>
+            <span id="subagents-meta" class="sec-meta num"></span>
+          </button>
+          <div id="sec-subagents-body" class="sec-body">
+            <div id="subagents-list" class="waste-list sub-list"></div>
+            <div class="sub-note">Each runs in its own context; not counted in this window.</div>
           </div>
         </section>
       </div>
@@ -197,7 +234,9 @@
                 </defs>
                 <g id="chart-grid"></g>
                 <path id="chart-area" class="chart-area" d=""/>
+                <rect id="chart-compact-band" class="chart-compact-band hidden" x="0" y="0" width="0" height="0"/>
                 <line id="chart-compact-line" class="chart-compact-line hidden" x1="0" y1="0" x2="360" y2="0"/>
+                <text id="chart-compact-label" class="chart-compact-text hidden" x="0" y="0"></text>
                 <g id="chart-segments"></g>
                 <line id="chart-crosshair" class="chart-crosshair hidden" x1="0" y1="12" x2="0" y2="112"/>
                 <g id="chart-dots"></g>

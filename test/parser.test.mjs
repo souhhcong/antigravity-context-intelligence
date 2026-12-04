@@ -1418,7 +1418,10 @@ test('deadWeight counts an earlier full-file read superseded by a later one as d
   assert.equal(dw.staleTokens, 0);
   assert.equal(dw.duplicateTokens, 10_000);
   assert.equal(dw.totalTokens, 10_000);
-  assert.deepEqual(dw.topItems, [{ label: 'app.js', reason: 'duplicate', tokens: 10_000, count: 1 }]);
+  // Read lands in T2's context; the re-read that supersedes it lands in T3.
+  assert.deepEqual(dw.topItems, [
+    { label: 'app.js', detail: '/src/app.js', reason: 'duplicate', tokens: 10_000, count: 1, turns: [2], supersededTurn: 3 },
+  ]);
 });
 
 test('deadWeight only flags a line-range read when a later read fully covers it', () => {
@@ -1455,13 +1458,23 @@ test('deadWeight marks reads followed by an edit of the same normalized path as 
   assert.equal(dw.staleCount, 1);
   assert.equal(dw.staleTokens, 10_000);
   assert.equal(dw.duplicateTokens, 0);
-  assert.deepEqual(dw.topItems[0], { label: 'parser.mjs', reason: 'stale', tokens: 10_000, count: 1 });
+  assert.deepEqual(dw.topItems[0], {
+    label: 'parser.mjs',
+    detail: 'C:\\Repo\\Src\\parser.mjs',
+    reason: 'stale',
+    tokens: 10_000,
+    count: 1,
+    turns: [2],
+    supersededTurn: 3,
+  });
 });
 
 test('deadWeight treats edits in the latest turn as making earlier reads stale', () => {
   const dw = deadWeightTranscript([[read('/src/app.js')], [edit('/src/app.js', 'write_file')]]).deadWeight;
   assert.equal(dw.staleCount, 1);
   assert.equal(dw.staleTokens, 10_000);
+  assert.deepEqual(dw.topItems[0].turns, [2]);
+  assert.equal(dw.topItems[0].supersededTurn, null, 'edited after the latest turn');
 });
 
 test('deadWeight never double-counts a read that is both duplicated and later edited', () => {
@@ -1477,6 +1490,10 @@ test('deadWeight never double-counts a read that is both duplicated and later ed
   assert.equal(dw.staleTokens, 10_000);
   assert.equal(dw.totalTokens, 20_000);
   assert.equal(dw.topItems.length, 2);
+  const dup = dw.topItems.find((i) => i.reason === 'duplicate');
+  const stale = dw.topItems.find((i) => i.reason === 'stale');
+  assert.deepEqual([dup.turns, dup.supersededTurn], [[2], 3]);
+  assert.deepEqual([stale.turns, stale.supersededTurn], [[3], 4]);
 });
 
 test('deadWeight resets after a compaction checkpoint', () => {

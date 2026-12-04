@@ -729,7 +729,7 @@ test('Overview shows a quiet reclaimable hint with the top offenders in its tool
   const el = app.$('waste-hint');
   assert.equal(el.classList.contains('hidden'), false);
   assert.equal(el.textContent, '~24.3K reclaimable · 4 stale, 2 duplicate reads');
-  assert.match(el.title, /app\.js \(stale ×2, ~9\.2K\), parser\.mjs \(duplicate, ~6\.1K\)$/);
+  assert.match(el.title, /app\.js \(stale ×2, ~9\.2K\), parser\.mjs \(duplicate, ~6\.1K\)\. Click for details$/);
 
   // Exactly 1K is shown; one kind only reads naturally.
   const { wasteHintText } = app.hooks;
@@ -750,14 +750,17 @@ test('Overview shows a quiet reclaimable hint with the top offenders in its tool
 
 test('narrow sidebars: the reclaimable hint ellipsizes on one line instead of overflowing', () => {
   const css = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'styles.css'), 'utf-8');
-  const rule = css.match(/\n\.waste-hint\s*\{([^}]*)\}/);
-  assert.ok(rule, '.waste-hint rule exists');
-  for (const decl of ['white-space: nowrap', 'overflow: hidden', 'text-overflow: ellipsis', 'min-width: 0', 'max-width: 100%']) {
-    assert.ok(rule[1].includes(decl), `.waste-hint has ${decl}`);
+  const rule = (sel) => css.match(new RegExp(`\\n${sel.replace('.', '\\.')}\\s*\\{([^}]*)\\}`))?.[1] || '';
+  for (const decl of ['min-width: 0', 'max-width: 100%']) assert.ok(rule('.waste-hint').includes(decl), `.waste-hint has ${decl}`);
+  for (const sel of ['.waste-text', '.waste-name', '.waste-where']) {
+    for (const decl of ['min-width: 0', 'white-space: nowrap', 'overflow: hidden', 'text-overflow: ellipsis']) {
+      assert.ok(rule(sel).includes(decl), `${sel} has ${decl}`);
+    }
   }
+  assert.ok(rule('.waste-row').includes('minmax(0, 1fr)'), 'file name column can shrink');
   const html = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'index.html'), 'utf-8');
   // Lives inside the usage card next to the burn hint, not as a separate banner.
-  assert.match(html, /id="burn-hint"[^\n]*\n\s*<div id="waste-hint" class="waste-hint num hidden"><\/div>/);
+  assert.match(html, /id="burn-hint"[^\n]*\n\s*<button type="button" id="waste-hint" class="waste-hint num hidden" aria-expanded="false" aria-controls="waste-list">/);
 });
 
 // ---- Shareable chart cards ---------------------------------------------------
@@ -1077,4 +1080,433 @@ test('section headers stay valid HTML: export buttons sit beside, not inside, th
   const css = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'styles.css'), 'utf-8');
   assert.match(css, /\.sec-head \.sec-meta \{[^}]*white-space: nowrap/);
   assert.match(css, /@media \(max-width: 280px\) \{[^@]*\.sec-export-msg \{[^}]*clip-path: inset\(50%\)/);
+});
+
+// ---- Reclaimable details -------------------------------------------------------
+
+const wasteItems = () =>
+  deadWeight({
+    topItems: [
+      { label: 'app.js', detail: '/repo/src/app.js', reason: 'stale', tokens: 9_200, count: 2, turns: [1, 2], supersededTurn: 3 },
+      { label: 'parser.mjs', detail: '/repo/src/parser.mjs', reason: 'duplicate', tokens: 6_100, count: 1, turns: [2], supersededTurn: 3 },
+      { label: 'old.css', detail: '/repo/old.css', reason: 'stale', tokens: 2_000, count: 1, turns: [99], supersededTurn: null },
+    ],
+  });
+
+test('clicking the reclaimable hint lists each file, its reason and where it was read', async () => {
+  const app = await bootApp({ snapshot: snap({ deadWeight: wasteItems() }) });
+  const hint = app.$('waste-hint');
+  const list = app.$('waste-list');
+  assert.equal(hint.tagName.toLowerCase(), 'button');
+  assert.equal(hint.getAttribute('aria-expanded'), 'false');
+  assert.ok(list.classList.contains('hidden'));
+
+  hint.click();
+  assert.equal(hint.getAttribute('aria-expanded'), 'true');
+  assert.equal(list.classList.contains('hidden'), false);
+  const rows = list.querySelectorAll('.waste-row');
+  assert.equal(rows.length, 3);
+  const cell = (row, cls) => row.querySelector(`.${cls}`).textContent;
+  assert.deepEqual(
+    rows.map((r) => [cell(r, 'waste-name'), cell(r, 'waste-tag'), cell(r, 'waste-tok'), cell(r, 'waste-where')]),
+    [
+      ['app.js', 'stale ×2', '9.2K', 'Read T1, T2 · edited T3'],
+      ['parser.mjs', 'duplicate', '6.1K', 'Read T2 · re-read T3'],
+      ['old.css', 'stale', '2.0K', 'Read T99 · edited just now'],
+    ],
+  );
+  assert.equal(rows[0].title, '/repo/src/app.js · Show T1 in History');
+  // A read whose turn is not in the snapshot has nowhere to jump: plain row, not a button.
+  assert.equal(rows[2].tagName.toLowerCase(), 'div');
+  assert.equal(rows[2].title, '/repo/old.css');
+
+  // Stays open across polls; a second click closes it.
+  app.setSnapshot(snap({ deadWeight: wasteItems() }));
+  await app.pollNow();
+  assert.equal(app.$('waste-list').querySelectorAll('.waste-row').length, 3);
+  hint.click();
+  assert.ok(list.classList.contains('hidden'));
+  assert.equal(hint.getAttribute('aria-expanded'), 'false');
+
+  // Long turn lists are shortened.
+  assert.equal(app.hooks.wasteWhereText({ reason: 'duplicate', turns: [1, 2, 3, 4, 5], supersededTurn: 9 }), 'Read T1, T2, T3 +2 · re-read T9');
+});
+
+test('a reclaimable file row opens History at the turn that read it', async () => {
+  const s = orchestratorSnap(6);
+  s.deadWeight = wasteItems();
+  s.deadWeight.topItems[0].turns = [4];
+  const app = await bootApp({ snapshot: s });
+  app.$('waste-hint').click();
+  // Orchestrator is isolated by default; T4 is an executor turn, so the filter is lifted.
+  app.$('waste-list').querySelector('.waste-row').click();
+  assert.equal(app.hooks.state.tab, 'history');
+  assert.equal(app.$('tab-history').classList.contains('hidden'), false);
+  assert.equal(app.hooks.state.hoverTurnIdx, 3);
+  assert.equal(app.hooks.state.chartModelFilter, null);
+  assert.equal(app.$('turn-detail-title').textContent, 'Turn 4 · Gemini 4 Hydrogen');
+});
+
+test('the reclaimable list hides with its hint', async () => {
+  const app = await bootApp({ snapshot: snap({ deadWeight: wasteItems() }) });
+  app.$('waste-hint').click();
+  app.setSnapshot(snap({ deadWeight: deadWeight({ totalTokens: 400 }) }));
+  await app.pollNow();
+  assert.ok(app.$('waste-hint').classList.contains('hidden'));
+  assert.ok(app.$('waste-list').classList.contains('hidden'));
+  assert.equal(app.$('waste-list').children.length, 0);
+});
+
+// ---- Compaction ROI, cache-break causes, cost, subagents --------------------
+
+test('hovering a compaction turn shows before → after and the re-read cost', async () => {
+  const compaction = {
+    beforeTokens: 412_000,
+    afterTokens: 18_000,
+    reReadFiles: 3,
+    reReadTokens: 19_000,
+    files: ['a.js', 'b.js', 'c.js'],
+    windowTurns: 10,
+    windowSize: 10,
+  };
+  const turns = [
+    turn(1, 100_000),
+    turn(2, 412_000),
+    turn(3, 18_000, { compacted: true, cacheEvent: 'compacted', deltaTokens: -394_000, cacheRate: 0, compaction }),
+  ];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  pointer(app.$('history-chart'), 'pointermove', 319);
+  assert.equal(app.hooks.state.hoverTurnIdx, 2);
+  assert.equal(app.$('turn-detail-cause').textContent, '3 files re-read (+19.0K)');
+  assert.equal(app.$('turn-detail-cause').classList.contains('hidden'), false);
+  assert.equal(app.$('turn-detail-secondary').textContent, '412.0K → 18.0K (−96%) · 0% cached');
+  assert.match(app.$('turn-detail-secondary').title, /a\.js, b\.js, c\.js/);
+
+  // While the window is still open it says so; no re-reads is reported plainly.
+  app.setSnapshot(snap({ turns: [turns[0], turns[1], { ...turns[2], compaction: { ...compaction, reReadFiles: 0, reReadTokens: 0, files: [], windowTurns: 4 } }] }));
+  await app.pollNow();
+  pointer(app.$('history-chart'), 'pointermove', 319);
+  assert.equal(app.$('turn-detail-cause').textContent, 'no re-reads · 4/10 turns so far');
+});
+
+test('a pending checkpoint shows before → estimated after', async () => {
+  const turns = [
+    turn(1, 100_000),
+    turn(2, 180_000),
+    {
+      ...turn(3, 30_000),
+      modelName: '',
+      model: '',
+      isCheckpoint: true,
+      compacted: true,
+      cacheEvent: 'compacted',
+      deltaTokens: -150_000,
+      outputTokens: 8_000,
+      compaction: { beforeTokens: 180_000, afterTokens: 30_000, reReadFiles: 0, reReadTokens: 0, files: [], windowTurns: 0, windowSize: 10, pending: true },
+    },
+  ];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  pointer(app.$('history-chart'), 'pointermove', 400);
+  assert.equal(app.$('turn-detail-secondary').textContent, '180.0K → ~30.0K (−83%) · summary 8.0K');
+});
+
+test('cache-break hover names the cause instead of a generic tag', async () => {
+  const cacheBreak = { kind: 'skill', label: 'Skill loaded: deploy/SKILL.md', detail: '/u/skills/deploy/SKILL.md', others: ['Harness re-prompt'], missedTokens: 20_000 };
+  const turns = [
+    turn(1, 10_000),
+    turn(2, 20_000, { deltaTokens: 10_000 }),
+    turn(3, 21_000, { cacheEvent: 'prefix_mutated', gapMs: 3_000, cacheRate: 0, missedCacheTokens: 20_000, cacheBreak }),
+  ];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  pointer(app.$('history-chart'), 'pointermove', 319);
+  assert.match(app.$('turn-detail-secondary').textContent, /Prefix mutated \(3s\): Skill loaded: deploy\/SKILL\.md$/);
+  assert.equal(
+    app.$('turn-detail-secondary').title,
+    'Skill loaded: deploy/SKILL.md: /u/skills/deploy/SKILL.md · Also: Harness re-prompt · 20.0K re-prefilled',
+  );
+
+  // A harness-driven reset is not a bust, but still explained.
+  const harness = { kind: 'system_message', label: 'Harness injection: plan-mode notice', detail: 'Plan mode is off', others: [], missedTokens: 20_000 };
+  app.setSnapshot(snap({ turns: [turns[0], turns[1], turn(3, 21_000, { cacheRate: 0, cacheBreak: harness })] }));
+  await app.pollNow();
+  pointer(app.$('history-chart'), 'pointermove', 319);
+  assert.match(app.$('turn-detail-secondary').textContent, /Cache reset: Harness injection: plan-mode notice$/);
+});
+
+test('cache drops tooltip breaks prefix mutations down by cause', async () => {
+  const s = snap();
+  s.cache.busts = { ttlExpired: 1, prefixMutated: 3, wastedTokens: 60_000, causes: { unknown: 1, skill: 2 } };
+  const app = await bootApp({ snapshot: s });
+  assert.equal(
+    app.$('kv-drops').title,
+    '1 TTL expired, 3 prefix mutated (2 skill loaded, 1 no visible cause) · 60.0K tokens re-prefilled',
+  );
+});
+
+function costSummary(extra = {}) {
+  return {
+    currency: 'USD',
+    total: 32.52,
+    saved: 110.59,
+    lost: 4.56,
+    estimated: true,
+    models: [
+      { modelName: 'Orchestrator', turns: 40, cost: 22.19, pricing: { input: 4, cachedInput: 0.4, output: 20, source: 'default', estimated: true } },
+      { modelName: 'Gemini 4 Hydrogen', turns: 172, cost: 10.33, pricing: { input: 1.25, cachedInput: 0.125, output: 10, source: 'override', estimated: false } },
+    ],
+    delegation: {
+      orchestrator: 'Orchestrator',
+      executors: ['Gemini 4 Hydrogen'],
+      orchestratorCost: 22.19,
+      executorCost: 10.33,
+      executorTurns: 172,
+      executorAtOrchestratorCost: 31.18,
+      saved: 20.85,
+    },
+    ...extra,
+  };
+}
+
+test('the cache section shows estimated cost, cache savings and the delegation split', async () => {
+  const app = await bootApp({ snapshot: snap({ cost: costSummary() }) });
+  assert.equal(app.$('kv-cost-row').classList.contains('hidden'), false);
+  assert.equal(app.$('kv-cost').textContent, '≈$32.5');
+  assert.match(app.$('kv-cost').title, /^Orchestrator: \$22\.2 over 40 turns \(\$4 in \/ \$0\.4 cached \/ \$20 out per MTok, estimated\)/);
+  assert.match(app.$('kv-cost').title, /Gemini 4 Hydrogen: \$10\.3 over 172 turns \(\$1\.25 in \/ \$0\.125 cached \/ \$10 out per MTok, override\)/);
+  assert.match(app.$('kv-cost').title, /context-monitor-pricing\.json/);
+  assert.equal(app.$('kv-cache-saved').textContent, '≈$111 saved · $4.56 lost');
+  assert.equal(app.$('kv-delegation').textContent, '≈$20.9 saved');
+  assert.equal(
+    app.$('kv-delegation').title,
+    'Gemini 4 Hydrogen ran 172 turns for $10.3; on Orchestrator the same tokens would cost $31.2. Orchestrator itself: $22.2',
+  );
+
+  // Exact prices, no cache activity, no hand-off.
+  app.setSnapshot(
+    snap({ cost: costSummary({ estimated: false, saved: 0, lost: 0, delegation: null, total: 0.004, models: [costSummary().models[1]] }) }),
+  );
+  await app.pollNow();
+  assert.equal(app.$('kv-cost').textContent, '<$0.01');
+  assert.ok(app.$('kv-cache-saved-row').classList.contains('hidden'));
+  assert.ok(app.$('kv-delegation-row').classList.contains('hidden'));
+
+  app.setSnapshot(snap());
+  await app.pollNow();
+  assert.ok(app.$('kv-cost-row').classList.contains('hidden'));
+});
+
+function subagentRollup() {
+  return {
+    count: 2,
+    found: 1,
+    turns: 56,
+    inputTokens: 3_265_562,
+    cachedTokens: 2_878_608,
+    outputTokens: 49_801,
+    totalTokens: 3_315_363,
+    cacheRate: 0.8815,
+    cost: 1.34,
+    costEstimated: true,
+    items: [
+      { id: 'bbbbbbbb-1111-2222-3333-444444444444', role: 'Smoke Tester', type: 'browser', turn: 2, found: true, modelName: 'Gemini 4 Hydrogen', turns: 56, inputTokens: 3_265_562, cachedTokens: 2_878_608, outputTokens: 49_801, cacheRate: 0.8815, cost: 1.34, costEstimated: true },
+      { id: 'cccccccc-1111-2222-3333-444444444444', role: '', type: 'research', turn: 99, found: false, modelName: '', turns: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheRate: 0, cost: 0 },
+    ],
+  };
+}
+
+test('subagents roll up in a collapsed section that lists each child and opens its spawning turn', async () => {
+  const s = orchestratorSnap(6);
+  s.subagents = subagentRollup();
+  const app = await bootApp({ snapshot: s });
+  const sec = app.$('sec-subagents');
+  assert.equal(sec.classList.contains('hidden'), false);
+  assert.ok(sec.classList.contains('collapsed'), 'collapsed by default');
+  assert.equal(app.$('subagents-meta').textContent, '2 · 3.3M tok · 88% cached · ≈$1.34');
+
+  const rows = app.$('subagents-list').querySelectorAll('.waste-row');
+  const cell = (row, cls) => row.querySelector(`.${cls}`).textContent;
+  assert.deepEqual(
+    rows.map((r) => [cell(r, 'waste-name'), cell(r, 'waste-tag'), cell(r, 'waste-tok'), cell(r, 'waste-where')]),
+    [
+      ['Smoke Tester', 'browser · Gemini 4 Hydrogen', '3.3M', '56 turns · 88% cached · ≈$1.34 · spawned T2'],
+      ['research', 'research', '—', 'Transcript not found'],
+    ],
+  );
+  // The parent's context bar is unaffected.
+  assert.equal(app.$('used-tokens').textContent, '60.0K');
+
+  assert.equal(rows[1].tagName.toLowerCase(), 'div');
+  rows[0].click();
+  assert.equal(app.hooks.state.tab, 'history');
+  assert.equal(app.hooks.state.hoverTurnIdx, 1);
+
+  app.setSnapshot(orchestratorSnap(6));
+  await app.pollNow();
+  assert.ok(app.$('sec-subagents').classList.contains('hidden'));
+});
+
+// ---- Optimal compaction (Auto alert) ----------------------------------------
+
+function planFixture(over = {}) {
+  return {
+    target: 243_000,
+    optimum: 243_000,
+    floor: 113_000,
+    lo: 184_000,
+    hi: 351_000,
+    clamped: false,
+    floorAboveCap: false,
+    task: 'mixed',
+    costRatio: 1,
+    params: { S: 30_000, D: 1_500, SUMM: 3_000, P: 55, measuredP: 20, source: 'learned', compactions: 4, measuredCompactions: 4, sessions: 3 },
+    coverage: { atTarget: 0.82, medianDistance: 60_000, samples: 120 },
+    taskProfile: { kind: 'mixed', label: 'Mixed', calls: 30 },
+    readAmplification: 240,
+    ...over,
+  };
+}
+
+function autoSnap(ctx, { plan = planFixture(), ...rest } = {}) {
+  return snap({ turns: [turn(1, ctx - 20_000), turn(2, ctx - 10_000), turn(3, ctx)], compactionPlan: plan, ...rest });
+}
+
+test('Auto compact alert uses the learned plan: label, band and explanatory tooltip', async () => {
+  const app = await bootApp({ snapshot: autoSnap(100_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.match(app.$('compact-btn').textContent, /^Auto · 243/);
+  const opt = app.$('compact-menu').querySelector('[data-compact="auto"]');
+  assert.match(opt.textContent, /^Auto \(Learned ~243/);
+  assert.match(opt.title, /near-optimal band 184.*351/);
+  assert.match(opt.title, /Learned from 4 compactions across 3 sessions/);
+  assert.match(opt.title, /Keeps 82% of repeat file touches/);
+
+  const band = app.$('compact-band');
+  assert.equal(band.classList.contains('hidden'), false);
+  assert.equal(band.style.left, '18.40%');
+  assert.equal(band.style.width, '16.70%');
+  assert.equal(app.$('compact-marker').style.left, '24.30%');
+  assert.equal(app.$('compact-status').classList.contains('hidden'), true);
+
+  // Before anything is learned the option says it is an estimate.
+  const est = await bootApp({
+    snapshot: autoSnap(100_000, { plan: planFixture({ params: { ...planFixture().params, source: 'prior' } }) }),
+    storage: { 'agy-ctx-compact-at': 'auto' },
+  });
+  assert.match(est.$('compact-menu').querySelector('[data-compact="auto"]').textContent, /^Auto \(Est\. ~243/);
+  assert.match(est.$('compact-btn').title, /No compactions observed yet: using priors/);
+});
+
+test('Auto alert is clamped to 85% of the window and reports Compact ready past the target', async () => {
+  const small = autoSnap(150_000, { modelContextLimit: 200_000 });
+  const app = await bootApp({ snapshot: small, storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.equal(app.hooks.state.compactSetting, 'auto');
+  assert.match(app.$('compact-btn').title, /Capped at 85% of the window: 170\.0K \(within 10% of that from 1[0-6]\d\.0K\)/);
+  // The explanatory band is the unclamped one; the bar's band sits below the cap and is never empty.
+  assert.match(app.$('compact-btn').title, /near-optimal band 184\.0K–351\.0K/);
+  const band = app.$('compact-band');
+  assert.equal(band.classList.contains('hidden'), false);
+  assert.ok(parseFloat(band.style.width) > 0);
+
+  // Raising the window limit lifts the cap: the plan is not frozen at the model's default.
+  const wide = await bootApp({ snapshot: small, storage: { 'agy-ctx-compact-at': 'auto', 'agy-ctx-limit': '1000000' } });
+  assert.match(wide.$('compact-btn').textContent, /^Auto · 243/);
+  assert.doesNotMatch(wide.$('compact-btn').title, /Capped/);
+
+  const ready = await bootApp({ snapshot: autoSnap(250_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.equal(ready.$('compact-status').textContent, 'Compact ready');
+  assert.ok(ready.$('compact-status').classList.contains('reached'));
+});
+
+test('inside the band, a cold cache or heavy dead weight makes it a Good window', async () => {
+  const cold = await bootApp({
+    snapshot: autoSnap(200_000, { lastTurnMs: Date.now() - 2 * 60 * 60_000 }),
+    storage: { 'agy-ctx-compact-at': 'auto' },
+  });
+  const status = cold.$('compact-status');
+  assert.equal(status.textContent, 'Good window');
+  assert.ok(status.classList.contains('window'));
+  assert.match(status.title, /cache is already cold/);
+
+  const dead = await bootApp({
+    snapshot: autoSnap(200_000, { deadWeight: { totalTokens: 50_000, items: [] } }),
+    storage: { 'agy-ctx-compact-at': 'auto' },
+  });
+  assert.equal(dead.$('compact-status').textContent, 'Good window');
+  assert.match(dead.$('compact-status').title, /50\.0K of it is reclaimable/);
+
+  // Below the band, or with a warm cache and little dead weight: no nudge.
+  for (const s of [autoSnap(150_000, { lastTurnMs: Date.now() - 2 * 60 * 60_000 }), autoSnap(200_000)]) {
+    const a = await bootApp({ snapshot: s, storage: { 'agy-ctx-compact-at': 'auto' } });
+    assert.equal(a.$('compact-status').classList.contains('hidden'), true);
+  }
+});
+
+test('a manual alert below the learned floor warns that it compacts too early', async () => {
+  const floorAt = (ctx) => autoSnap(ctx, { plan: planFixture({ floor: 140_000 }) });
+  const app = await bootApp({ snapshot: floorAt(60_000), storage: { 'agy-ctx-compact-at': '128000' } });
+  assert.match(app.$('compact-btn').title, /^Below the learned floor \(~140\.0K\)/);
+  assert.equal(app.$('compact-band').classList.contains('hidden'), true);
+  // Visible, not just a tooltip.
+  assert.equal(app.$('compact-status').textContent, 'Too early');
+  assert.equal(app.$('compact-status').classList.contains('hidden'), false);
+  const above = await bootApp({ snapshot: floorAt(60_000), storage: { 'agy-ctx-compact-at': '150000' } });
+  assert.equal(above.$('compact-btn').title, 'Set compact alert threshold');
+  assert.equal(above.$('compact-status').classList.contains('hidden'), true);
+});
+
+test('subagents that start heavy or run long are flagged', async () => {
+  const s = orchestratorSnap(6);
+  const rollup = subagentRollup();
+  rollup.items[0] = { ...rollup.items[0], startContext: 180_000, heavyStart: true, longRun: true };
+  s.subagents = rollup;
+  const app = await bootApp({ snapshot: s });
+  const row = app.$('subagents-list').querySelectorAll('.waste-row')[0];
+  assert.ok(row.classList.contains('sub-heavy'));
+  assert.equal(row.querySelector('.waste-dot').dataset.reason, 'subagent-heavy');
+  assert.match(row.querySelector('.waste-where').textContent, /starts at 180\.0K · long run$/);
+  assert.match(row.title, /inherited a large context/);
+});
+
+test('Good window appears while idle as the cache goes cold, without a new transcript', async () => {
+  const app = await bootApp({ snapshot: autoSnap(200_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.equal(app.$('compact-status').classList.contains('hidden'), true);
+  app.hooks.state.snapshot.cache.lastTurnMs = Date.now() - 2 * 60 * 60_000;
+  app.tick();
+  assert.equal(app.$('compact-status').textContent, 'Good window');
+});
+
+test('variable LRU caches count as cold only when the TTL row says so', async () => {
+  const ttl = { regime: 'variable', source: 'learned', ttlMs: 10 * 60_000, sharpness: 2, sampleCount: 50 };
+  const at = (agoMs) => autoSnap(200_000, { lastTurnMs: Date.now() - agoMs, ttl });
+  // 12 minutes: ~41% warm, "expiring" in the TTL row, so not cold yet.
+  const expiring = await bootApp({ snapshot: at(12 * 60_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.equal(expiring.$('compact-status').classList.contains('hidden'), true);
+  // 20 minutes: ~20% warm → cold.
+  const cold = await bootApp({ snapshot: at(20 * 60_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.equal(cold.$('compact-status').textContent, 'Good window');
+});
+
+test('the compact marker and band are labelled on the usage bar and in Turn history', async () => {
+  const app = await bootApp({ snapshot: autoSnap(230_000), storage: { 'agy-ctx-compact-at': 'auto' }, search: historyQuery });
+  const label = app.$('compact-scale-label');
+  assert.equal(app.$('compact-scale').classList.contains('hidden'), false);
+  assert.equal(label.textContent, 'compact ~243K · best 184K–351K');
+  assert.equal(label.style.left, '24.30%');
+
+  const chartLabel = app.$('chart-compact-label');
+  assert.equal(chartLabel.classList.contains('hidden'), false);
+  assert.equal(chartLabel.textContent, 'compact 243K (best window shaded)');
+
+  // A fixed alert names just the threshold; Off removes the label row.
+  const fixed = await bootApp({ snapshot: autoSnap(230_000), storage: { 'agy-ctx-compact-at': '200000' }, search: historyQuery });
+  assert.equal(fixed.$('compact-scale-label').textContent, 'compact at 200K');
+  assert.equal(fixed.$('chart-compact-label').textContent, 'compact 200K');
+  const off = await bootApp({ snapshot: autoSnap(100_000) });
+  assert.equal(off.$('compact-scale').classList.contains('hidden'), true);
+  // The row keeps its own "Compact alert" caption, styled apart from the bar's label.
+  const caption = off.doc.querySelectorAll('.compact-row .compact-label')[0];
+  assert.equal(caption.textContent, 'Compact alert');
+  assert.equal(off.$('compact-btn').textContent, 'Off');
+  assert.equal(off.$('compact-scale-label').className.includes('compact-label'), false);
+  const css = readFileSync(join(repoDir, 'sidecars/context_monitor/styles.css'), 'utf8');
+  assert.equal((css.match(/^\.compact-label \{/gm) || []).length, 1, 'one .compact-label rule');
 });

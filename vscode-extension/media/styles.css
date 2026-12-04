@@ -220,16 +220,133 @@ html, body {
 }
 
 .waste-hint {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 3px;
   margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
   min-width: 0;
   max-width: 100%;
+  font: inherit;
   font-size: 11px;
   color: var(--cm-fg-muted);
   opacity: 0.85;
+  text-align: left;
+  cursor: pointer;
+}
+
+.waste-hint:hover,
+.waste-hint:focus-visible,
+.waste-hint[aria-expanded="true"] {
+  opacity: 1;
+  color: var(--cm-fg-2);
+}
+
+.waste-hint:focus-visible {
+  outline: 1px solid var(--cm-ring);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.waste-text {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  cursor: default;
+}
+
+.waste-chev {
+  flex: 0 0 auto;
+  transform: rotate(-90deg);
+  transition: transform 150ms ease;
+}
+
+.waste-hint[aria-expanded="true"] .waste-chev {
+  transform: none;
+}
+
+.waste-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 4px -4px 0;
+}
+
+.waste-row {
+  appearance: none;
+  display: grid;
+  grid-template-columns: 7px minmax(0, 1fr) auto auto;
+  column-gap: 6px;
+  row-gap: 1px;
+  align-items: center;
+  width: 100%;
+  padding: 3px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+}
+
+button.waste-row {
+  cursor: pointer;
+}
+
+button.waste-row:hover {
+  background: var(--cm-hover);
+}
+
+button.waste-row:focus-visible {
+  outline: 1px solid var(--cm-ring);
+  outline-offset: -1px;
+}
+
+.waste-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--c-ttl-warn);
+}
+
+.waste-dot[data-reason="duplicate"] {
+  background: var(--cm-fg-muted);
+}
+
+.waste-name {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--cm-fg-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.waste-tag {
+  font-size: 11px;
+  color: var(--cm-fg-muted);
+  white-space: nowrap;
+}
+
+.waste-tok {
+  min-width: 36px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--cm-fg);
+  text-align: right;
+}
+
+.waste-where {
+  grid-column: 2 / -1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--cm-fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .burn-hint.hidden + .waste-hint {
@@ -361,7 +478,8 @@ html, body {
   position: absolute;
   top: -2px;
   width: 2px;
-  height: 10px;
+  /* Runs past the bar into the label row below, tying the tick to its words. */
+  height: 15px;
   border-radius: 1px;
   background: var(--c-ttl-warn);
   transform: translateX(-50%);
@@ -1208,4 +1326,76 @@ html, body {
   .limit-menu {
     max-width: calc(100vw - 20px);
   }
+}
+
+/* Subagent rollup: reuses the reclaimable-list rows. */
+.sub-list {
+  margin-top: 0;
+}
+
+.waste-dot[data-reason="subagent"] {
+  background: var(--cm-fg-muted);
+}
+
+.waste-dot[data-reason="subagent-heavy"] {
+  background: var(--c-ttl-warn);
+}
+
+.waste-dot[data-reason="subagent-missing"] {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--cm-fg-muted);
+}
+
+.sub-note {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--cm-fg-muted);
+}
+
+/* Learned near-optimal compaction band (Auto compact alert). */
+/* Row under the usage bar: the near-optimal band and a label at the alert. */
+.compact-scale {
+  --c-compact-text: color-mix(in srgb, var(--c-ttl-warn) 60%, var(--cm-fg));
+  position: relative;
+  height: 17px;
+  margin-top: 3px;
+}
+
+.compact-band {
+  position: absolute;
+  top: 0;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--c-ttl-warn) 45%, transparent);
+}
+
+.compact-scale-label {
+  position: absolute;
+  top: 4px;
+  font-size: 11px;
+  line-height: 13px;
+  /* Amber pulled toward the text colour: plain amber is ~3:1 on the light background. */
+  color: var(--c-compact-text);
+  white-space: nowrap;
+}
+
+.chart-compact-text {
+  --c-compact-text: color-mix(in srgb, var(--c-ttl-warn) 60%, var(--cm-fg));
+  fill: var(--c-compact-text);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  /* Halo so the words stay readable where the curve crosses them. */
+  paint-order: stroke;
+  stroke: var(--cm-bg);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+
+.chart-compact-band {
+  fill: var(--c-ttl-warn);
+  opacity: 0.1;
+}
+
+.compact-status.window {
+  color: var(--c-ttl-warn);
 }

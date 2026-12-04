@@ -459,3 +459,34 @@ test('webview saveExport messages round-trip through the save dialog', async (t)
   await onMessage({ type: 'saveExport', reqId: 8, ...pngReq({ filename: 'x.exe' }) });
   assert.deepEqual(posted.at(-1), { type: 'saveExportResult', reqId: 8, result: { error: 'Invalid filename' } });
 });
+
+test('status bar Auto compact alert follows the learned plan, capped at 85% of the window', () => {
+  const plan = { target: 300_000, optimum: 300_000, floor: 140_000, lo: 228_000, hi: 434_000 };
+  const s = { ...snap(), compactionPlan: plan };
+  const auto = view(s, {}, { uiSettings: { 'agy-ctx-compact-at': 'auto' } });
+  assert.match(auto.tooltip, /Compact alert: 300\.0K \(Auto · band 228\.0K–434\.0K\)/);
+
+  // Capped: the band shown is the clamped one, so the target never sits outside it.
+  const params = { S: 30_000, D: 2_000, SUMM: 3_000, P: 58 };
+  const capped = view({ ...s, compactionPlan: { ...plan, floor: 146_000, params } }, {}, { uiSettings: { 'agy-ctx-limit': '200000', 'agy-ctx-compact-at': 'auto' } });
+  const m = capped.tooltip.match(/Compact alert: 170\.0K \(Auto · band (\d+\.\dK)–170\.0K\)/);
+  assert.ok(m, capped.tooltip);
+  assert.ok(parseFloat(m[1]) > 146 && parseFloat(m[1]) < 170, m[1]);
+
+  // No plan yet → no alert.
+  assert.doesNotMatch(view(snap(), {}, { uiSettings: { 'agy-ctx-compact-at': 'auto' } }).tooltip, /Compact alert/);
+});
+
+test('the extension\'s clampCompactionPlan matches the parser\'s', async () => {
+  const { clampCompactionPlan: parserClamp, planCompaction } = await import('../sidecars/context_monitor/parser.mjs');
+  const { clampCompactionPlan } = ext;
+  const plan = planCompaction({ S: 30_000, D: 2_000, SUMM: 3_000, P: 58 });
+  for (const limit of [0, 128_000, 150_000, 200_000, 360_000, 1_000_000]) {
+    assert.deepEqual(clampCompactionPlan(plan, limit), parserClamp(plan, limit), String(limit));
+  }
+  const edge = planCompaction({ S: 30_000, D: 1_496, SUMM: 3_000, P: 55 });
+  const bare = { target: 243_000, lo: 184_000, hi: 351_000, floor: 113_000 };
+  for (const [p, limit] of [[edge, 132_000], [bare, 200_000]]) {
+    assert.deepEqual(clampCompactionPlan(p, limit), parserClamp(p, limit));
+  }
+});

@@ -1,0 +1,410 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  COMPACTION_ROI_WINDOW,
+  attributeCacheBreak,
+  clearParserCaches,
+  computeCostSummary,
+  describeSystemMessage,
+  findSubagentLinks,
+  loadPricingOverrides,
+  normalizePricingOverrides,
+  parseTranscript,
+  readContextSnapshot,
+  resolveModelPricing,
+} from '../sidecars/context_monitor/parser.mjs';
+
+// Compaction ROI, cache-break attribution, cost and subagent rollups.
+
+const T0 = Date.parse('2026-12-04T10:00:00Z');
+const at = (sec) => new Date(T0 + sec * 1000).toISOString();
+const jsonl = (lines) => lines.map((l) => JSON.stringify(l)).join('\n') + '\n';
+
+function planner(idx, sec, ctx, extra = {}) {
+  return {
+    step_index: idx,
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    created_at: at(sec),
+    model: 'gemini-4-hydrogen-high',
+    input_tokens: 1_000,
+    cache_read_tokens: ctx - 1_000,
+    output_tokens: 100,
+    ...extra,
+  };
+}
+
+const view = (path) => ({ name: 'view_file', args: { AbsolutePath: path } });
+const editCall = (path) => ({ name: 'replace_file_content', args: { TargetFile: path, ReplacementContent: 'y' } });
+const result = (idx, chars = 32_000) => ({ step_index: idx, type: 'GENERIC', status: 'DONE', content: 'x'.repeat(chars) });
+
+/**
+ * A session that reads a.js and b.js, compacts with a CHECKPOINT, then:
+ * T3 re-reads a.js, T4 reads c.js and a.js again, T5 edits b.js, T6 reads b.js.
+ */
+function compactionSession({ pendingAtEnd = false } = {}) {
+  const lines = [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' }];
+  let i = 1;
+  const turn = (sec, ctx, calls = []) => {
+    lines.push(planner(i++, sec, ctx, { tool_calls: calls }));
+    for (let k = 0; k < calls.length; k++) lines.push(result(i++, calls[k].name === 'view_file' ? 32_000 : 10));
+  };
+  turn(0, 20_000, [view('/repo/a.js'), view('/repo/b.js')]);
+  turn(10, 40_100, []);
+  lines.push({ step_index: i++, type: 'CHECKPOINT', status: 'DONE', output_tokens: 3_000 });
+  if (pendingAtEnd) return parseTranscript(jsonl(lines));
+  turn(20, 12_000, [view('/repo/a.js')]);
+  turn(30, 22_000, [view('/repo/c.js'), view('/repo\\a.js')]);
+  turn(40, 42_000, [editCall('/repo/b.js')]);
+  turn(50, 42_100, [view('/repo/b.js')]);
+  turn(60, 52_000, []);
+  return parseTranscript(jsonl(lines));
+}
+
+test('compaction ROI: before → after and files re-read within the window after a CHECKPOINT', () => {
+  const res = compactionSession();
+  const comp = res.turns[2];
+  assert.equal(comp.compacted, true);
+  assert.ok(comp.compaction, 'first turn after the checkpoint carries the ROI');
+  const c = comp.compaction;
+  assert.equal(c.beforeTokens, 40_100);
+  assert.equal(c.afterTokens, 12_000);
+  assert.equal(c.filesBefore, 2);
+  // a.js re-read twice (one file, both reads' tokens); c.js is new; b.js was edited first.
+  assert.equal(c.reReadFiles, 1);
+  assert.deepEqual(c.files, ['a.js']);
+  assert.ok(c.reReadTokens >= 15_000 && c.reReadTokens <= 21_000, `re-read tokens ${c.reReadTokens}`);
+  assert.equal(c.windowSize, COMPACTION_ROI_WINDOW);
+  assert.equal(c.windowTurns, 4);
+  // Only the compaction turn carries it.
+  assert.equal(res.turns.filter((t) => t.compaction).length, 1);
+});
+
+test('compaction ROI: a CHECKPOINT not yet followed by a turn reports before → estimated after', () => {
+  const res = compactionSession({ pendingAtEnd: true });
+  const last = res.turns[res.turns.length - 1];
+  assert.equal(last.isCheckpoint, true);
+  assert.equal(last.compaction.pending, true);
+  assert.equal(last.compaction.beforeTokens, 40_100);
+  assert.equal(last.compaction.afterTokens, last.contextTokens);
+});
+
+test('compaction ROI: a same-model context drop counts reads since the last compaction', () => {
+  const lines = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' },
+    planner(1, 0, 90_000, { tool_calls: [view('/r/x.py')] }),
+    result(2),
+    planner(3, 10, 100_000),
+    planner(4, 20, 15_000, { tool_calls: [view('/r/x.py')] }),
+    result(5),
+    planner(6, 30, 25_000),
+  ];
+  const res = parseTranscript(jsonl(lines));
+  const c = res.turns[2].compaction;
+  assert.equal(res.turns[2].compacted, true);
+  assert.equal(c.beforeTokens, 100_000);
+  assert.equal(c.afterTokens, 15_000);
+  assert.equal(c.reReadFiles, 1);
+  assert.equal(c.windowTurns, 1);
+});
+
+test('describeSystemMessage names the harness injections Antigravity sends', () => {
+  const wrap = (inner) =>
+    `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n${inner}\n</SYSTEM_MESSAGE>`;
+  assert.equal(describeSystemMessage(wrap('Reminder: work efficiently. In this turn…')), 'efficiency reminder');
+  assert.equal(describeSystemMessage(wrap('Plan mode is off: this turn runs on the execution model.')), 'plan-mode notice');
+  assert.equal(
+    describeSystemMessage(wrap('[Message] timestamp=2026-12-04T08:18:53Z sender=ed602918-af68-4889-abec-e74e4daa841c/task-545 priority=MESSAGE_PRIORITY_HIGH content=Task id "x"')),
+    'background task result',
+  );
+  assert.equal(
+    describeSystemMessage(wrap('[Message] timestamp=2026-12-04T08:18:53Z sender=ed602918-af68-4889-abec-e74e4daa841c priority=MESSAGE_PRIORITY_HIGH content=COMPLETED')),
+    'subagent message',
+  );
+  assert.equal(
+    describeSystemMessage(wrap('[Message] timestamp=x sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks are done')),
+    'background-task notice',
+  );
+  assert.equal(describeSystemMessage(wrap('[BROWSER_HOST_FACTS subagent=abc]')), 'browser host facts');
+  assert.equal(describeSystemMessage('something else'), 'harness message');
+});
+
+test('attributeCacheBreak names the most concrete prefix-breaking event', () => {
+  const skill = attributeCacheBreak({ prevToolCalls: [view('/home/u/.gemini/skills/deploy/SKILL.md')] });
+  assert.equal(skill.kind, 'skill');
+  assert.equal(skill.label, 'Skill loaded: deploy/SKILL.md');
+
+  const tools = attributeCacheBreak({ prevToolCalls: [{ name: 'install_plugin' }, { name: 'call_mcp_tool' }] });
+  assert.equal(tools.kind, 'tools');
+  assert.match(tools.detail, /install_plugin/);
+  assert.doesNotMatch(tools.detail, /call_mcp_tool/);
+
+  const sys = attributeCacheBreak({
+    between: [{ type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\nReminder: work efficiently.\n</SYSTEM_MESSAGE>' }],
+  });
+  assert.equal(sys.kind, 'system_message');
+  assert.equal(sys.label, 'Harness injection: efficiency reminder');
+
+  const reprompt = attributeCacheBreak({
+    between: [{ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 9, content: "<USER_REQUEST>You did not call any tools. You should continue calling tools</USER_REQUEST>" }],
+    prevStepIndex: 8,
+  });
+  assert.equal(reprompt.kind, 'reprompt');
+
+  // A user message numbered before the previous turn: the history was rewound to it.
+  const rewind = attributeCacheBreak({
+    between: [{ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 79, content: 'try again' }],
+    prevStepIndex: 96,
+  });
+  assert.equal(rewind.kind, 'rewind');
+  assert.deepEqual(rewind.others, ['New user message']);
+
+  // Steps logged slightly out of order are not a rewind.
+  const reordered = attributeCacheBreak({ between: [{ type: 'GENERIC', step_index: 50 }], prevStepIndex: 53 });
+  assert.equal(reordered.kind, 'unknown');
+  assert.equal(reordered.label, 'No visible cause');
+});
+
+test('prefix_mutated turns carry their cause and busts count causes; harness resets are explained but not busts', () => {
+  const lines = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' },
+    planner(1, 0, 50_000, { tool_calls: [view('/u/.gemini/skills/review/SKILL.md')] }),
+    result(2, 400),
+    // 5s later the whole prefix is re-billed: the skill changed it.
+    planner(3, 5, 52_000, { input_tokens: 52_000, cache_read_tokens: 0 }),
+    planner(4, 10, 53_000),
+    { step_index: 5, type: 'SYSTEM_MESSAGE', created_at: at(14), content: '<SYSTEM_MESSAGE>\nPlan mode is off: run the plan\n</SYSTEM_MESSAGE>' },
+    planner(6, 15, 54_000, { input_tokens: 54_000, cache_read_tokens: 0 }),
+  ];
+  const res = parseTranscript(jsonl(lines));
+  assert.equal(res.turns[1].cacheEvent, 'prefix_mutated');
+  assert.equal(res.turns[1].cacheBreak.kind, 'skill');
+  assert.equal(res.turns[1].cacheBreak.missedTokens, 50_000);
+  assert.deepEqual(res.cache.busts.causes, { skill: 1 });
+  assert.equal(res.cache.busts.prefixMutated, 1);
+
+  assert.equal(res.turns[3].cacheEvent, null);
+  assert.equal(res.turns[3].cacheBreak.kind, 'system_message');
+  assert.equal(res.turns[3].cacheBreak.label, 'Harness injection: plan-mode notice');
+  assert.equal(res.turns[2].cacheBreak, undefined);
+});
+
+test('resolveModelPricing: list prices for Claude, estimates for internal models, overrides win', () => {
+  assert.deepEqual(resolveModelPricing('claude-opus-5-5-high'), { input: 4, cachedInput: 0.2, output: 20, source: 'default', estimated: false });
+  assert.deepEqual(resolveModelPricing('claude-sonnet-5-5'), { input: 2, cachedInput: 0.1, output: 10, source: 'default', estimated: false });
+  assert.equal(resolveModelPricing('claude-sonnet-5-medium').cachedInput, 0.2);
+  assert.equal(resolveModelPricing('claude-fable-5-2').input, 8);
+  assert.equal(resolveModelPricing('gemini-4-neon-high').estimated, true);
+  assert.equal(resolveModelPricing('gemini-4-hydrogen-high').input, 1.25);
+  assert.equal(resolveModelPricing('mystery-model').estimated, true);
+
+  const overrides = normalizePricingOverrides({
+    hydrogen: { input: 1, output: 4 },
+    'gemini-4-hydrogen': { input: 0.5, cachedInput: 0.05, output: 2 },
+    bad: { input: 'x', output: 1 },
+    neg: { input: -1, output: 1 },
+  });
+  assert.deepEqual(Object.keys(overrides).sort(), ['gemini-4-hydrogen', 'hydrogen']);
+  assert.equal(overrides.hydrogen.cachedInput, 0.1, 'cached defaults to 10% of input');
+  // The longest matching key wins.
+  assert.deepEqual(resolveModelPricing('gemini-4-hydrogen-high', overrides), {
+    input: 0.5,
+    cachedInput: 0.05,
+    output: 2,
+    source: 'override',
+    estimated: false,
+  });
+});
+
+test('computeCostSummary prices turns, cache savings, drops and the Orchestrator hand-off', () => {
+  const t = (model, modelName, newInputTokens, cacheReadTokens, outputTokens, extra = {}) => ({
+    model,
+    modelName,
+    newInputTokens,
+    cacheReadTokens,
+    outputTokens,
+    ...extra,
+  });
+  const turns = [
+    t('gemini-4-neon-high', 'Orchestrator', 1_000_000, 0, 100_000),
+    t('gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 2_000_000, 0),
+    t('gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0, { cacheEvent: 'ttl_expired', missedCacheTokens: 1_000_000 }),
+    { isCheckpoint: true, model: '', newInputTokens: 9e9 },
+  ];
+  const c = computeCostSummary(turns, { overrides: normalizePricingOverrides({ neon: { input: 4, cachedInput: 0.4, output: 20 }, hydrogen: { input: 1, cachedInput: 0.1, output: 10 } }) });
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+  // Orchestrator 1M×4 + 0.1M×20 = 6; Hydrogen 2M×1 + 2M×0.1 = 2.2
+  close(c.total, 8.2);
+  close(c.models.find((m) => m.modelName === 'Orchestrator').cost, 6);
+  close(c.saved, 2 * 0.9);
+  close(c.lost, 0.9);
+  assert.equal(c.estimated, false);
+  assert.equal(c.delegation.orchestrator, 'Orchestrator');
+  assert.deepEqual(c.delegation.executors, ['Gemini 4 Hydrogen']);
+  assert.equal(c.delegation.executorTurns, 2);
+  close(c.delegation.executorCost, 2.2);
+  // Same tokens on Orchestrator: 2M×4 + 2M×0.4 = 8.8
+  close(c.delegation.executorAtOrchestratorCost, 8.8);
+  close(c.delegation.saved, 6.6);
+
+  const single = computeCostSummary([turns[1]]);
+  assert.equal(single.delegation, null);
+
+  // A manual model switch is not delegation, even with a planner model named.
+  const switched = [
+    t('gemini-4-neon-high', 'Gemini 4 Neon', 1_000_000, 0, 0),
+    t('gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0),
+  ];
+  assert.equal(computeCostSummary(switched, { plannerModelName: 'Gemini 4 Neon' }).delegation, null);
+  assert.equal(computeCostSummary(switched, { plannerModelName: 'Gemini 4 Neon', usedPlanExecute: true }).delegation.orchestrator, 'Gemini 4 Neon');
+  assert.equal(single.estimated, true);
+});
+
+test('loadPricingOverrides reads the pricing file named by AGY_CTX_PRICING_FILE', () => {
+  clearParserCaches();
+  const dir = mkdtempSync(join(tmpdir(), 'agy-pricing-'));
+  try {
+    const file = join(dir, 'p.json');
+    writeFileSync(file, JSON.stringify({ hydrogen: { input: 3, output: 9 } }));
+    assert.deepEqual(loadPricingOverrides({ env: { AGY_CTX_PRICING_FILE: file } }), { hydrogen: { input: 3, cachedInput: 0.30000000000000004, output: 9 } });
+    assert.deepEqual(loadPricingOverrides({ env: { AGY_CTX_PRICING_FILE: join(dir, 'missing.json') } }), {});
+    writeFileSync(file, '{ not json');
+    assert.deepEqual(loadPricingOverrides({ env: { AGY_CTX_PRICING_FILE: file } }), {});
+  } finally {
+    clearParserCaches();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const PARENT = 'aaaaaaaa-1111-2222-3333-444444444444';
+const CHILD = 'bbbbbbbb-1111-2222-3333-444444444444';
+const GONE = 'cccccccc-1111-2222-3333-444444444444';
+
+function spawnResult(idx, id) {
+  return {
+    step_index: idx,
+    type: 'GENERIC',
+    status: 'DONE',
+    content: `Created the following subagent:\n{\n  "conversationId":  "${id}",\n  "logAbsoluteUri": "file:///x/brain/${id}/.system_generated/logs/transcript.jsonl"\n}\nThe subagent will send you a message`,
+  };
+}
+
+test('findSubagentLinks pairs invoke_subagent calls with the child conversation they created', () => {
+  const steps = [
+    planner(1, 0, 10_000, {
+      tool_calls: [
+        { name: 'run_command', args: { CommandLine: 'ls' } },
+        { name: 'invoke_subagent', args: { Role: 'Previewer', TypeName: 'browser', Model: 'flash', Prompt: 'open it' } },
+      ],
+    }),
+    { step_index: 2, type: 'GENERIC', content: `"conversationId": "${GONE}" from a command, not a spawn` },
+    spawnResult(3, CHILD),
+    { step_index: 4, type: 'SYSTEM_MESSAGE', content: 'x' },
+    planner(5, 10, 11_000),
+  ];
+  assert.deepEqual(findSubagentLinks(steps), [
+    { id: CHILD, role: 'Previewer', type: 'browser', model: 'flash', turn: 1, createdAt: null },
+  ]);
+});
+
+test('readContextSnapshot rolls up linked subagent transcripts and refreshes when a child grows', () => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-subagents-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const logs = (id) => join(appDir, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(logs(PARENT), { recursive: true });
+    mkdirSync(logs(CHILD), { recursive: true });
+    writeFileSync(
+      join(logs(PARENT), 'transcript_full.jsonl'),
+      jsonl([
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' },
+        planner(1, 0, 20_000, {
+          tool_calls: [
+            { name: 'invoke_subagent', args: { Role: 'Checker', TypeName: 'browser' } },
+            { name: 'invoke_subagent', args: { Role: 'Lost', TypeName: 'research' } },
+          ],
+        }),
+        spawnResult(2, CHILD),
+        spawnResult(3, GONE),
+        planner(4, 5, 21_000),
+      ]),
+    );
+    const childFile = join(logs(CHILD), 'transcript.jsonl');
+    writeFileSync(
+      childFile,
+      jsonl([
+        planner(0, 1, 10_000, { model: 'gemini-3.8-flash-high', input_tokens: 10_000, cache_read_tokens: 0 }),
+        planner(1, 2, 12_000, { model: 'gemini-3.8-flash-high', input_tokens: 2_000, cache_read_tokens: 10_000 }),
+      ]),
+    );
+
+    const snap = readContextSnapshot(PARENT, { appDataDirs: [appDir], pricing: {} });
+    assert.equal(snap.subagentLinks, undefined, 'links stay internal');
+    const sub = snap.subagents;
+    assert.equal(sub.count, 2);
+    assert.equal(sub.found, 1);
+    assert.equal(sub.turns, 2);
+    assert.equal(sub.inputTokens, 22_000);
+    assert.equal(sub.cachedTokens, 10_000);
+    assert.equal(sub.outputTokens, 200);
+    assert.equal(sub.totalTokens, 22_200);
+    assert.ok(Math.abs(sub.cacheRate - 10 / 22) < 1e-9);
+    assert.ok(sub.cost > 0);
+    assert.deepEqual(
+      sub.items.map((it) => [it.role, it.type, it.found, it.modelName, it.turns, it.turn]),
+      [
+        ['Checker', 'browser', true, 'Gemini 3.8 Flash', 2, 1],
+        ['Lost', 'research', false, '', 0, 1],
+      ],
+    );
+    // The parent's own context is untouched by its children.
+    assert.equal(snap.currentContext, 21_000);
+
+    const same = readContextSnapshot(PARENT, { etag: snap.etag, appDataDirs: [appDir], pricing: {} });
+    assert.equal(same.unchanged, true);
+
+    appendFileSync(childFile, JSON.stringify(planner(2, 3, 13_000, { model: 'gemini-3.8-flash-high' })) + '\n');
+    const grown = readContextSnapshot(PARENT, { etag: snap.etag, appDataDirs: [appDir], pricing: {} });
+    assert.notEqual(grown.unchanged, true, 'a child that grew refreshes the parent');
+    assert.equal(grown.subagents.turns, 3);
+    assert.deepEqual([grown.subagents.items[0].heavyStart, grown.subagents.items[0].longRun, grown.subagents.heavy], [false, false, 0]);
+
+    // A child that starts on an inherited, already-large context is flagged.
+    writeFileSync(childFile, jsonl([planner(0, 1, 160_000, { model: 'gemini-3.8-flash-high' })]));
+    const heavy = readContextSnapshot(PARENT, { appDataDirs: [appDir], pricing: {} }).subagents;
+    assert.equal(heavy.items[0].startContext, 160_000);
+    assert.equal(heavy.items[0].heavyStart, true);
+    assert.equal(heavy.heavy, 1);
+    writeFileSync(childFile, jsonl([planner(0, 1, 10_000, { model: 'gemini-3.8-flash-high' }), planner(1, 2, 12_000, { model: 'gemini-3.8-flash-high' }), planner(2, 3, 13_000, { model: 'gemini-3.8-flash-high' })]));
+
+    // Pricing is part of the ETag and the cost.
+    const priced = readContextSnapshot(PARENT, { etag: grown.etag, appDataDirs: [appDir], pricing: { hydrogen: { input: 100, output: 100 } } });
+    assert.notEqual(priced.unchanged, true);
+    assert.ok(priced.cost.total > grown.cost.total);
+    assert.equal(priced.cost.models[0].pricing.source, 'override');
+  } finally {
+    clearParserCaches();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('sessions without subagents report none', () => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-nosub-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const dir = join(appDir, 'brain', PARENT, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'transcript_full.jsonl'), jsonl([planner(0, 0, 10_000)]));
+    const snap = readContextSnapshot(PARENT, { appDataDirs: [appDir], pricing: {} });
+    assert.equal(snap.subagents, null);
+    assert.equal(readContextSnapshot(PARENT, { etag: snap.etag, appDataDirs: [appDir], pricing: {} }).unchanged, true);
+  } finally {
+    clearParserCaches();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
