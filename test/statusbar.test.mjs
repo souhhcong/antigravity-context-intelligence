@@ -485,6 +485,13 @@ test('status bar never says a below-floor window is ready to compact', () => {
   assert.doesNotMatch(v.tooltip, /reached/);
   assert.match(v.tooltip, /Compact alert: 108\.8K \(Auto · safety cap: window below the ~113\.0K floor, compacting costs more than it saves\) — \*\*at cap\*\*/);
   assert.equal(v.warning, false, 'reaching the safety cap is not a compact warning');
+
+  // Growing toward the cap: count down to full, and don't warn about compacting.
+  const growth = { turnsSinceCompact: 6, models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 100_000, perTurn: 5_000, sampleTurns: 5 }] };
+  const near = view({ ...snap({ currentContext: 100_000, growth }), compactionPlan: plan }, { warnAtPercent: 95 }, { uiSettings: { 'agy-ctx-limit': '128000', 'agy-ctx-compact-at': 'auto' } });
+  assert.match(near.tooltip, /~6 turns to full at \+5\.0K\/turn/);
+  assert.doesNotMatch(near.tooltip, /turns to compact/);
+  assert.equal(near.warning, false);
 });
 
 test('the extension\'s clampCompactionPlan matches the parser\'s', async () => {

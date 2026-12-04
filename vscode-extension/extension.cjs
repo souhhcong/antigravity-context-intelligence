@@ -247,7 +247,9 @@ function buildStatusBarView(
   // cheap moment to compact (matches the panel's "Window < floor").
   const belowFloor = Boolean(autoPlan?.floorAboveCap);
   const compactReached = compactTarget != null && ctx >= compactTarget && !belowFloor;
-  const turnsLeft = snap.compactedPending ? null : turnsToTarget(snap.growth, compactTarget || limit);
+  // Below the floor, Auto's target is only a safety cap: count down to full, not to compact.
+  const countdownTarget = belowFloor ? null : compactTarget;
+  const turnsLeft = snap.compactedPending ? null : turnsToTarget(snap.growth, countdownTarget || limit);
   const warning =
     warnings && (pct >= warnAtPercent || compactReached || (turnsLeft != null && turnsLeft.turns <= 3));
 
@@ -263,7 +265,7 @@ function buildStatusBarView(
   if (turnsLeft != null) {
     const n = turnsLeft.turns;
     const who = turnsLeft.multiModel && turnsLeft.modelName ? ` (${turnsLeft.modelName})` : '';
-    ctxLine += ` · ~${n} turn${n === 1 ? '' : 's'} to ${compactTarget ? 'compact' : 'full'} at +${fmtTok(turnsLeft.perTurn)}/turn${who}`;
+    ctxLine += ` · ~${n} turn${n === 1 ? '' : 's'} to ${countdownTarget ? 'compact' : 'full'} at +${fmtTok(turnsLeft.perTurn)}/turn${who}`;
   }
   if (warning) ctxLine = `$(warning) ${ctxLine}`;
   lines.push(ctxLine);
@@ -527,7 +529,8 @@ function activate(context) {
       }
       pinnedConvId = null;
     }
-    const latest = parser.listRecentConversations({ limit: 1 })[0];
+    // Subagent transcripts are excluded so Auto stays on the parent session.
+    const latest = parser.listRecentConversations({ limit: 1, excludeSubagents: true })[0];
     if (!latest) return { id: '', title: '' };
     return { id: latest.id, title: latest.title || '' };
   }
@@ -692,17 +695,18 @@ function activate(context) {
   context.subscriptions.push(
     vscode.commands.registerCommand('antigravityContextMonitor.selectSession', async () => {
       const parser = await parserReady;
-      const sessions = parser.listRecentConversations({ limit: 20 });
+      // Subagents stay pickable here (they are only excluded from Auto).
+      const sessions = parser.listRecentConversations({ limit: 20, excludeSubagents: false });
       const items = [
         {
           id: '',
           label: `${!pinnedConvId ? '$(check) ' : ''}Auto (follow latest session)`,
-          description: 'Automatically tracks whichever Antigravity conversation updated last',
+          description: 'Automatically tracks whichever Antigravity conversation updated last (subagents excluded)',
         },
         ...sessions.map((s) => ({
           id: s.id,
           label: `${pinnedConvId === s.id ? '$(check) ' : ''}${s.title || s.id.slice(0, 8)}`,
-          description: `${s.appName} · ${formatRelTime(s.mtimeMs)} · ${formatBytes(s.size)}`,
+          description: `${s.isSubagent ? 'subagent · ' : ''}${s.appName} · ${formatRelTime(s.mtimeMs)} · ${formatBytes(s.size)}`,
           detail: s.id,
         })),
       ];

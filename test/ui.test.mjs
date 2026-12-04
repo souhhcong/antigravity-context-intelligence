@@ -1345,6 +1345,14 @@ test('subagents roll up in a collapsed section that lists each child and opens i
   assert.ok(app.$('sec-subagents').classList.contains('hidden'));
 });
 
+test('a capped subagent rollup labels its totals as partial', async () => {
+  const s = orchestratorSnap(6);
+  s.subagents = { ...subagentRollup(), count: 25, shown: 24, truncated: true, totalTokens: 240_000, inputTokens: 240_000, cachedTokens: 0, outputTokens: 0, cacheRate: 0, cost: 0 };
+  const app = await bootApp({ snapshot: s });
+  assert.equal(app.$('subagents-meta').textContent, '25 (first 24 shown) · ≥240.0K tok · 0% cached');
+  assert.match(app.$('subagents-meta').title, /lower bounds/);
+});
+
 // ---- Optimal compaction (Auto alert) ----------------------------------------
 
 function planFixture(over = {}) {
@@ -1428,9 +1436,12 @@ test('a window below the floor never shows Compact ready, and says why', async (
   assert.match(app.$('compact-marker').title, /^Safety cap at 108\.8K/);
   assert.match(app.$('compact-btn').title, /This window is too small/);
 
-  // Below the cap: nothing to say yet.
-  const early = await bootApp({ snapshot: autoSnap(90_000, { plan }), storage: { 'agy-ctx-compact-at': 'auto', 'agy-ctx-limit': '128000' } });
+  // Below the cap: nothing to say yet, and the countdown is to full, not to compact.
+  const growth = { turnsSinceCompact: 6, models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 100_000, perTurn: 5_000, sampleTurns: 5 }] };
+  const early = await bootApp({ snapshot: autoSnap(100_000, { plan, growth }), storage: { 'agy-ctx-compact-at': 'auto', 'agy-ctx-limit': '128000' } });
   assert.equal(early.$('compact-status').classList.contains('hidden'), true);
+  assert.equal(early.$('burn-hint').textContent, '~6 turns to full');
+  assert.equal(early.$('burn-hint').classList.contains('soon'), false);
 });
 
 test('the Auto tooltip says it is a heuristic and how it weighs cost', async () => {
