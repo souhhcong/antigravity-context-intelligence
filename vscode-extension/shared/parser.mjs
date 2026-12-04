@@ -4,8 +4,17 @@ import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 4;
+const PARSER_VERSION = 8;
+const DEFAULT_TTL_MS = 300_000;
+const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
+const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
+const CANDIDATE_SHARPNESS = [2, 4, 8, 16];
+const CROSS_SESSION_LIMIT = 40;
+const CROSS_SESSION_SCAN_TTL_MS = 60_000;
+
 const snapshotCache = new Map();
+const ttlObsCache = new Map();
+const crossSessionScanCache = new Map();
 const MAX_CACHE_ENTRIES = 64;
 
 const FILE_READ_TOOLS = new Set([
@@ -216,15 +225,15 @@ export function extractConversationTitle(filePath) {
   return '';
 }
 
-/**
- * List recent Antigravity conversations across app data directories, newest first.
- */
-export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit = 20 } = {}) {
+function collectTranscriptCandidates(appDataDirs) {
   const candidates = [];
+  const brainMtimes = [];
   for (const appData of appDataDirs) {
     const brainDir = join(appData, 'brain');
     let entries = [];
     try {
+      const brainStat = statSync(brainDir);
+      brainMtimes.push(`${brainDir}:${brainStat.mtimeMs}`);
       entries = readdirSync(brainDir, { withFileTypes: true });
     } catch {
       continue;
@@ -242,6 +251,7 @@ export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit
               id: ent.name,
               path: candidate,
               appName,
+              ino: stat.ino,
               mtimeMs: stat.mtimeMs,
               size: stat.size,
             });
@@ -254,8 +264,20 @@ export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit
     }
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return { candidates, brainSig: brainMtimes.join('|') };
+}
+
+/**
+ * List recent Antigravity conversations across app data directories, newest first.
+ */
+export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit = 20 } = {}) {
+  const { candidates } = collectTranscriptCandidates(appDataDirs);
   return candidates.slice(0, Math.max(0, limit)).map((c) => ({
-    ...c,
+    id: c.id,
+    path: c.path,
+    appName: c.appName,
+    mtimeMs: c.mtimeMs,
+    size: c.size,
     title: extractConversationTitle(c.path),
   }));
 }
@@ -263,11 +285,341 @@ export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit
 const UPPER_TOKENS = new Set(['gpt', 'o1', 'o3', 'o4', 'ai']);
 
 /**
+ * Normalize a raw model identifier by lowercasing and stripping effort-level suffixes.
+ */
+export function normalizeModelKey(rawModel) {
+  if (!rawModel || typeof rawModel !== 'string') return '';
+  return rawModel.trim().toLowerCase().replace(/-(xhigh|high|medium|low|xlow|minimal|max)$/i, '');
+}
+
+/**
+ * Extract trailing effort suffix (xhigh, high, medium, low, xlow, minimal, max) from a raw model identifier.
+ */
+export function extractModelEffort(rawModel) {
+  if (!rawModel || typeof rawModel !== 'string') return '';
+  const m = rawModel.trim().toLowerCase().match(/-(xhigh|high|medium|low|xlow|minimal|max)$/i);
+  return m ? m[1] : '';
+}
+
+const SURVIVAL_BINS = [
+  { id: '0-1m', label: '0–1m', minMs: 0, maxMs: 60_000 },
+  { id: '1-2m', label: '1–2m', minMs: 60_000, maxMs: 120_000 },
+  { id: '2-3m', label: '2–3m', minMs: 120_000, maxMs: 180_000 },
+  { id: '3-4m', label: '3–4m', minMs: 180_000, maxMs: 240_000 },
+  { id: '4-5m', label: '4–5m', minMs: 240_000, maxMs: 300_000 },
+  { id: '5-10m', label: '5–10m', minMs: 300_000, maxMs: 600_000 },
+  { id: '10-15m', label: '10–15m', minMs: 600_000, maxMs: 900_000 },
+  { id: '>15m', label: '>15m', minMs: 900_000, maxMs: Infinity },
+];
+
+/**
+ * Aggregate empirical cache survival events into piecewise bins, self-evictions, effort switches, and capped plot dots.
+ */
+export function buildSurvivalSummary(events = [], { excludedCompactions = 0 } = {}) {
+  const bins = SURVIVAL_BINS.map((b) => ({
+    ...b,
+    hits: 0,
+    misses: 0,
+    total: 0,
+    rate: null,
+  }));
+
+  const sameEffort = [];
+  const effortSamples = [];
+  let effortCount = 0;
+  let effortMissedCount = 0;
+
+  for (const e of events || []) {
+    if (!e) continue;
+    if (e.effortSwitch) {
+      effortCount += 1;
+      const missed = !e.warm;
+      if (missed) effortMissedCount += 1;
+      effortSamples.push({
+        gapMs: Math.round(e.gapMs || 0),
+        idleMs: e.idleMs != null ? Math.round(e.idleMs) : null,
+        fromEffort: e.fromEffort || '',
+        toEffort: e.toEffort || '',
+        missed,
+        missedTokens: Math.round(e.missedTokens || 0),
+        observedAtMs: e.observedAtMs || 0,
+      });
+      continue;
+    }
+    if (!Number.isFinite(e.gapMs) || e.gapMs < 0 || typeof e.warm !== 'boolean') continue;
+    sameEffort.push(e);
+  }
+
+  let totalCalls = 0;
+  let hits = 0;
+  let misses = 0;
+  let longestHitEvent = null;
+  let selfCount = 0;
+  let selfMinRunMs = Infinity;
+  let selfMaxRunMs = 0;
+  let selfWasted = 0;
+  const selfGapsMs = [];
+
+  for (const e of sameEffort) {
+    const binIdx = bins.findIndex((b) => e.gapMs >= b.minMs && e.gapMs < b.maxMs);
+    if (binIdx < 0) continue;
+    const bin = bins[binIdx];
+    totalCalls += 1;
+    bin.total += 1;
+    if (e.warm) {
+      hits += 1;
+      bin.hits += 1;
+      if (!longestHitEvent || e.gapMs > longestHitEvent.gapMs) {
+        longestHitEvent = e;
+      }
+    } else {
+      misses += 1;
+      bin.misses += 1;
+      if (e.selfEviction) {
+        selfCount += 1;
+        const runMs = Math.max(0, Math.round(e.prevRunMs || 0));
+        if (runMs < selfMinRunMs) selfMinRunMs = runMs;
+        if (runMs > selfMaxRunMs) selfMaxRunMs = runMs;
+        selfWasted += Math.max(0, Math.round(e.missedTokens || 0));
+        if (selfGapsMs.length < 12) selfGapsMs.push(Math.round(e.gapMs));
+      }
+    }
+  }
+
+  for (const bin of bins) {
+    bin.rate = bin.total > 0 ? bin.hits / bin.total : null;
+  }
+
+  const ordered = [...sameEffort].sort((a, b) => (b.observedAtMs || 0) - (a.observedAtMs || 0));
+  const hitCounts = new Map();
+  const missCounts = new Map();
+  const dots = [];
+
+  for (const e of ordered) {
+    const bin = bins.find((b) => e.gapMs >= b.minMs && e.gapMs < b.maxMs);
+    if (!bin) continue;
+    const maxPerOutcome = bin.id === '0-1m' ? 18 : bin.id === '>15m' ? 24 : 28;
+    const counts = e.warm ? hitCounts : missCounts;
+    const cur = counts.get(bin.id) || 0;
+    const mustKeep = e === longestHitEvent || (!e.warm && e.selfEviction);
+    if (!mustKeep && cur >= maxPerOutcome) continue;
+    counts.set(bin.id, cur + 1);
+    dots.push({
+      gapMs: Math.round(e.gapMs),
+      warm: e.warm,
+      retention: Number((e.retention || 0).toFixed(3)),
+      selfEviction: Boolean(e.selfEviction),
+      runMs: Math.round(e.prevRunMs || 0),
+      idleMs: e.idleMs != null ? Math.round(e.idleMs) : null,
+      binId: bin.id,
+    });
+  }
+  dots.reverse();
+
+  const sortedEffort = [...effortSamples]
+    .sort((a, b) => (b.observedAtMs || 0) - (a.observedAtMs || 0))
+    .slice(0, 10)
+    .map(({ observedAtMs: _ts, ...rest }) => rest);
+
+  return {
+    totalCalls,
+    hits,
+    misses,
+    bins,
+    longestHit: longestHitEvent
+      ? {
+          gapMs: Math.round(longestHitEvent.gapMs),
+          retention: Number((longestHitEvent.retention || 0).toFixed(3)),
+        }
+      : null,
+    selfEvictions: {
+      count: selfCount,
+      minRunMs: selfCount > 0 && Number.isFinite(selfMinRunMs) ? selfMinRunMs : 0,
+      maxRunMs: selfCount > 0 ? selfMaxRunMs : 0,
+      wastedTokens: selfWasted,
+      gapsMs: selfGapsMs,
+    },
+    effortSwitches: {
+      count: effortCount,
+      missedCount: effortMissedCount,
+      samples: sortedEffort,
+    },
+    excludedCompactions,
+    dots,
+  };
+}
+
+/**
+ * Predict cache survival probability P(warm | elapsedMs) from a TTL profile.
+ */
+export function predictCacheWarmProbability(elapsedMs, ttlProfile) {
+  const ttlMs = Math.max(1, Number(ttlProfile?.ttlMs) || DEFAULT_TTL_MS);
+  const sharpness = Math.max(0.5, Number(ttlProfile?.sharpness) || 8);
+  const t = Math.max(0, Number(elapsedMs) || 0);
+  return 1 / (1 + Math.pow(t / ttlMs, sharpness));
+}
+
+/**
+ * Estimate an adaptive per-model cache TTL profile from censored warm/cold gap observations.
+ */
+export function estimateTtlProfile(observations = [], { nowMs = Date.now(), priorMs = DEFAULT_TTL_MS } = {}) {
+  const valid = [];
+  for (const obs of observations || []) {
+    if (!obs || !Number.isFinite(obs.gapMs) || obs.gapMs < 15_000 || typeof obs.warm !== 'boolean') continue;
+    const obsAt = Number.isFinite(obs.observedAtMs) ? obs.observedAtMs : nowMs;
+    const ageMs = Math.max(0, nowMs - obsAt);
+    const weight = Math.max(0.05, Math.pow(0.5, ageMs / TTL_HALF_LIFE_MS));
+    valid.push({
+      gapMs: obs.gapMs,
+      gapSec: obs.gapMs / 1000,
+      warm: obs.warm,
+      ageMs,
+      weight,
+    });
+  }
+
+  const points = [...valid]
+    .sort((a, b) => a.ageMs - b.ageMs)
+    .slice(0, 60)
+    .map((item) => ({
+      gapMs: Math.round(item.gapMs),
+      warm: item.warm,
+      ageDays: Number((item.ageMs / 86_400_000).toFixed(1)),
+      weight: Number(item.weight.toFixed(2)),
+    }));
+
+  let warmCount = 0;
+  let coldCount = 0;
+  let allWarmMax = 0;
+  let recentWarmMax = 0;
+  let allColdMin = Infinity;
+  let recentColdMin = Infinity;
+
+  for (const item of valid) {
+    if (item.warm) {
+      warmCount += 1;
+      if (item.gapMs > allWarmMax) allWarmMax = item.gapMs;
+      if (item.weight >= 0.25 && item.gapMs > recentWarmMax) recentWarmMax = item.gapMs;
+    } else {
+      coldCount += 1;
+      if (item.gapMs < allColdMin) allColdMin = item.gapMs;
+      if (item.weight >= 0.25 && item.gapMs < recentColdMin) recentColdMin = item.gapMs;
+    }
+  }
+
+  const sampleCount = valid.length;
+  const longestWarmMs = recentWarmMax > 0 ? recentWarmMax : allWarmMax;
+  const shortestColdMs = Number.isFinite(recentColdMin)
+    ? recentColdMin
+    : Number.isFinite(allColdMin)
+      ? allColdMin
+      : 0;
+
+  if (sampleCount < 2) {
+    return {
+      ttlMs: priorMs,
+      source: 'prior',
+      regime: 'fixed',
+      sharpness: 8,
+      sampleCount,
+      warmCount,
+      coldCount,
+      longestWarmMs,
+      shortestColdMs,
+      points,
+    };
+  }
+
+  if (coldCount === 0) {
+    if (longestWarmMs > priorMs * 0.85) {
+      return {
+        ttlMs: Math.min(3_600_000, Math.round(Math.max(priorMs, longestWarmMs * 1.15))),
+        source: 'lower-bound',
+        regime: 'fixed',
+        sharpness: 8,
+        sampleCount,
+        warmCount,
+        coldCount,
+        longestWarmMs,
+        shortestColdMs,
+        points,
+      };
+    }
+    return {
+      ttlMs: priorMs,
+      source: 'prior',
+      regime: 'fixed',
+      sharpness: 8,
+      sampleCount,
+      warmCount,
+      coldCount,
+      longestWarmMs,
+      shortestColdMs,
+      points,
+    };
+  }
+
+  const recent = valid.filter((item) => item.weight >= 0.25);
+  const fitPool =
+    recent.some((item) => item.warm) && recent.some((item) => !item.warm) ? recent : valid;
+
+  const priorSec = Math.max(1, priorMs / 1000);
+  let bestScore = -Infinity;
+  let bestT = Math.round(priorSec);
+  let bestK = 8;
+
+  for (const T of CANDIDATE_TTLS_SEC) {
+    const tPriorPenalty = 0.6 * Math.pow(Math.log(T / priorSec), 2);
+    for (const k of CANDIDATE_SHARPNESS) {
+      let ll = 0;
+      for (const item of fitPool) {
+        const pRaw = 1 / (1 + Math.pow(item.gapSec / T, k));
+        const p = Math.min(1 - 1e-6, Math.max(1e-6, pRaw));
+        ll += item.weight * (item.warm ? Math.log(p) : Math.log(1 - p));
+      }
+      const score = ll - tPriorPenalty - 0.35 * Math.pow(Math.log(k / 8), 2);
+      if (score > bestScore) {
+        bestScore = score;
+        bestT = T;
+        bestK = k;
+      }
+    }
+  }
+
+  const regime =
+    warmCount > 0 && coldCount > 0 && (longestWarmMs > shortestColdMs * 1.25 || bestK <= 3)
+      ? 'variable'
+      : 'fixed';
+
+  return {
+    ttlMs: bestT * 1000,
+    source: 'learned',
+    regime,
+    sharpness: bestK,
+    sampleCount,
+    warmCount,
+    coldCount,
+    longestWarmMs,
+    shortestColdMs,
+    points,
+  };
+}
+
+/**
+ * Clear in-memory parser caches (primarily for isolated test runs).
+ */
+export function clearParserCaches() {
+  snapshotCache.clear();
+  ttlObsCache.clear();
+  crossSessionScanCache.clear();
+}
+
+/**
  * Convert a raw model identifier into a clean human-readable display string.
  */
 export function formatModelName(rawModel) {
   if (!rawModel || typeof rawModel !== 'string') return '';
-  const stripped = rawModel.trim().replace(/-(high|medium|low|minimal|max)$/i, '');
+  const stripped = rawModel.trim().replace(/-(xhigh|high|medium|low|xlow|minimal|max)$/i, '');
   if (!stripped) return '';
   if (/(?:^|[-_])neon(?:$|[-_])/i.test(stripped)) return 'Orchestrator';
   const rawParts = stripped.split(/[-_]+/).filter(Boolean);
@@ -517,8 +869,11 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
   let prevCtx = 0;
   let prevOutput = 0;
   let prevModel = '';
+  let prevModelKey = '';
+  let prevPhase = 'plan';
   let prevTurnIdx = -1;
   let totalOutput = 0;
+  let totalCacheRead = 0;
   let peakContext = 0;
   let rawModel = '';
   let inExecutionPhase = false;
@@ -530,6 +885,15 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
   const turns = [];
   const allHogs = [];
   const modelCaches = new Map();
+  const lastByModelPhase = new Map();
+  const ttlObservations = [];
+  const survivalEvents = [];
+  let compactionCount = 0;
+  const busts = {
+    ttlExpired: 0,
+    prefixMutated: 0,
+    wastedTokens: 0,
+  };
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
@@ -544,6 +908,8 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
         (typeof step.content === 'string' && step.content.length > 0);
       if (!done) continue;
       inExecutionPhase = false;
+      compactionCount += 1;
+      lastByModelPhase.clear();
       const summaryTokens =
         typeof step.output_tokens === 'number' && step.output_tokens > 0
           ? Math.max(0, step.output_tokens)
@@ -810,12 +1176,156 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
 
     const turnModel = step.model || rawModel;
     const turnModelName = formatModelName(turnModel);
+    const turnModelKey = normalizeModelKey(turnModel);
+    const turnEffort = extractModelEffort(turnModel);
+    const phase = inExecutionPhase ? 'exec' : 'plan';
+    const modelPhaseKey = `${turnModelKey}:${phase}`;
+    const prevSame = lastByModelPhase.get(modelPhaseKey) || null;
+
+    const turnTs = step.created_at ? Date.parse(step.created_at) : NaN;
+    const hasTurnTs = Number.isFinite(turnTs);
+    const turnMs = hasTurnTs ? turnTs : fallbackMtimeMs || 0;
+
+    let turnEndMs = turnMs;
+    if (hasTurnTs && i + 1 < steps.length) {
+      const nextStep = steps[i + 1];
+      const isNextBoundary =
+        nextStep.type === 'USER_INPUT' ||
+        nextStep.source === 'USER_EXPLICIT' ||
+        nextStep.type === 'PLANNER_RESPONSE' ||
+        nextStep.type === 'CHECKPOINT';
+      if (!isNextBoundary && nextStep.created_at) {
+        const nextTs = Date.parse(nextStep.created_at);
+        if (Number.isFinite(nextTs) && nextTs >= turnMs) {
+          turnEndMs = nextTs;
+        }
+      }
+    }
+
+    let turnGapMs = null;
+    let idleMs = null;
+    let prevRunMs = 0;
+    if (prevSame && hasTurnTs && prevSame.hasTs && turnMs >= prevSame.turnStartMs) {
+      turnGapMs = turnMs - prevSame.turnStartMs;
+      prevRunMs = prevSame.turnEndMs > prevSame.turnStartMs ? prevSame.turnEndMs - prevSame.turnStartMs : 0;
+      idleMs = Math.max(0, turnMs - prevSame.turnEndMs);
+    }
+
+    const isIncompleteTurn =
+      ctx === 0 || (typeof step.status === 'string' && step.status !== 'DONE');
+    const hasHarnessMessage = between.some(
+      (s) => s.type === 'SYSTEM_MESSAGE' || s.type === 'ERROR_MESSAGE',
+    );
+    const isConsecutiveSameModelPhase =
+      prevTurnIdx >= 0 && turnModelKey === prevModelKey && phase === prevPhase;
+
+    const retention = prevSame && prevSame.ctx > 0 ? cacheRead / prevSame.ctx : 0;
+    const isEffortSwitch = Boolean(
+      !compacted &&
+        !isIncompleteTurn &&
+        !hasHarnessMessage &&
+        isConsecutiveSameModelPhase &&
+        prevSame &&
+        turnEffort &&
+        prevSame.effort &&
+        turnEffort !== prevSame.effort,
+    );
+    let selfEviction = false;
+
+    if (
+      !compacted &&
+      !isIncompleteTurn &&
+      !hasHarnessMessage &&
+      isConsecutiveSameModelPhase &&
+      prevSame &&
+      turnGapMs !== null &&
+      prevSame.ctx >= 4096
+    ) {
+      if (isEffortSwitch) {
+        survivalEvents.push({
+          modelKey: turnModelKey,
+          effortSwitch: true,
+          fromEffort: prevSame.effort,
+          toEffort: turnEffort,
+          gapMs: turnGapMs,
+          idleMs,
+          prevRunMs,
+          warm: retention >= 0.5,
+          retention,
+          missedTokens: Math.max(0, prevSame.ctx - cacheRead),
+          observedAtMs: turnMs,
+        });
+      } else if (retention >= 0.5 || retention < 0.1) {
+        const warm = retention >= 0.5;
+        selfEviction = Boolean(!warm && prevRunMs >= 45_000 && idleMs !== null && idleMs <= 5_000);
+        survivalEvents.push({
+          modelKey: turnModelKey,
+          effortSwitch: false,
+          gapMs: turnGapMs,
+          idleMs,
+          prevRunMs,
+          warm,
+          retention,
+          missedTokens: warm ? 0 : Math.max(0, prevSame.ctx - cacheRead),
+          selfEviction,
+          observedAtMs: turnMs,
+        });
+
+        if (turnGapMs >= 15_000) {
+          if (warm) {
+            ttlObservations.push({
+              modelKey: turnModelKey,
+              modelName: turnModelName,
+              gapMs: turnGapMs,
+              warm: true,
+              observedAtMs: turnMs,
+            });
+          } else if (turnGapMs >= 30_000 && !selfEviction) {
+            ttlObservations.push({
+              modelKey: turnModelKey,
+              modelName: turnModelName,
+              gapMs: turnGapMs,
+              warm: false,
+              observedAtMs: turnMs,
+            });
+          }
+        }
+      }
+    }
+
+    totalCacheRead += cacheRead;
+    let cacheEvent = null;
+    let missedCacheTokens = 0;
+    if (compacted) {
+      cacheEvent = 'compacted';
+    } else if (prevTurnIdx >= 0 && (turnModelKey !== prevModelKey || phase !== prevPhase)) {
+      cacheEvent = 'model_switch';
+    } else if (isEffortSwitch && retention < 0.25) {
+      cacheEvent = 'effort_switch';
+    } else if (
+      !isIncompleteTurn &&
+      !hasHarnessMessage &&
+      prevSame &&
+      prevSame.ctx >= 4096 &&
+      retention < 0.25
+    ) {
+      missedCacheTokens = Math.max(0, prevSame.ctx - cacheRead);
+      if (turnGapMs !== null && turnGapMs < 30_000) {
+        cacheEvent = 'prefix_mutated';
+        busts.prefixMutated += 1;
+        busts.wastedTokens += missedCacheTokens;
+      } else {
+        cacheEvent = 'ttl_expired';
+        busts.ttlExpired += 1;
+        busts.wastedTokens += missedCacheTokens;
+      }
+    }
+
     if (turnModelName) {
-      const turnTs = step.created_at ? Date.parse(step.created_at) : NaN;
-      const turnMs = Number.isFinite(turnTs) ? turnTs : fallbackMtimeMs || 0;
       const prevEntry = modelCaches.get(turnModelName);
       modelCaches.set(turnModelName, {
         model: turnModel,
+        modelKey: turnModelKey,
         modelName: turnModelName,
         cachedPrefix: cacheRead,
         newInput,
@@ -827,6 +1337,18 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
         lastTurnAt: step.created_at || null,
         lastTurnMs: turnMs,
         compacted: false,
+      });
+    }
+
+    if (!isIncompleteTurn) {
+      lastByModelPhase.set(modelPhaseKey, {
+        ctx,
+        turnStartMs: turnMs,
+        turnEndMs,
+        hasTs: hasTurnTs,
+        model: turnModel,
+        effort: turnEffort,
+        phase,
       });
     }
 
@@ -844,6 +1366,9 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
       cacheRate: ctx > 0 ? cacheRead / ctx : 0,
       toolCount,
       compacted,
+      cacheEvent,
+      gapMs: turnGapMs,
+      missedCacheTokens,
     });
 
     if (Array.isArray(step.tool_calls)) {
@@ -860,6 +1385,10 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     prevCtx = ctx;
     prevOutput = output;
     prevModel = turnModel || prevModel;
+    if (!isIncompleteTurn) {
+      prevModelKey = turnModelKey || prevModelKey;
+      prevPhase = phase;
+    }
     prevTurnIdx = i;
   }
 
@@ -882,6 +1411,9 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
       toolCount: 0,
       compacted: true,
       isCheckpoint: true,
+      cacheEvent: 'compacted',
+      gapMs: null,
+      missedCacheTokens: 0,
     });
   }
 
@@ -901,6 +1433,31 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
   const parsedLastMs = lastTurnAt ? Date.parse(lastTurnAt) : NaN;
   const lastTurnMs = Number.isFinite(parsedLastMs) ? parsedLastMs : fallbackMtimeMs || 0;
 
+  const refNowMs = Number.isFinite(parsedLastMs) ? parsedLastMs : fallbackMtimeMs > 0 ? fallbackMtimeMs : Date.now();
+  const obsByModel = new Map();
+  for (const obs of ttlObservations) {
+    const k = obs.modelKey || '';
+    let arr = obsByModel.get(k);
+    if (!arr) {
+      arr = [];
+      obsByModel.set(k, arr);
+    }
+    arr.push(obs);
+  }
+  const survByModel = new Map();
+  for (const ev of survivalEvents) {
+    const k = ev.modelKey || '';
+    let arr = survByModel.get(k);
+    if (!arr) {
+      arr = [];
+      survByModel.set(k, arr);
+    }
+    arr.push(ev);
+  }
+  const ttlProfileForKey = (k) => estimateTtlProfile(obsByModel.get(k) || [], { nowMs: refNowMs });
+  const survivalForKey = (k) =>
+    buildSurvivalSummary(survByModel.get(k) || [], { excludedCompactions: compactionCount });
+
   const topHogs = allHogs
     .filter((h) => h.tokens >= 50)
     .sort((a, b) => b.tokens - a.tokens)
@@ -913,13 +1470,27 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     const entry = modelCaches.get(name);
     if (!entry) return;
     seenCacheModels.add(name);
-    cacheModels.push(entry);
+    cacheModels.push({
+      ...entry,
+      ttl: ttlProfileForKey(entry.modelKey),
+      survival: survivalForKey(entry.modelKey),
+    });
   };
   pushCacheModel(plannerModelName);
   pushCacheModel(executorModelName);
   for (const name of modelCaches.keys()) {
     pushCacheModel(name);
   }
+
+  const activeModelKey = normalizeModelKey(rawModel || executorModel || plannerModel);
+  const activeTtl =
+    (activeModelKey && ttlProfileForKey(activeModelKey)) ||
+    (cacheModels.length > 0 ? cacheModels[cacheModels.length - 1].ttl : estimateTtlProfile([], { nowMs: refNowMs }));
+  const activeSurvival =
+    (activeModelKey && survivalForKey(activeModelKey)) ||
+    (cacheModels.length > 0
+      ? cacheModels[cacheModels.length - 1].survival
+      : buildSurvivalSummary([], { excludedCompactions: compactionCount }));
 
   return {
     hasData: turns.length > 0,
@@ -938,6 +1509,10 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
       lastOutput: lastTurn ? lastTurn.outputTokens : 0,
       peakContext,
       totalOutput,
+      totalCacheRead,
+      busts,
+      ttl: activeTtl,
+      survival: activeSurvival,
       transcriptBytes: fileSizeBytes,
       lastTurnAt,
       lastTurnMs,
@@ -947,6 +1522,167 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     topHogs,
     turnCount: realTurnCount,
     turns,
+    ttlObservations,
+    survivalEvents,
+    compactionCount,
+  };
+}
+
+function setLruCache(map, key, value) {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
+function getCrossSessionCacheLearning(
+  dirs,
+  activePath,
+  activeKey,
+  activeObservations,
+  activeSurvivalEvents,
+  activeCompactions,
+) {
+  setLruCache(ttlObsCache, activePath, {
+    key: activeKey,
+    observations: activeObservations || [],
+    survivalEvents: activeSurvivalEvents || [],
+    compactionCount: activeCompactions || 0,
+  });
+
+  const nowMs = Date.now();
+  const dirKey = dirs.join('\0');
+  let scanEntry = crossSessionScanCache.get(dirKey);
+
+  let currentBrainSigs = null;
+  if (scanEntry && nowMs - scanEntry.scannedAtMs < CROSS_SESSION_SCAN_TTL_MS) {
+    const sigParts = [];
+    for (const d of dirs) {
+      const brainDir = join(d, 'brain');
+      try {
+        sigParts.push(`${brainDir}:${statSync(brainDir).mtimeMs}`);
+      } catch {
+        // Ignore missing brain directory.
+      }
+    }
+    currentBrainSigs = sigParts.join('|');
+    if (currentBrainSigs !== scanEntry.brainSig) {
+      scanEntry = null;
+    }
+  } else {
+    scanEntry = null;
+  }
+
+  if (!scanEntry) {
+    const { candidates, brainSig } = collectTranscriptCandidates(dirs);
+    scanEntry = {
+      scannedAtMs: nowMs,
+      brainSig,
+      files: candidates.slice(0, CROSS_SESSION_LIMIT),
+    };
+    setLruCache(crossSessionScanCache, dirKey, scanEntry);
+  }
+
+  const obsByModel = new Map();
+  const survByModel = new Map();
+  let totalCompactions = activeCompactions || 0;
+
+  const pushGrouped = (map, items) => {
+    for (const item of items || []) {
+      const k = item?.modelKey || '';
+      if (!k) continue;
+      let arr = map.get(k);
+      if (!arr) {
+        arr = [];
+        map.set(k, arr);
+      }
+      arr.push(item);
+    }
+  };
+
+  pushGrouped(obsByModel, activeObservations);
+  pushGrouped(survByModel, activeSurvivalEvents);
+
+  for (const file of scanEntry.files) {
+    if (file.path === activePath) continue;
+    const fileKey = `v${PARSER_VERSION}:${file.ino}:${file.size}:${file.mtimeMs}`;
+    let obsEntry = ttlObsCache.get(file.path);
+    if (!obsEntry || obsEntry.key !== fileKey) {
+      const snapCached = snapshotCache.get(file.path);
+      if (snapCached && snapCached.key === fileKey) {
+        obsEntry = {
+          key: fileKey,
+          observations: snapCached.snapshot.ttlObservations || [],
+          survivalEvents: snapCached.snapshot.survivalEvents || [],
+          compactionCount: snapCached.snapshot.compactionCount || 0,
+        };
+      } else {
+        try {
+          const text = readFileSync(file.path, 'utf-8');
+          const parsed = parseTranscript(text, file.size, file.mtimeMs);
+          obsEntry = {
+            key: fileKey,
+            observations: parsed.ttlObservations || [],
+            survivalEvents: parsed.survivalEvents || [],
+            compactionCount: parsed.compactionCount || 0,
+          };
+        } catch {
+          obsEntry = { key: fileKey, observations: [], survivalEvents: [], compactionCount: 0 };
+        }
+      }
+      setLruCache(ttlObsCache, file.path, obsEntry);
+    } else {
+      ttlObsCache.delete(file.path);
+      ttlObsCache.set(file.path, obsEntry);
+    }
+    pushGrouped(obsByModel, obsEntry.observations);
+    pushGrouped(survByModel, obsEntry.survivalEvents);
+    totalCompactions += obsEntry.compactionCount || 0;
+  }
+
+  return {
+    profileForKey: (modelKey) => estimateTtlProfile(obsByModel.get(modelKey) || [], { nowMs }),
+    survivalForKey: (modelKey) =>
+      buildSurvivalSummary(survByModel.get(modelKey) || [], { excludedCompactions: totalCompactions }),
+  };
+}
+
+function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs) {
+  const { ttlObservations, survivalEvents, compactionCount, ...publicSnap } = snapshot;
+  const { profileForKey, survivalForKey } = getCrossSessionCacheLearning(
+    dirs,
+    activePath,
+    activeKey,
+    ttlObservations,
+    survivalEvents,
+    compactionCount,
+  );
+  const models = (publicSnap.cache?.models || []).map((m) => ({
+    ...m,
+    ttl: m.modelKey ? profileForKey(m.modelKey) : m.ttl,
+    survival: m.modelKey ? survivalForKey(m.modelKey) : m.survival,
+  }));
+  const activeKeyNorm = normalizeModelKey(publicSnap.rawModel);
+  const activeModelEntry = models.find((m) => m.modelKey === activeKeyNorm);
+  const activeTtl =
+    activeModelEntry?.ttl ||
+    (activeKeyNorm ? profileForKey(activeKeyNorm) : null) ||
+    (models.length > 0 ? models[models.length - 1].ttl : publicSnap.cache?.ttl);
+  const activeSurvival =
+    activeModelEntry?.survival ||
+    (activeKeyNorm ? survivalForKey(activeKeyNorm) : null) ||
+    (models.length > 0 ? models[models.length - 1].survival : publicSnap.cache?.survival);
+
+  return {
+    ...publicSnap,
+    cache: {
+      ...publicSnap.cache,
+      ttl: activeTtl,
+      survival: activeSurvival,
+      models,
+    },
   };
 }
 
@@ -971,17 +1707,20 @@ export function readContextSnapshot(conversationId, { etag = '', appDataDirs } =
   if (cached && cached.key === key) {
     snapshotCache.delete(path);
     snapshotCache.set(path, cached);
-    return { conversationId, etag: key, ...cached.snapshot };
+    return {
+      conversationId,
+      etag: key,
+      ...enrichSnapshotTtl(cached.snapshot, path, key, dirs),
+    };
   }
 
   const text = readFileSync(path, 'utf-8');
   const snapshot = parseTranscript(text, stat.size, stat.mtimeMs);
+  setLruCache(snapshotCache, path, { key, snapshot });
 
-  if (snapshotCache.size >= MAX_CACHE_ENTRIES) {
-    const oldestKey = snapshotCache.keys().next().value;
-    snapshotCache.delete(oldestKey);
-  }
-  snapshotCache.set(path, { key, snapshot });
-
-  return { conversationId, etag: key, ...snapshot };
+  return {
+    conversationId,
+    etag: key,
+    ...enrichSnapshotTtl(snapshot, path, key, dirs),
+  };
 }

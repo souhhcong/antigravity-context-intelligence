@@ -27,6 +27,7 @@
       <nav class="tabs" role="tablist" aria-label="Context views">
         <button type="button" role="tab" id="tabbtn-overview" data-tab="overview" aria-controls="tab-overview" aria-selected="true" class="tab active">Overview</button>
         <button type="button" role="tab" id="tabbtn-history" data-tab="history" aria-controls="tab-history" aria-selected="false" class="tab">History <span id="tab-turn-badge" class="tab-badge num">0</span></button>
+        <button type="button" role="tab" id="tabbtn-cache" data-tab="cache" aria-controls="tab-cache" aria-selected="false" class="tab">Cache</button>
       </nav>
 
       <div id="tab-overview" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-overview">
@@ -100,7 +101,17 @@
                 <span class="kv-label">Cache TTL</span>
                 <span class="kv-val ttl-val num">
                   <span id="kv-ttl-dot" class="ttl-dot" aria-hidden="true"></span>
-                  <span id="kv-ttl">—</span>
+                  <span class="limit-wrap">
+                    <button id="ttl-btn" type="button" class="limit-btn ttl-btn" aria-haspopup="menu" aria-expanded="false" title="Configure cache TTL estimation">—</button>
+                    <div id="ttl-menu" class="limit-menu hidden" role="menu" aria-label="Cache TTL window">
+                      <button type="button" class="limit-opt" role="menuitemradio" data-ttl="auto">Auto</button>
+                      <button type="button" class="limit-opt" role="menuitemradio" data-ttl="300000">5m</button>
+                      <button type="button" class="limit-opt" role="menuitemradio" data-ttl="600000">10m</button>
+                      <button type="button" class="limit-opt" role="menuitemradio" data-ttl="900000">15m</button>
+                      <button type="button" class="limit-opt" role="menuitemradio" data-ttl="1800000">30m</button>
+                      <button type="button" class="limit-opt" role="menuitemradio" data-ttl="3600000">1h</button>
+                    </div>
+                  </span>
                 </span>
               </div>
               <div class="kv-row">
@@ -109,6 +120,20 @@
               </div>
             </div>
             <div id="cache-models" class="cache-models hidden"></div>
+            <div id="cache-ttl-mode-row" class="kv-row hidden">
+              <span class="kv-label">TTL window</span>
+              <span class="limit-wrap">
+                <button id="ttl-multi-btn" type="button" class="limit-btn" aria-haspopup="menu" aria-expanded="false" title="Configure cache TTL estimation">Auto</button>
+                <div id="ttl-multi-menu" class="limit-menu hidden" role="menu" aria-label="Cache TTL window">
+                  <button type="button" class="limit-opt" role="menuitemradio" data-ttl="auto">Auto</button>
+                  <button type="button" class="limit-opt" role="menuitemradio" data-ttl="300000">5m</button>
+                  <button type="button" class="limit-opt" role="menuitemradio" data-ttl="600000">10m</button>
+                  <button type="button" class="limit-opt" role="menuitemradio" data-ttl="900000">15m</button>
+                  <button type="button" class="limit-opt" role="menuitemradio" data-ttl="1800000">30m</button>
+                  <button type="button" class="limit-opt" role="menuitemradio" data-ttl="3600000">1h</button>
+                </div>
+              </span>
+            </div>
             <div class="kv-row">
               <span class="kv-label">Last output</span>
               <span id="kv-last-out" class="kv-val num">0</span>
@@ -116,6 +141,14 @@
             <div class="kv-row">
               <span class="kv-label">Total output</span>
               <span id="kv-total-out" class="kv-val num">0</span>
+            </div>
+            <div id="kv-total-cached-row" class="kv-row hidden">
+              <span class="kv-label">Total cached</span>
+              <span id="kv-total-cached" class="kv-val num">0</span>
+            </div>
+            <div id="kv-drops-row" class="kv-row hidden">
+              <span class="kv-label">Cache drops</span>
+              <span id="kv-drops" class="kv-val impact-bust num"></span>
             </div>
           </div>
         </section>
@@ -140,19 +173,21 @@
               <div id="turn-detail-secondary" class="turn-detail-line turn-detail-sub"></div>
             </div>
             <div class="chart-wrap">
-              <svg id="history-chart" class="history-chart" viewBox="0 0 360 96" role="img" aria-label="Context size across turns">
+              <svg id="history-chart" class="history-chart" viewBox="0 0 360 132" role="img" aria-label="Context size across turns">
                 <defs>
                   <linearGradient id="ctx-area-grad" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="0%" class="chart-grad-top"/>
                     <stop offset="100%" class="chart-grad-bottom"/>
                   </linearGradient>
                 </defs>
+                <g id="chart-grid"></g>
                 <path id="chart-area" class="chart-area" d=""/>
                 <line id="chart-compact-line" class="chart-compact-line hidden" x1="0" y1="0" x2="360" y2="0"/>
                 <g id="chart-segments"></g>
-                <line id="chart-crosshair" class="chart-crosshair hidden" x1="0" y1="4" x2="0" y2="90"/>
+                <line id="chart-crosshair" class="chart-crosshair hidden" x1="0" y1="12" x2="0" y2="112"/>
                 <g id="chart-dots"></g>
                 <circle id="chart-active-dot" class="chart-active-dot hidden" cx="0" cy="0" r="4"/>
+                <g id="chart-axis"></g>
               </svg>
             </div>
           </div>
@@ -168,6 +203,61 @@
           </button>
           <div id="sec-hogs-body" class="sec-body">
             <div id="hogs-list" class="hogs-list"></div>
+          </div>
+        </section>
+      </div>
+
+      <div id="tab-cache" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabbtn-cache">
+        <section class="collapsible" data-section="survival">
+          <button type="button" class="sec-toggle" aria-expanded="true" aria-controls="sec-survival-body">
+            <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="sec-title">Cache survival</span>
+            <span id="curve-meta" class="sec-meta num">0 calls</span>
+          </button>
+          <div id="sec-survival-body" class="sec-body">
+            <div id="curve-model-tabs" class="chart-legend hidden"></div>
+            <div id="curve-detail" class="turn-detail num">
+              <div id="curve-detail-primary" class="turn-detail-line turn-detail-head">
+                <span id="curve-detail-dot" class="turn-dot hidden" aria-hidden="true"></span>
+                <span id="curve-detail-title">Hover a bin or call for details</span>
+              </div>
+              <div id="curve-detail-secondary" class="turn-detail-line turn-detail-sub"></div>
+            </div>
+            <div class="chart-wrap">
+              <svg id="curve-chart" class="curve-chart" viewBox="0 0 360 148" role="img" aria-label="Empirical cache survival by idle interval">
+                <title>Minutes since previous call started (scale breaks after 5m)</title>
+                <defs>
+                  <linearGradient id="curve-area-grad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" class="curve-grad-top"/>
+                    <stop offset="100%" class="curve-grad-bottom"/>
+                  </linearGradient>
+                </defs>
+                <g id="curve-overflow-bg"></g>
+                <g id="curve-grid"></g>
+                <path id="curve-area" class="curve-area" d=""/>
+                <path id="curve-step-line" class="curve-line" d=""/>
+                <g id="curve-bin-labels"></g>
+                <g id="curve-markers"></g>
+                <g id="curve-obs"></g>
+                <line id="curve-now-line" class="curve-now-line hidden" x1="0" y1="10" x2="0" y2="120"/>
+                <circle id="curve-now-dot" class="curve-now-dot hidden" cx="0" cy="0" r="3.5"/>
+                <line id="curve-crosshair" class="chart-crosshair hidden" x1="0" y1="10" x2="0" y2="120"/>
+                <g id="curve-axis"></g>
+              </svg>
+            </div>
+            <div id="curve-callouts" class="curve-callouts hidden"></div>
+            <div class="curve-stats">
+              <div class="kv-row">
+                <span class="kv-label">Learned TTL</span>
+                <span id="curve-stat-ttl" class="kv-val num">—</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Observed</span>
+                <span id="curve-stat-range" class="kv-val num">—</span>
+              </div>
+            </div>
           </div>
         </section>
       </div>

@@ -26,12 +26,12 @@
 
 ## Features
 
-- **Clean 2-Tab Layout (`Overview` / `History`)** — Keeps your main space focused on active context and cache stats while moving **Turn history** and **Top context hogs** to a dedicated **History** tab.
+- **Clean 3-Tab Layout (`Overview` / `History` / `Cache`)** — Keeps **Overview** focused on active context and cache stats, **History** on **Turn history** and **Top context hogs**, and **Cache** on an empirical binned **Cache survival** step chart (with scale break after 5m, longest hit, and self-eviction / effort-switch detection).
 - **Clean Category Breakdown** — Automatically sorts active categories largest-first across **Assistant**, **Thinking**, **Files**, **Terminal**, **Skills**, **Web**, **MCP tools**, **System prompt**, **Summary** (after `/compact`), **User messages**, and **Free space** with linked hover highlighting.
 - **`Compact alert` Threshold** — Set a token (`128K`–`512K`) or percentage (`75%`–`85%`) reminder to show a marker on the usage bar, a reference line in Turn history, and a `Compact ready` indicator when reached.
 - **Multi-Model Turn History** — Interactive SVG sparkline with separate per-model series lines and a clickable legend to isolate models in Orchestrator sessions, plus zero-shift hover inspection.
 - **Top Context Hogs** — Ranks up to 8 largest individual file reads, shell outputs, web searches, edits, and plans in the session.
-- **Live Cache Telemetry** — Tracks prompt cache hit rate, cached prefix, 5-minute **Cache TTL** countdowns (split per model in Orchestrator / multi-model sessions), new input, last output, and total output using **0 extra LLM tokens**.
+- **Live Cache Telemetry** — Tracks prompt cache hit rate, cached prefix, **Adaptive Learned Cache TTL** (automatically learns fixed cutoffs vs. variable LRU eviction per model from local transcripts, with manual `5m`–`1h` overrides), **Cache-Bust Autopsy** (saved vs. wasted re-prefill tokens and sparkline bust markers for TTL expiry, prefix mutation, model switches, and compaction), new input, last output, and total output using **0 extra LLM tokens**.
 - **Configurable Context Ceiling** — Click the window limit (e.g. `1M`) to switch between **Auto** (model maximum) and fixed ceilings (`128K`, `200K`, `256K`, `400K`, `512K`, `1M`, `2M`).
 - **Native Antigravity Theme** — Adapts seamlessly to Antigravity's light/dark theme tokens and typography (`Google Sans Flex`).
 
@@ -94,7 +94,7 @@ During plan-execute handoffs, the planning model keeps its own prior thinking/th
 
 ### Does Cache TTL reset on every message turn?
 
-Yes. Provider prompt caches use a sliding ~5-minute TTL, so each new turn for a model refreshes that model's timer (and `/compact` resets caches to `Reset`). Because transcripts do not record exact server-side cache expiry timestamps, the countdown is an estimate based on the standard 5-minute window.
+Yes. Each new turn for a model refreshes that model's timer (and `/compact` resets caches to `Reset`). Because providers vary and rarely publish exact TTL rules—some use fixed cutoffs (5m, 15m, 1h) while others use capacity-based LRU caches—Antigravity Context Monitor automatically learns each model's effective TTL window and variance from prefix-retention gaps across your recent local transcripts (starting from a 5m prior until enough boundary samples are observed), or lets you pin a manual window (`5m`–`1h`).
 
 ### Does `Compact alert` trigger `/compact` automatically?
 

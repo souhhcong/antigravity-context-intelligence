@@ -26,6 +26,8 @@
   --c-free: var(--secondary, #e6e7e9);
   --c-ttl-warm: #16a34a;
   --c-ttl-warn: #d97706;
+  --c-ttl-bust: #dc2626;
+  --c-ttl-mutated: #be185d;
 }
 
 :root[data-theme="dark"] {
@@ -52,6 +54,8 @@
   --c-free: var(--secondary, #3f3f46);
   --c-ttl-warm: #22c55e;
   --c-ttl-warn: #f59e0b;
+  --c-ttl-bust: #ef4444;
+  --c-ttl-mutated: #f472b6;
 }
 
 * {
@@ -554,6 +558,16 @@ html, body {
   gap: 6px;
 }
 
+.ttl-btn {
+  color: var(--cm-fg);
+  font-weight: 500;
+  border-bottom-color: color-mix(in srgb, var(--cm-fg-muted) 40%, transparent);
+}
+
+.impact-bust {
+  color: var(--c-ttl-bust);
+}
+
 .ttl-dot {
   width: 7px;
   height: 7px;
@@ -779,7 +793,7 @@ html, body {
 .history-chart {
   display: block;
   width: 100%;
-  height: 96px;
+  height: 132px;
   overflow: visible;
   cursor: crosshair;
 }
@@ -825,7 +839,154 @@ html, body {
   transition: r 100ms ease;
 }
 
+.chart-dot-bust {
+  fill: var(--cm-bg);
+  stroke: var(--c-ttl-bust);
+  stroke-width: 1.75;
+}
+
+.chart-dot-bust[data-bust="prefix_mutated"] {
+  stroke: var(--c-ttl-mutated);
+}
+
 .chart-active-dot {
   stroke: var(--cm-bg);
   stroke-width: 2;
+}
+
+.curve-chart {
+  display: block;
+  width: 100%;
+  height: 148px;
+  overflow: visible;
+  cursor: crosshair;
+}
+
+.curve-overflow-bg {
+  fill: color-mix(in srgb, var(--cm-fg) 4%, transparent);
+}
+
+.curve-bin-pct {
+  fill: var(--cm-fg);
+  font-size: 9.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.curve-bin-n {
+  fill: var(--cm-fg-muted);
+  font-size: 8.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.curve-bin-active {
+  fill: color-mix(in srgb, var(--c-files) 9%, transparent);
+}
+
+.curve-grad-top {
+  stop-color: var(--c-files);
+  stop-opacity: 0.22;
+}
+
+.curve-grad-bottom {
+  stop-color: var(--c-files);
+  stop-opacity: 0.02;
+}
+
+.curve-area {
+  fill: url(#curve-area-grad);
+}
+
+.curve-line {
+  fill: none;
+  stroke: var(--c-files);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.curve-grid-line {
+  stroke: var(--cm-border);
+  stroke-width: 1;
+}
+
+.curve-ref-line {
+  stroke: color-mix(in srgb, var(--cm-fg-muted) 45%, transparent);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.curve-axis-text {
+  fill: var(--cm-fg-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.curve-now-line {
+  stroke: var(--c-ttl-warm);
+  stroke-width: 1.25;
+  stroke-dasharray: 2 2;
+  opacity: 0.85;
+}
+
+.curve-now-line.is-expiring {
+  stroke: var(--c-ttl-warn);
+}
+
+.curve-now-line.is-cold {
+  stroke: var(--cm-fg-muted);
+}
+
+.curve-now-dot {
+  fill: var(--c-ttl-warm);
+  stroke: var(--cm-bg);
+  stroke-width: 1.75;
+}
+
+.curve-now-dot.is-expiring {
+  fill: var(--c-ttl-warn);
+}
+
+.curve-now-dot.is-cold {
+  fill: var(--cm-fg-muted);
+}
+
+.curve-obs-warm {
+  fill: var(--c-files);
+}
+
+.curve-obs-cold {
+  fill: var(--c-ttl-bust);
+}
+
+.curve-obs-effort {
+  fill: var(--cm-bg);
+  stroke: var(--c-ttl-bust);
+  stroke-width: 1.5;
+}
+
+.curve-callouts {
+  margin: 4px 0 6px 20px;
+  padding: 5px 8px;
+  border-left: 2px solid var(--c-ttl-bust);
+  background: color-mix(in srgb, var(--c-ttl-bust) 7%, transparent);
+  border-radius: 0 5px 5px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+}
+
+.curve-callout-item {
+  color: var(--cm-fg-2);
+  line-height: 1.35;
+}
+
+.curve-callout-strong {
+  color: var(--c-ttl-bust);
+  font-weight: 500;
+}
+
+.curve-stats {
+  padding-top: 6px;
 }

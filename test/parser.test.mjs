@@ -4,14 +4,21 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  buildSurvivalSummary,
   classifyTool,
+  clearParserCaches,
   describeToolCall,
+  estimateTtlProfile,
   extractConversationTitle,
+  extractModelEffort,
   formatHeaderModelName,
   formatModelName,
   inferModelContextLimit,
   listRecentConversations,
+  normalizeModelKey,
   parseTranscript,
+  predictCacheWarmProbability,
+  readContextSnapshot,
   unquoteArg,
 } from '../sidecars/context_monitor/parser.mjs';
 
@@ -624,4 +631,537 @@ test('extractConversationTitle and listRecentConversations scan appDataDirs newe
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('normalizeModelKey strips effort suffixes and normalizes casing', () => {
+  assert.equal(normalizeModelKey('Gemini-4-Neon-High'), 'gemini-4-neon');
+  assert.equal(normalizeModelKey('gemini-4-hydrogen-xhigh'), 'gemini-4-hydrogen');
+  assert.equal(normalizeModelKey('claude-sonnet-4-5-medium'), 'claude-sonnet-4-5');
+  assert.equal(normalizeModelKey('gpt-4o-MINIMAL'), 'gpt-4o');
+  assert.equal(normalizeModelKey(''), '');
+  assert.equal(formatModelName('gemini-4-hydrogen-xhigh'), 'Gemini 4 Hydrogen');
+});
+
+test('estimateTtlProfile handles prior, fixed TTL convergence, lower-bound expansion, LRU overlap, and recency decay', () => {
+  const now = Date.parse('2026-12-04T08:00:00Z');
+
+  // 1. Cold start (< 2 observations) -> prior 5m
+  const prior = estimateTtlProfile([{ gapMs: 120_000, warm: true, observedAtMs: now }], { nowMs: now });
+  assert.equal(prior.source, 'prior');
+  assert.equal(prior.regime, 'fixed');
+  assert.equal(prior.ttlMs, 300_000);
+
+  // 2. Fixed ~5m convergence
+  const fixed5m = estimateTtlProfile(
+    [
+      { gapMs: 260_000, warm: true, observedAtMs: now },
+      { gapMs: 285_000, warm: true, observedAtMs: now },
+      { gapMs: 315_000, warm: false, observedAtMs: now },
+      { gapMs: 360_000, warm: false, observedAtMs: now },
+    ],
+    { nowMs: now },
+  );
+  assert.equal(fixed5m.source, 'learned');
+  assert.equal(fixed5m.regime, 'fixed');
+  assert.ok(Math.abs(fixed5m.ttlMs - 300_000) <= 45_000, `expected ~5m, got ${fixed5m.ttlMs}`);
+
+  // 3. Fixed ~15m convergence
+  const fixed15m = estimateTtlProfile(
+    [
+      { gapMs: 780_000, warm: true, observedAtMs: now },
+      { gapMs: 840_000, warm: true, observedAtMs: now },
+      { gapMs: 870_000, warm: true, observedAtMs: now },
+      { gapMs: 930_000, warm: false, observedAtMs: now },
+      { gapMs: 990_000, warm: false, observedAtMs: now },
+    ],
+    { nowMs: now },
+  );
+  assert.equal(fixed15m.source, 'learned');
+  assert.equal(fixed15m.regime, 'fixed');
+  assert.ok(Math.abs(fixed15m.ttlMs - 900_000) <= 135_000, `expected ~15m, got ${fixed15m.ttlMs}`);
+
+  // 4. Warm-only observations exceeding 5m -> lower-bound expansion
+  const lowerBound = estimateTtlProfile(
+    [
+      { gapMs: 360_000, warm: true, observedAtMs: now },
+      { gapMs: 600_000, warm: true, observedAtMs: now },
+    ],
+    { nowMs: now },
+  );
+  assert.equal(lowerBound.source, 'lower-bound');
+  assert.equal(lowerBound.regime, 'fixed');
+  assert.ok(lowerBound.ttlMs > 600_000, `expected > 600s, got ${lowerBound.ttlMs}`);
+
+  // 5. Overlapping warm & cold gaps (LRU cache) -> variable regime + monotonic survival curve
+  const lru = estimateTtlProfile(
+    [
+      { gapMs: 240_000, warm: false, observedAtMs: now },
+      { gapMs: 300_000, warm: true, observedAtMs: now },
+      { gapMs: 420_000, warm: false, observedAtMs: now },
+      { gapMs: 660_000, warm: true, observedAtMs: now },
+      { gapMs: 720_000, warm: false, observedAtMs: now },
+    ],
+    { nowMs: now },
+  );
+  assert.equal(lru.source, 'learned');
+  assert.equal(lru.regime, 'variable');
+  assert.ok(
+    predictCacheWarmProbability(60_000, lru) > predictCacheWarmProbability(600_000, lru),
+    'survival probability should decrease monotonically with elapsed time',
+  );
+
+  // 6. Recency decay: old 5m data (35 days ago) overridden by recent 15m data without false variable regime
+  const oldMs = now - 35 * 24 * 60 * 60 * 1000;
+  const shifted = estimateTtlProfile(
+    [
+      { gapMs: 280_000, warm: true, observedAtMs: oldMs },
+      { gapMs: 320_000, warm: false, observedAtMs: oldMs },
+      { gapMs: 330_000, warm: false, observedAtMs: oldMs },
+      { gapMs: 840_000, warm: true, observedAtMs: now },
+      { gapMs: 870_000, warm: true, observedAtMs: now },
+      { gapMs: 930_000, warm: false, observedAtMs: now },
+      { gapMs: 960_000, warm: false, observedAtMs: now },
+    ],
+    { nowMs: now },
+  );
+  assert.equal(shifted.source, 'learned');
+  assert.equal(shifted.regime, 'fixed');
+  assert.ok(shifted.ttlMs >= 720_000, `expected recent 15m data to win, got ${shifted.ttlMs}`);
+});
+
+test('parseTranscript computes prefix retention, Cache-Bust Autopsy tags, and filters non-TTL transitions', () => {
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-03T10:00:00Z', content: 'start' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T10:00:05Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 20000,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+        tool_calls: [{ name: 'read_file', args: { Path: '"/src/big.ts"' } }],
+      }),
+      // Large new file read drops raw cacheRate to 25%, yet 100% of prior 20K prefix stayed warm -> warm TTL observation
+      JSON.stringify({ step_index: 2, type: 'GENERIC', created_at: '2026-12-03T10:02:05Z', content: 'x'.repeat(192000) }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T10:02:10Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 60000,
+        cache_read_tokens: 20000,
+        output_tokens: 150,
+      }),
+      // 15s later -> prefix mutated (<30s drop), should NOT pollute TTL observations
+      JSON.stringify({ step_index: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-03T10:02:25Z', content: 'retry' }),
+      JSON.stringify({
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T10:02:28Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 80000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+      // 8 minutes later -> ttl_expired (>=30s drop), adds cold TTL observation
+      JSON.stringify({ step_index: 6, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-03T10:10:28Z', content: 'back' }),
+      JSON.stringify({
+        step_index: 7,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T10:10:33Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 82000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: [{ name: 'exit_plan_mode' }],
+      }),
+      // Model/phase switch -> model_switch, NOT ttl_expired
+      JSON.stringify({
+        step_index: 8,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T10:11:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 85000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+      // Compaction checkpoint -> compacted, NOT ttl_expired
+      JSON.stringify({ step_index: 9, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-03T10:12:00Z', output_tokens: 3000 }),
+      JSON.stringify({ step_index: 10, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-03T10:12:05Z', content: 'go' }),
+      JSON.stringify({
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T10:12:10Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 12000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+    ].join('\n'),
+    5000,
+  );
+
+  assert.equal(res.turns[0].cacheEvent, null);
+  assert.equal(res.turns[1].cacheEvent, null);
+  assert.equal(res.turns[2].cacheEvent, 'prefix_mutated');
+  assert.equal(res.turns[3].cacheEvent, 'ttl_expired');
+  assert.equal(res.turns[3].gapMs, 485_000);
+  assert.equal(res.turns[4].cacheEvent, 'model_switch');
+  assert.equal(res.turns[5].cacheEvent, 'compacted');
+
+  assert.equal(res.cache.totalCacheRead, 20000);
+  assert.equal(res.cache.busts.prefixMutated, 1);
+  assert.equal(res.cache.busts.ttlExpired, 1);
+  assert.equal(res.cache.busts.wastedTokens, 80000 + 80000);
+
+  // Only the 2m5s warm hit and 8m5s cold miss should appear in ttlObservations
+  assert.equal(res.ttlObservations.length, 2);
+  assert.deepEqual(
+    res.ttlObservations.map((o) => ({ gapMs: o.gapMs, warm: o.warm })),
+    [
+      { gapMs: 125_000, warm: true },
+      { gapMs: 485_000, warm: false },
+    ],
+  );
+});
+
+test('readContextSnapshot aggregates learned TTL across sibling sessions while preserving ETag fast-path', () => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-ttl-cross-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const id1 = '11111111-1111-2222-3333-444444444444';
+    const id2 = '22222222-1111-2222-3333-444444444444';
+    const logs1 = join(appDir, 'brain', id1, '.system_generated', 'logs');
+    const logs2 = join(appDir, 'brain', id2, '.system_generated', 'logs');
+    mkdirSync(logs1, { recursive: true });
+    mkdirSync(logs2, { recursive: true });
+
+    const now = Date.now();
+    const iso = (offsetMs) => new Date(now + offsetMs).toISOString();
+
+    // Sibling session teaches a ~15m TTL for gemini-4-hydrogen (same effort)
+    writeFileSync(
+      join(logs1, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', created_at: iso(-4_000_000), model: 'gemini-4-hydrogen-high', input_tokens: 30000, cache_read_tokens: 0, output_tokens: 100 }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: iso(-3_160_000), model: 'gemini-4-hydrogen-high', input_tokens: 1000, cache_read_tokens: 30000, output_tokens: 100 }), // 14m warm
+        JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(-2_290_000), model: 'gemini-4-hydrogen-high', input_tokens: 1000, cache_read_tokens: 30000, output_tokens: 100 }), // 14.5m warm
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: iso(-1_330_000), model: 'gemini-4-hydrogen-high', input_tokens: 32000, cache_read_tokens: 0, output_tokens: 100 }), // 16m cold
+      ].join('\n') + '\n',
+    );
+
+    // Active session has only 1 turn (no local gap samples)
+    writeFileSync(
+      join(logs2, 'transcript_full.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(-60_000),
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 25000,
+        cache_read_tokens: 0,
+        output_tokens: 150,
+      }) + '\n',
+    );
+
+    const snap = readContextSnapshot(id2, { appDataDirs: [appDir] });
+    assert.equal(snap.hasData, true);
+    assert.equal(snap.ttlObservations, undefined);
+    assert.equal(snap.survivalEvents, undefined);
+    assert.equal(snap.compactionCount, undefined);
+    assert.equal(snap.cache.ttl.source, 'learned');
+    assert.equal(snap.cache.ttl.sampleCount, 3);
+    assert.ok(Array.isArray(snap.cache.ttl.points));
+    assert.equal(snap.cache.ttl.points.length, 3);
+    assert.equal(snap.cache.survival.totalCalls, 3);
+    assert.ok(snap.cache.ttl.ttlMs >= 720_000, `expected learned ~15m TTL from sibling session, got ${snap.cache.ttl.ttlMs}`);
+    assert.equal(snap.cache.models[0].ttl.source, 'learned');
+    assert.equal(snap.cache.models[0].survival.totalCalls, 3);
+
+    // Repeat fetch with matching ETag still returns unchanged fast-path
+    const repeat = readContextSnapshot(id2, { etag: snap.etag, appDataDirs: [appDir] });
+    assert.equal(repeat.unchanged, true);
+    assert.equal(repeat.etag, snap.etag);
+  } finally {
+    clearParserCaches();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('extractModelEffort and buildSurvivalSummary bin calls, cap dots, and track self-evictions & effort switches', () => {
+  assert.equal(extractModelEffort('Gemini-4-Neon-High'), 'high');
+  assert.equal(extractModelEffort('gemini-4-hydrogen-xhigh'), 'xhigh');
+  assert.equal(extractModelEffort('claude-sonnet-4-5-medium'), 'medium');
+  assert.equal(extractModelEffort('gpt-4o'), '');
+
+  const events = [];
+  for (let i = 0; i < 25; i++) {
+    events.push({
+      gapMs: 10_000 + i * 1000,
+      idleMs: 1000,
+      prevRunMs: 4000,
+      warm: true,
+      retention: 0.99,
+      observedAtMs: 1_000_000 + i * 1000,
+    });
+  }
+  events.push({
+    gapMs: 95_000,
+    idleMs: 1000,
+    prevRunMs: 94_000,
+    warm: false,
+    retention: 0,
+    missedTokens: 50_000,
+    selfEviction: true,
+    observedAtMs: 2_000_000,
+  });
+  events.push({
+    gapMs: 880_000,
+    idleMs: 800_000,
+    prevRunMs: 10_000,
+    warm: true,
+    retention: 0.988,
+    observedAtMs: 3_000_000,
+  });
+  events.push({
+    gapMs: 1_000_000,
+    idleMs: 950_000,
+    prevRunMs: 5_000,
+    warm: false,
+    retention: 0,
+    missedTokens: 60_000,
+    observedAtMs: 4_000_000,
+  });
+  events.push({
+    effortSwitch: true,
+    fromEffort: 'high',
+    toEffort: 'medium',
+    gapMs: 62_000,
+    idleMs: 45_000,
+    prevRunMs: 17_000,
+    warm: false,
+    retention: 0,
+    missedTokens: 104_600,
+    observedAtMs: 5_000_000,
+  });
+
+  const summary = buildSurvivalSummary(events, { excludedCompactions: 2 });
+  assert.equal(summary.totalCalls, 28);
+  assert.equal(summary.hits, 26);
+  assert.equal(summary.misses, 2);
+  assert.equal(summary.bins.length, 8);
+  assert.equal(summary.bins[0].id, '0-1m');
+  assert.equal(summary.bins[0].total, 25);
+  assert.equal(summary.bins[1].id, '1-2m');
+  assert.equal(summary.bins[1].misses, 1);
+  assert.equal(summary.bins[6].id, '10-15m');
+  assert.equal(summary.bins[6].hits, 1);
+  assert.equal(summary.bins[7].id, '>15m');
+  assert.equal(summary.bins[7].misses, 1);
+  assert.equal(summary.longestHit.gapMs, 880_000);
+  assert.equal(summary.longestHit.retention, 0.988);
+  assert.equal(summary.selfEvictions.count, 1);
+  assert.equal(summary.selfEvictions.minRunMs, 94_000);
+  assert.equal(summary.selfEvictions.wastedTokens, 50_000);
+  assert.equal(summary.effortSwitches.count, 1);
+  assert.equal(summary.effortSwitches.missedCount, 1);
+  assert.equal(summary.excludedCompactions, 2);
+  // 0-1m capped at 18 hits + 1 self-eviction + 1 longestHit + 1 >15m miss = 21
+  assert.equal(summary.dots.length, 21);
+
+  const profile = estimateTtlProfile(
+    events.filter((e) => !e.effortSwitch && e.gapMs >= 15_000),
+    { nowMs: 5_000_000 },
+  );
+  assert.ok(profile.points.length <= 60);
+  assert.ok(profile.points[0].ageDays <= profile.points[profile.points.length - 1].ageDays);
+});
+
+test('parseTranscript detects effort switches and self-evictions in survival events', () => {
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-04T07:00:00Z', content: 'go' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-04T07:00:02Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 50000,
+        cache_read_tokens: 0,
+        output_tokens: 300,
+        tool_calls: [{ name: 'read_file', args: { Path: '"/src/a.js"' } }],
+      }),
+      // Long 90s run before finishing
+      JSON.stringify({ step_index: 2, type: 'GENERIC', created_at: '2026-12-04T07:01:32Z', content: 'file body' }),
+      // Next call starts 1s later (idle = 1s <= 5s, prevRun = 90s >= 45s) and misses -> self-eviction
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-04T07:01:33Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 52000,
+        cache_read_tokens: 0,
+        output_tokens: 150,
+      }),
+      // Effort switch high -> medium -> excluded from main survival bins & ttlObservations
+      JSON.stringify({ step_index: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-04T07:02:18Z', content: 'try medium' }),
+      JSON.stringify({
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-04T07:02:20Z',
+        model: 'gemini-4-neon-medium',
+        input_tokens: 53000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+    ].join('\n'),
+    2000,
+  );
+
+  assert.equal(res.turns[2].cacheEvent, 'effort_switch');
+  assert.equal(res.cache.survival.selfEvictions.count, 1);
+  assert.equal(res.cache.survival.effortSwitches.count, 1);
+  assert.equal(res.cache.survival.effortSwitches.samples[0].fromEffort, 'high');
+  assert.equal(res.cache.survival.effortSwitches.samples[0].toEffort, 'medium');
+  assert.equal(res.cache.survival.totalCalls, 1);
+  assert.equal(res.ttlObservations.length, 0);
+});
+
+test('parseTranscript excludes harness SYSTEM_MESSAGE interrupts, incomplete turns, and non-consecutive handoffs from misses while keeping large-output hits warm', () => {
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-04T07:20:00Z', content: 'execute' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T07:20:02Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 50000,
+        cache_read_tokens: 0,
+        output_tokens: 300,
+        tool_calls: [{ name: 'exit_plan_mode' }],
+      }),
+      // Executor starts with huge output (13,700 tokens)
+      JSON.stringify({ step_index: 2, type: 'SYSTEM_MESSAGE', created_at: '2026-12-04T07:20:10Z', content: 'Plan mode is off' }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T07:20:12Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 60000,
+        cache_read_tokens: 0,
+        output_tokens: 13700,
+      }),
+      // Next consecutive Hydrogen turn after huge output: cacheRead == prevCtx -> warm hit
+      JSON.stringify({
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T07:20:55Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 15000,
+        cache_read_tokens: 60000,
+        output_tokens: 200,
+      }),
+      // Harness [plan review due] SYSTEM_MESSAGE drops cache_read_tokens 7s later -> must NOT count as a miss
+      JSON.stringify({ step_index: 5, type: 'SYSTEM_MESSAGE', created_at: '2026-12-04T07:21:02Z', content: '[plan review due]' }),
+      JSON.stringify({
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T07:21:03Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 72000,
+        cache_read_tokens: 4000,
+        output_tokens: 250,
+        tool_calls: [{ name: 'enter_plan_mode' }],
+      }),
+      // Incomplete / errored 0-token turn -> must NOT count as a miss
+      JSON.stringify({
+        step_index: 7,
+        type: 'PLANNER_RESPONSE',
+        status: 'ERROR',
+        created_at: '2026-12-04T07:21:10Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      }),
+      // Non-consecutive Neon return after Hydrogen + SYSTEM_MESSAGE -> must NOT count as a 0m miss on Neon
+      JSON.stringify({
+        step_index: 8,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T07:21:15Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 75000,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+      }),
+    ].join('\n'),
+    5000,
+  );
+
+  // Only the consecutive Hydrogen large-output warm hit should appear in survivalEvents
+  assert.equal(res.survivalEvents.length, 1);
+  assert.equal(res.survivalEvents[0].modelKey, 'gemini-4-hydrogen');
+  assert.equal(res.survivalEvents[0].warm, true);
+  assert.equal(res.cache.busts.prefixMutated, 0);
+  assert.equal(res.cache.busts.ttlExpired, 0);
+  assert.equal(res.turns[3].cacheEvent, null);
+});
+
+test('parseTranscript measures true PLANNER_RESPONSE gap across slow tool approvals and ignores out-of-order backwards timestamps', () => {
+  const res = parseTranscript(
+    [
+      JSON.stringify({
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-03T15:13:23Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 100000,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+        tool_calls: [{ name: 'write_file', args: { Path: '"/src/a.js"' } }],
+      }),
+      // Tool step created 21s after Turn 0, then blocks waiting 5m20s for approval
+      JSON.stringify({ step_index: 1, type: 'GENERIC', created_at: '2026-12-03T15:13:44Z', content: 'written' }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-03T15:19:04Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 110000,
+        cache_read_tokens: 0,
+        output_tokens: 150,
+      }),
+      // Out-of-order / backwards timestamp in rewritten log -> must NOT clamp to 0ms miss
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-03T15:18:50Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 112000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+    ].join('\n'),
+    3000,
+  );
+
+  assert.equal(res.turns[1].gapMs, 341_000);
+  assert.equal(res.turns[2].gapMs, null);
+  assert.equal(res.survivalEvents.length, 1);
+  assert.equal(res.survivalEvents[0].gapMs, 341_000);
+  assert.equal(res.cache.survival.bins[0].total, 0);
+  assert.equal(res.cache.survival.bins[5].id, '5-10m');
+  assert.equal(res.cache.survival.bins[5].misses, 1);
 });
