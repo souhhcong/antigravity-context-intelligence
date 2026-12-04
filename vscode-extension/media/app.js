@@ -324,7 +324,7 @@
         ? 'No compactions observed yet: using priors'
         : `${p.source === 'learned' ? 'Learned' : 'Learning'} from ${p.compactions} compaction${p.compactions === 1 ? '' : 's'} across ${p.sessions} session${p.sessions === 1 ? '' : 's'}`;
     lines.push(
-      `${basis} (base ${fmtTok(p.S)}, +${fmtTok(p.D)}/turn, summary ${fmtTok(p.SUMM)}, ~${Math.round(p.P)}-turn recovery${p.measuredP != null ? `, ${Math.round(p.measuredP)} measured` : ''})`,
+      `${basis} (base ${fmtTok(p.S)}, +${fmtTok(p.D)}/turn${p.O > 0 ? `, ~${fmtTok(p.O)} out/turn` : ''}, summary ${fmtTok(p.SUMM)}, ~${Math.round(p.P)}-turn recovery${p.measuredP != null ? `, ${Math.round(p.measuredP)} measured` : ''})`,
     );
     lines.push(compactionWeightingText(p));
     if (plan.taskProfile && TASK_NOTES[plan.task]) {

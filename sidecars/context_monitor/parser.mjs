@@ -5,7 +5,7 @@ import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 14;
+const PARSER_VERSION = 15;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -315,14 +315,14 @@ function createCompactionRoiTracker() {
 // cached-read units (a = input / cached, b = output / cached):
 //   f(T) = (n·((S+T)/2 + g) + T + K) / (n − P)
 //   token: g = 0,   K = SUMM + P·S
-//   dollar: g = a·D, K = b·SUMM + a·S + P·S
+//   dollar: g = a·D + b·O, K = b·SUMM + a·S + P·S
 // still minimized in closed form (see planCompaction).
 
 /** Turns after a compaction counted as rediscovery when measuring P. */
 export const RECOVERY_WINDOW = 25;
 /** Measured re-ingestion understates P: the paper's 28 measured turns behaved like 55. */
 export const BEHAVIORAL_MULTIPLIER = 1.95;
-const PRIOR_PARAMS = { S: 30_000, D: 1_500, SUMM: 3_000, P: 55 };
+const PRIOR_PARAMS = { S: 30_000, D: 1_500, SUMM: 3_000, P: 55, O: 800 };
 // Pseudo-compactions of prior weight when shrinking a measured P toward the prior.
 const P_PRIOR_WEIGHT = 3;
 const STEADY_WARMUP_TURNS = 10;
@@ -336,6 +336,18 @@ function median(values) {
   if (!v.length) return null;
   const mid = Math.floor(v.length / 2);
   return v.length % 2 ? v[mid] : (v[mid - 1] + v[mid]) / 2;
+}
+
+/** Arithmetic mean with extreme right-tail outliers capped at percentile `p` once n >= 20. */
+function winsorizedMean(values, p = 0.95) {
+  const v = values.filter(Number.isFinite);
+  if (!v.length) return null;
+  if (v.length < 20) return v.reduce((a, b) => a + b, 0) / v.length;
+  const sorted = [...v].sort((a, b) => a - b);
+  const cap = sorted[Math.floor((sorted.length - 1) * p)];
+  let sum = 0;
+  for (const x of v) sum += Math.min(x, cap);
+  return sum / v.length;
 }
 
 function emptyTaskMix() {
@@ -423,7 +435,14 @@ export function buildCompactionLearning(turns = [], { model = '', repeatDistance
     const d = (turns[b].contextTokens - turns[a].contextTokens) / (b - a);
     if (d >= 0) samples.push(d);
   }
-  const D = samples.length >= 5 ? median(samples) : null;
+  const outputSamples = [];
+  for (const i of series) {
+    if (Number.isFinite(turns[i].outputTokens) && turns[i].outputTokens > 0) {
+      outputSamples.push(turns[i].outputTokens);
+    }
+  }
+  const D = samples.length >= 5 ? winsorizedMean(samples) : null;
+  const O = outputSamples.length >= 5 ? winsorizedMean(outputSamples) : null;
 
   const compactions = [];
   for (let j = 0; j < compIdx.length; j++) {
@@ -464,7 +483,9 @@ export function buildCompactionLearning(turns = [], { model = '', repeatDistance
 
   return {
     D,
+    O,
     growthSamples: samples.slice(-MAX_GROWTH_SAMPLES),
+    outputSamples: outputSamples.slice(-MAX_GROWTH_SAMPLES),
     compactions,
     repeatDistances: (repeatDistances || []).slice(-MAX_REPEAT_DISTANCES),
   };
@@ -479,9 +500,11 @@ export function learnCompactionParams(learnings = []) {
   const list = (learnings || []).filter(Boolean);
   const comps = list.flatMap((l) => l.compactions || []);
   const growth = list.flatMap((l) => l.growthSamples || []);
+  const outputs = list.flatMap((l) => l.outputSamples || []);
   const afters = comps.map((c) => c.after).filter((v) => v > 0);
   const summaries = comps.map((c) => c.summary).filter((v) => v > 0);
-  const pooledD = growth.length >= 5 ? Math.max(50, median(growth)) : null;
+  const pooledD = growth.length >= 5 ? Math.max(50, winsorizedMean(growth)) : null;
+  const O = outputs.length >= 5 ? Math.max(0, winsorizedMean(outputs)) : PRIOR_PARAMS.O;
   // Sessions too short (or compacting too often) to measure their own steady
   // growth still contribute recovery, priced at the pooled D.
   const ps = comps
@@ -499,15 +522,20 @@ export function learnCompactionParams(learnings = []) {
   const SUMM = summaries.length ? median(summaries) : PRIOR_PARAMS.SUMM;
   // Recovery cost is linear in P and long-tailed (most compactions are cheap,
   // a few are expensive), so the expected cost needs the mean, not the median.
+  // Keep PRIOR_PARAMS.P as the behavioral floor so clean boundary compactions
+  // don't hide lost reasoning, retries, or pass-rate risk.
   const measuredP = ps.length ? ps.reduce((a, v) => a + v, 0) / ps.length : null;
-  const P = measuredP != null
-    ? Math.min(150, Math.max(8, (ps.length * measuredP * BEHAVIORAL_MULTIPLIER + P_PRIOR_WEIGHT * PRIOR_PARAMS.P) / (ps.length + P_PRIOR_WEIGHT)))
-    : PRIOR_PARAMS.P;
+  const shrunkP =
+    measuredP != null
+      ? (ps.length * measuredP * BEHAVIORAL_MULTIPLIER + P_PRIOR_WEIGHT * PRIOR_PARAMS.P) / (ps.length + P_PRIOR_WEIGHT)
+      : PRIOR_PARAMS.P;
+  const P = Math.min(150, Math.max(PRIOR_PARAMS.P, shrunkP));
 
   const learned = [afters.length > 0, growth.length >= 5, ps.length > 0].filter(Boolean).length;
   return {
     S: Math.round(S),
     D: Math.round(D),
+    O: Math.round(O),
     SUMM: Math.round(SUMM),
     P: Number(P.toFixed(1)),
     measuredP: measuredP != null ? Number(measuredP.toFixed(1)) : null,
@@ -537,10 +565,10 @@ export function compactionCostWeights(pricing) {
   };
 }
 
-/** Per-turn growth cost g and per-compaction overhead K of the cycle-cost model. */
-function cycleCostTerms({ S, D, SUMM, P, weights }) {
+/** Per-turn growth/output cost g and per-compaction overhead K of the cycle-cost model. */
+function cycleCostTerms({ S, D, SUMM, P, O = 0, weights }) {
   if (!weights) return { g: 0, K: SUMM + P * S };
-  return { g: weights.input * D, K: weights.output * SUMM + weights.input * S + P * S };
+  return { g: weights.input * D + weights.output * O, K: weights.output * SUMM + weights.input * S + P * S };
 }
 
 /**
@@ -583,6 +611,7 @@ export function planCompaction(rawParams, { task = 'mixed', repeatDistances = nu
     ...rawParams,
     S: num(rawParams?.S, PRIOR_PARAMS.S, 0),
     D: num(rawParams?.D, PRIOR_PARAMS.D, 1),
+    O: num(rawParams?.O, 0, 0),
     SUMM: num(rawParams?.SUMM, PRIOR_PARAMS.SUMM, 0),
     P: num(rawParams?.P, PRIOR_PARAMS.P, 0),
     weights,
@@ -606,7 +635,7 @@ export function planCompaction(rawParams, { task = 'mixed', repeatDistances = nu
 
   let target = optimum;
   if (task === 'building' || task === 'understanding') target = optimum + 0.4 * (hi - optimum);
-  else if (task === 'pr') target = optimum - 0.4 * (optimum - lo);
+  else if (task === 'pr') target = optimum - 0.2 * (optimum - lo);
 
   const round = (v) => Math.round(v / 1000) * 1000;
   const out = {
@@ -621,6 +650,7 @@ export function planCompaction(rawParams, { task = 'mixed', repeatDistances = nu
     params: {
       S: params.S,
       D: params.D,
+      O: params.O,
       SUMM: params.SUMM,
       P: params.P,
       g: Number(g.toFixed(3)),

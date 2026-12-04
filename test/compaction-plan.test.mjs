@@ -112,23 +112,29 @@ test('repeat-distance coverage reports how many re-references fit under the targ
   assert.equal(planCompaction(PAPER, { repeatDistances: dists.slice(0, 5) }).coverage, null);
 });
 
-test('learnCompactionParams falls back to priors, then shrinks measured P toward them', () => {
+test('learnCompactionParams falls back to priors, then shrinks measured P toward them with a behavioral floor', () => {
   const prior = learnCompactionParams([]);
-  assert.deepEqual([prior.S, prior.D, prior.SUMM, prior.P, prior.source], [30_000, 1_500, 3_000, 55, 'prior']);
+  assert.deepEqual([prior.S, prior.D, prior.O, prior.SUMM, prior.P, prior.source], [30_000, 1_500, 800, 3_000, 55, 'prior']);
 
   const growthSamples = [1_000, 1_200, 1_100, 900, 1_000, 1_050];
   const one = learnCompactionParams([{ growthSamples, compactions: [{ before: 400_000, after: 20_000, summary: 5_000, pRedisc: 10 }] }]);
   assert.equal(one.S, 20_000);
   assert.equal(one.SUMM, 5_000);
-  assert.equal(one.D, 1_025);
+  assert.equal(one.D, 1_042);
   assert.equal(one.measuredP, 10);
-  assert.equal(one.P, Number(((10 * BEHAVIORAL_MULTIPLIER + 3 * 55) / 4).toFixed(1)));
+  assert.equal(one.P, 55);
   assert.equal(one.source, 'learning');
+
+  // Heavy rediscovery still shrinks upward toward the behavioral multiplier.
+  const heavy = learnCompactionParams([{ growthSamples, compactions: [{ before: 400_000, after: 20_000, summary: 5_000, pRedisc: 50 }] }]);
+  assert.equal(heavy.measuredP, 50);
+  assert.equal(heavy.P, Number(((50 * BEHAVIORAL_MULTIPLIER + 3 * 55) / 4).toFixed(1)));
 
   // Long tail: mean, not median, carries the expensive compaction.
   const comps = [2, 3, 4, 40].map((pRedisc) => ({ before: 400_000, after: 25_000, summary: 4_000, pRedisc }));
   const many = learnCompactionParams([{ growthSamples, compactions: comps }, { compactions: [] }]);
   assert.equal(many.measuredP, 12.3);
+  assert.equal(many.P, 55);
   assert.equal(many.source, 'learned');
   assert.equal(many.sessions, 2);
   assert.equal(many.measuredCompactions, 4);
@@ -252,4 +258,46 @@ test('a 128K window puts the cap below the floor and keeps the band at the cap',
   assert.equal(plan.floor, 113_000);
   const c = clampCompactionPlan(plan, 128_000);
   assert.deepEqual([c.target, c.lo, c.hi, c.capped, c.floorAboveCap], [108_800, 108_800, 108_800, true, true]);
+});
+
+test('learnCompactionParams uses winsorized mean growth so right-skewed file-read spikes count without letting a single outlier dominate', () => {
+  const growthSamples = [
+    ...Array(16).fill(1_000),
+    10_000,
+    10_000,
+    10_000,
+    200_000,
+  ];
+  const learned = learnCompactionParams([{ growthSamples, compactions: [] }]);
+  // Sorted p95 index = Math.floor(19 * 0.95) = 18 -> cap = 10_000.
+  // Mean with 200_000 winsorized to 10_000: (16 * 1_000 + 4 * 10_000) / 20 = 2_800.
+  assert.equal(learned.D, 2_800);
+  assert.ok(learned.D > 1_000, 'captures right-skewed spike tail above median');
+  assert.ok(learned.D < 5_000, 'winsorizes single extreme outlier');
+});
+
+test('per-turn output tokens O are learned, ignored when token-weighted, and priced when dollar-weighted', () => {
+  const turns = series(40, { d: 1_500 }).map((t) => ({ ...t, outputTokens: 1_000 }));
+  const learning = buildCompactionLearning(turns);
+  assert.equal(learning.O, 1_000);
+  const pooled = learnCompactionParams([learning]);
+  assert.equal(pooled.O, 1_000);
+
+  const claude = { input: 4, cachedInput: 0.4, output: 20 };
+  const tokNoOut = planCompaction(PAPER);
+  const tokWithOut = planCompaction({ ...PAPER, O: 1_000 });
+  assert.equal(tokWithOut.optimum, tokNoOut.optimum);
+
+  const dolNoOut = planCompaction(PAPER, { pricing: claude });
+  const dolWithOut = planCompaction({ ...PAPER, O: 1_000 }, { pricing: claude });
+  assert.ok(dolWithOut.optimum > dolNoOut.optimum, `${dolWithOut.optimum} vs ${dolNoOut.optimum}`);
+  assert.equal(dolWithOut.params.O, 1_000);
+
+  const p = { ...PAPER, O: 1_000, weights: dolWithOut.params.weights };
+  const grid = gridOptimum(p, 150_000, 1_500_000);
+  assert.ok(Math.abs(dolWithOut.optimum - grid.T) <= 1_000, `${dolWithOut.optimum} vs grid ${grid.T}`);
+  const best = cycleCost(dolWithOut.optimum, p);
+  for (const edge of [dolWithOut.lo, dolWithOut.hi]) {
+    assert.ok(Math.abs(cycleCost(edge, p) / best - 1.1) < 0.01, `edge ${edge}`);
+  }
 });
