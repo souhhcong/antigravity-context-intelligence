@@ -1527,3 +1527,82 @@ test('deadWeight is empty for a transcript without superseded reads', () => {
     topItems: [],
   });
 });
+
+test('listRecentConversations keeps a newer subagent transcript out of Auto selection', () => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-subsel-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const parent = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const child = 'bbbbbbbb-1111-2222-3333-444444444444';
+    const other = 'cccccccc-1111-2222-3333-444444444444';
+    const file = (id) => {
+      const dir = join(appDir, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      return join(dir, 'transcript.jsonl');
+    };
+    const write = (id, steps, at) => {
+      const f = file(id);
+      writeFileSync(f, steps.map((s) => JSON.stringify(s)).join('\n') + '\n');
+      utimesSync(f, at, at);
+    };
+    write(other, [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'old' }], new Date('2026-12-03T09:00:00Z'));
+    write(
+      parent,
+      [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'parent' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 500_000, cache_read_tokens: 0, tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Checker' } }] },
+        { step_index: 2, type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{ "conversationId": "${child}" }` },
+      ],
+      new Date('2026-12-03T10:00:00Z'),
+    );
+    write(child, [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'child' }], new Date('2026-12-03T11:00:00Z'));
+
+    assert.deepEqual(listRecentConversations({ appDataDirs: [appDir], limit: 1 }).map((c) => c.id), [parent]);
+    assert.deepEqual(listRecentConversations({ appDataDirs: [appDir] }).map((c) => c.id), [parent, other]);
+    const all = listRecentConversations({ appDataDirs: [appDir], excludeSubagents: false });
+    assert.deepEqual(all.map((c) => [c.id, c.isSubagent]), [[child, true], [parent, false], [other, false]]);
+
+    // A transcript that spawns nothing still lists as a normal session.
+    readContextSnapshot(parent, { appDataDirs: [appDir], pricing: {} });
+    assert.deepEqual(listRecentConversations({ appDataDirs: [appDir], limit: 1 }).map((c) => c.id), [parent], 'reuses the cached snapshot');
+  } finally {
+    clearParserCaches();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('subagent rollups past the cap report how many children the totals cover', () => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-subcap-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const parent = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const kids = Array.from({ length: 25 }, (_, i) => `${(0xb0000000 + i).toString(16)}-1111-2222-3333-444444444444`);
+    const dir = (id) => {
+      const d = join(appDir, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(d, { recursive: true });
+      return d;
+    };
+    const steps = [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' }];
+    kids.forEach((id, i) => {
+      steps.push({ step_index: steps.length, type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 0, tool_calls: [{ name: 'invoke_subagent', args: { Role: `R${i}` } }] });
+      steps.push({ step_index: steps.length, type: 'GENERIC', status: 'DONE', content: `{ "conversationId": "${id}" }` });
+      writeFileSync(
+        join(dir(id), 'transcript.jsonl'),
+        JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', model: 'gemini-3.8-flash-high', input_tokens: 10_000, cache_read_tokens: 0, output_tokens: 0 }) + '\n',
+      );
+    });
+    writeFileSync(join(dir(parent), 'transcript_full.jsonl'), steps.map((s) => JSON.stringify(s)).join('\n') + '\n');
+
+    const sub = readContextSnapshot(parent, { appDataDirs: [appDir], pricing: {} }).subagents;
+    assert.equal(sub.count, 25);
+    assert.equal(sub.shown, 24);
+    assert.equal(sub.truncated, true);
+    assert.equal(sub.items.length, 24);
+    assert.equal(sub.inputTokens, 240_000, 'totals cover the shown children only');
+  } finally {
+    clearParserCaches();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

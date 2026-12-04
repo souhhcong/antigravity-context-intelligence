@@ -1345,6 +1345,14 @@ test('subagents roll up in a collapsed section that lists each child and opens i
   assert.ok(app.$('sec-subagents').classList.contains('hidden'));
 });
 
+test('a capped subagent rollup labels its totals as partial', async () => {
+  const s = orchestratorSnap(6);
+  s.subagents = { ...subagentRollup(), count: 25, shown: 24, truncated: true, totalTokens: 240_000, inputTokens: 240_000, cachedTokens: 0, outputTokens: 0, cacheRate: 0, cost: 0 };
+  const app = await bootApp({ snapshot: s });
+  assert.equal(app.$('subagents-meta').textContent, '25 (first 24 shown) · ≥240.0K tok · 0% cached');
+  assert.match(app.$('subagents-meta').title, /lower bounds/);
+});
+
 // ---- Optimal compaction (Auto alert) ----------------------------------------
 
 function planFixture(over = {}) {

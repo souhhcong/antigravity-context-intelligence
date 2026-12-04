@@ -16,6 +16,7 @@ const snapshotCache = new Map();
 const ttlObsCache = new Map();
 const crossSessionScanCache = new Map();
 const subagentCache = new Map();
+const childIdCache = new Map();
 const MAX_CACHE_ENTRIES = 64;
 
 const FILE_READ_TOOLS = new Set([
@@ -983,17 +984,65 @@ function collectTranscriptCandidates(appDataDirs) {
 }
 
 /**
- * List recent Antigravity conversations across app data directories, newest first.
+ * Child conversation ids a transcript spawned with `invoke_subagent`, cached per
+ * file stat. Reuses a fresh snapshot or learning entry when one exists, the
+ * incremental line cache for transcripts already being followed, and skips
+ * parsing files that never mention `invoke_subagent`.
  */
-export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit = 20 } = {}) {
+function transcriptChildIds(c) {
+  const key = `v${PARSER_VERSION}:${c.ino}:${c.size}:${c.mtimeMs}`;
+  const cached = childIdCache.get(c.path);
+  if (cached && cached.key === key) return cached.ids;
+  let ids = null;
+  const snap = snapshotCache.get(c.path);
+  if (snap && snap.key === key) ids = (snap.snapshot?.subagentLinks || []).map((l) => l.id);
+  const learned = ids ? null : ttlObsCache.get(c.path);
+  if (learned && learned.key === key) ids = learned.childIds || [];
+  if (!ids) {
+    try {
+      if (lineCache.has(c.path)) {
+        ids = findSubagentLinks(readTranscriptSteps(c.path)).map((l) => l.id);
+      } else {
+        const text = readFileSync(c.path, 'utf-8');
+        ids = text.includes('invoke_subagent') ? findSubagentLinks(parseJsonLines(text)).map((l) => l.id) : [];
+      }
+    } catch {
+      ids = [];
+    }
+  }
+  setLruCache(childIdCache, c.path, { key, ids });
+  return ids;
+}
+
+/** Ids of conversations that a recent transcript spawned as a subagent. */
+function knownSubagentIds(candidates) {
+  const ids = new Set();
+  for (const c of candidates.slice(0, CROSS_SESSION_LIMIT)) {
+    for (const id of transcriptChildIds(c)) ids.add(id);
+  }
+  return ids;
+}
+
+/**
+ * List recent Antigravity conversations across app data directories, newest first.
+ *
+ * Subagent transcripts (children a recent conversation spawned with
+ * `invoke_subagent`) are left out by default: a child writes last while its
+ * parent waits, so "latest" would otherwise jump to the child. Pass
+ * `excludeSubagents: false` to list them too, flagged `isSubagent: true`.
+ */
+export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit = 20, excludeSubagents = true } = {}) {
   const { candidates } = collectTranscriptCandidates(appDataDirs);
-  return candidates.slice(0, Math.max(0, limit)).map((c) => ({
+  const childIds = knownSubagentIds(candidates);
+  const list = excludeSubagents ? candidates.filter((c) => !childIds.has(c.id)) : candidates;
+  return list.slice(0, Math.max(0, limit)).map((c) => ({
     id: c.id,
     path: c.path,
     appName: c.appName,
     mtimeMs: c.mtimeMs,
     size: c.size,
     title: extractConversationTitle(c.path),
+    isSubagent: childIds.has(c.id),
   }));
 }
 
@@ -1329,6 +1378,7 @@ export function clearParserCaches() {
   ttlObsCache.clear();
   crossSessionScanCache.clear();
   subagentCache.clear();
+  childIdCache.clear();
   pricingFileCache = { path: '', sig: '', overrides: {} };
   lineCache.clear();
   parserStats.fullReads = 0;
@@ -3079,6 +3129,9 @@ export function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {
   const cachedTokens = sum('cachedTokens');
   return {
     count: links.length,
+    // Totals cover the first `shown` children only when `truncated`.
+    shown: items.length,
+    truncated: links.length > items.length,
     found: items.filter((it) => it.found).length,
     turns: sum('turns'),
     inputTokens,
