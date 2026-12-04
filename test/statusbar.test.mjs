@@ -216,7 +216,8 @@ test('activated extension applies the new settings and reacts to config changes'
   );
   process.env.HOME = root;
   process.env.USERPROFILE = root;
-  delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  // Isolate from /mnt/<drive>/Users/*/.gemini when running inside WSL.
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, '.gemini', 'antigravity', 'sidecar_data', 'test');
 
   const store = new Map();
   const globalState = { get: (k) => store.get(k), update: async (k, v) => store.set(k, v) };
