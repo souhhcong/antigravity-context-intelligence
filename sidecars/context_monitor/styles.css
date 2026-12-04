@@ -1326,3 +1326,46 @@ button.waste-row:focus-visible {
     max-width: calc(100vw - 20px);
   }
 }
+
+/* Subagent rollup: reuses the reclaimable-list rows. */
+.sub-list {
+  margin-top: 0;
+}
+
+.waste-dot[data-reason="subagent"] {
+  background: var(--cm-fg-muted);
+}
+
+.waste-dot[data-reason="subagent-heavy"] {
+  background: var(--c-ttl-warn);
+}
+
+.waste-dot[data-reason="subagent-missing"] {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--cm-fg-muted);
+}
+
+.sub-note {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--cm-fg-muted);
+}
+
+/* Learned near-optimal compaction band (Auto compact alert). */
+.compact-band {
+  position: absolute;
+  top: 8px;
+  height: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--c-ttl-warn) 55%, transparent);
+  pointer-events: none;
+}
+
+.chart-compact-band {
+  fill: var(--c-ttl-warn);
+  opacity: 0.07;
+}
+
+.compact-status.window {
+  color: var(--c-ttl-warn);
+}

@@ -459,3 +459,16 @@ test('webview saveExport messages round-trip through the save dialog', async (t)
   await onMessage({ type: 'saveExport', reqId: 8, ...pngReq({ filename: 'x.exe' }) });
   assert.deepEqual(posted.at(-1), { type: 'saveExportResult', reqId: 8, result: { error: 'Invalid filename' } });
 });
+
+test('status bar Auto compact alert follows the learned plan, capped at 85% of the window', () => {
+  const plan = { target: 300_000, optimum: 300_000, floor: 140_000, lo: 228_000, hi: 434_000 };
+  const s = { ...snap(), compactionPlan: plan };
+  const auto = view(s, {}, { uiSettings: { 'agy-ctx-compact-at': 'auto' } });
+  assert.match(auto.tooltip, /Compact alert: 300\.0K \(Auto · band 228\.0K–434\.0K\)/);
+
+  const capped = view(s, {}, { uiSettings: { 'agy-ctx-limit': '200000', 'agy-ctx-compact-at': 'auto' } });
+  assert.match(capped.tooltip, /Compact alert: 170\.0K/);
+
+  // No plan yet → no alert.
+  assert.doesNotMatch(view(snap(), {}, { uiSettings: { 'agy-ctx-compact-at': 'auto' } }).tooltip, /Compact alert/);
+});

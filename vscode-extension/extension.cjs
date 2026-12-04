@@ -151,7 +151,7 @@ function sanitizeUiSetting(key, value) {
     return v === 'auto' || (Number.isFinite(n) && n > 0 && n <= 10_000_000) ? v : null;
   }
   if (key === UI_SETTING_KEYS.compactAt) {
-    if (v === 'off') return v;
+    if (v === 'off' || v === 'auto') return v;
     const pct = /^pct:(\d{1,3})$/.exec(v);
     if (pct) return Number(pct[1]) > 0 && Number(pct[1]) <= 100 ? v : null;
     const n = Number(v);
@@ -168,9 +168,14 @@ function resolveLimit(snap, limitSetting) {
 }
 
 /** The panel's compact alert threshold in tokens, or null when off. */
-function resolveCompactTarget(compactSetting, limit) {
+function resolveCompactTarget(compactSetting, limit, snap = null) {
   const s = String(compactSetting || 'off');
   if (s === 'off') return null;
+  if (s === 'auto') {
+    const target = snap?.compactionPlan?.target;
+    if (!(target > 0)) return null;
+    return limit > 0 ? Math.min(target, Math.round(limit * 0.85)) : target;
+  }
   if (s.startsWith('pct:')) {
     const pct = Number(s.slice(4));
     return Number.isFinite(pct) && pct > 0 && limit > 0 ? Math.round((limit * pct) / 100) : null;
@@ -195,7 +200,7 @@ function buildStatusBarView(
     return { text: '$(pulse) Context', tooltip: null, warning: false };
   }
   const limit = resolveLimit(snap, uiSettings[UI_SETTING_KEYS.limit]);
-  const compactTarget = resolveCompactTarget(uiSettings[UI_SETTING_KEYS.compactAt], limit);
+  const compactTarget = resolveCompactTarget(uiSettings[UI_SETTING_KEYS.compactAt], limit, snap);
   const ctx = snap.currentContext || 0;
   const pct = limit > 0 ? Math.round((ctx / limit) * 100) : 0;
   const cache = snap.cache || {};
@@ -223,7 +228,9 @@ function buildStatusBarView(
   if (warning) ctxLine = `$(warning) ${ctxLine}`;
   lines.push(ctxLine);
   if (compactTarget != null) {
-    lines.push(`Compact alert: ${fmtTok(compactTarget)}${compactReached ? ' — **reached**' : ''}`);
+    const plan = uiSettings[UI_SETTING_KEYS.compactAt] === 'auto' ? snap.compactionPlan : null;
+    const band = plan && plan.hi > plan.lo ? ` (Auto · band ${fmtTok(plan.lo)}–${fmtTok(plan.hi)})` : '';
+    lines.push(`Compact alert: ${fmtTok(compactTarget)}${band}${compactReached ? ' — **reached**' : ''}`);
   }
   lines.push(`Cache: **${cachePct}%** · Turns: **${snap.turnCount || 0}**`);
   const ttlParts = [describeTtl(cache.ttl)];
@@ -451,7 +458,16 @@ function activate(context) {
     const statusBarWarnings = cfg.get('statusBarWarnings', true) !== false;
     const rawWarn = Number(cfg.get('warnAtPercent', DEFAULT_WARN_AT_PERCENT));
     const warnAtPercent = Number.isFinite(rawWarn) ? Math.max(50, Math.min(100, rawWarn)) : DEFAULT_WARN_AT_PERCENT;
-    return { showStatusBar, pollIntervalMs, showCacheIndicator, statusBarWarnings, warnAtPercent };
+    const rawPricing = cfg.get('modelPricing', {});
+    const modelPricing = rawPricing && typeof rawPricing === 'object' && !Array.isArray(rawPricing) ? rawPricing : {};
+    return { showStatusBar, pollIntervalMs, showCacheIndicator, statusBarWarnings, warnAtPercent, modelPricing };
+  }
+
+  /** Pricing for cost estimates: the pricing file, with the `modelPricing` setting on top. */
+  function snapshotPricing(parser) {
+    const fromFile = typeof parser.loadPricingOverrides === 'function' ? parser.loadPricingOverrides() : {};
+    const fromSettings = getConfig().modelPricing;
+    return Object.keys(fromSettings).length ? { ...fromFile, ...fromSettings } : fromFile;
   }
 
   const themeColor = (id) => (typeof vscode.ThemeColor === 'function' ? new vscode.ThemeColor(id) : undefined);
@@ -506,7 +522,7 @@ function activate(context) {
         return;
       }
       const etag = force || session.id !== lastStatusConvId ? '' : lastStatusEtag;
-      const snap = parser.readContextSnapshot(session.id, { etag });
+      const snap = parser.readContextSnapshot(session.id, { etag, pricing: snapshotPricing(parser) });
       lastStatusConvId = session.id;
       if (snap.etag) lastStatusEtag = snap.etag;
       if (!snap.unchanged) {
@@ -583,7 +599,7 @@ function activate(context) {
           }
           const etag = session.id === lastServedConvId && typeof msg.etag === 'string' ? msg.etag : '';
           lastServedConvId = session.id;
-          const data = parser.readContextSnapshot(session.id, { etag });
+          const data = parser.readContextSnapshot(session.id, { etag, pricing: snapshotPricing(parser) });
           if (!data.unchanged) {
             lastStatusConvId = session.id;
             if (data.etag) lastStatusEtag = data.etag;

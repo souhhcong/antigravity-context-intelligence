@@ -1156,3 +1156,298 @@ test('the reclaimable list hides with its hint', async () => {
   assert.ok(app.$('waste-list').classList.contains('hidden'));
   assert.equal(app.$('waste-list').children.length, 0);
 });
+
+// ---- Compaction ROI, cache-break causes, cost, subagents --------------------
+
+test('hovering a compaction turn shows before → after and the re-read cost', async () => {
+  const compaction = {
+    beforeTokens: 412_000,
+    afterTokens: 18_000,
+    reReadFiles: 3,
+    reReadTokens: 19_000,
+    files: ['a.js', 'b.js', 'c.js'],
+    windowTurns: 10,
+    windowSize: 10,
+  };
+  const turns = [
+    turn(1, 100_000),
+    turn(2, 412_000),
+    turn(3, 18_000, { compacted: true, cacheEvent: 'compacted', deltaTokens: -394_000, cacheRate: 0, compaction }),
+  ];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  pointer(app.$('history-chart'), 'pointermove', 319);
+  assert.equal(app.hooks.state.hoverTurnIdx, 2);
+  assert.equal(app.$('turn-detail-cause').textContent, '3 files re-read (+19.0K)');
+  assert.equal(app.$('turn-detail-cause').classList.contains('hidden'), false);
+  assert.equal(app.$('turn-detail-secondary').textContent, '412.0K → 18.0K (−96%) · 0% cached');
+  assert.match(app.$('turn-detail-secondary').title, /a\.js, b\.js, c\.js/);
+
+  // While the window is still open it says so; no re-reads is reported plainly.
+  app.setSnapshot(snap({ turns: [turns[0], turns[1], { ...turns[2], compaction: { ...compaction, reReadFiles: 0, reReadTokens: 0, files: [], windowTurns: 4 } }] }));
+  await app.pollNow();
+  pointer(app.$('history-chart'), 'pointermove', 319);
+  assert.equal(app.$('turn-detail-cause').textContent, 'no re-reads · 4/10 turns so far');
+});
+
+test('a pending checkpoint shows before → estimated after', async () => {
+  const turns = [
+    turn(1, 100_000),
+    turn(2, 180_000),
+    {
+      ...turn(3, 30_000),
+      modelName: '',
+      model: '',
+      isCheckpoint: true,
+      compacted: true,
+      cacheEvent: 'compacted',
+      deltaTokens: -150_000,
+      outputTokens: 8_000,
+      compaction: { beforeTokens: 180_000, afterTokens: 30_000, reReadFiles: 0, reReadTokens: 0, files: [], windowTurns: 0, windowSize: 10, pending: true },
+    },
+  ];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  pointer(app.$('history-chart'), 'pointermove', 400);
+  assert.equal(app.$('turn-detail-secondary').textContent, '180.0K → ~30.0K (−83%) · summary 8.0K');
+});
+
+test('cache-break hover names the cause instead of a generic tag', async () => {
+  const cacheBreak = { kind: 'skill', label: 'Skill loaded: deploy/SKILL.md', detail: '/u/skills/deploy/SKILL.md', others: ['Harness re-prompt'], missedTokens: 20_000 };
+  const turns = [
+    turn(1, 10_000),
+    turn(2, 20_000, { deltaTokens: 10_000 }),
+    turn(3, 21_000, { cacheEvent: 'prefix_mutated', gapMs: 3_000, cacheRate: 0, missedCacheTokens: 20_000, cacheBreak }),
+  ];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  pointer(app.$('history-chart'), 'pointermove', 319);
+  assert.match(app.$('turn-detail-secondary').textContent, /Prefix mutated \(3s\): Skill loaded: deploy\/SKILL\.md$/);
+  assert.equal(
+    app.$('turn-detail-secondary').title,
+    'Skill loaded: deploy/SKILL.md: /u/skills/deploy/SKILL.md · Also: Harness re-prompt · 20.0K re-prefilled',
+  );
+
+  // A harness-driven reset is not a bust, but still explained.
+  const harness = { kind: 'system_message', label: 'Harness injection: plan-mode notice', detail: 'Plan mode is off', others: [], missedTokens: 20_000 };
+  app.setSnapshot(snap({ turns: [turns[0], turns[1], turn(3, 21_000, { cacheRate: 0, cacheBreak: harness })] }));
+  await app.pollNow();
+  pointer(app.$('history-chart'), 'pointermove', 319);
+  assert.match(app.$('turn-detail-secondary').textContent, /Cache reset: Harness injection: plan-mode notice$/);
+});
+
+test('cache drops tooltip breaks prefix mutations down by cause', async () => {
+  const s = snap();
+  s.cache.busts = { ttlExpired: 1, prefixMutated: 3, wastedTokens: 60_000, causes: { unknown: 1, skill: 2 } };
+  const app = await bootApp({ snapshot: s });
+  assert.equal(
+    app.$('kv-drops').title,
+    '1 TTL expired, 3 prefix mutated (2 skill loaded, 1 no visible cause) · 60.0K tokens re-prefilled',
+  );
+});
+
+function costSummary(extra = {}) {
+  return {
+    currency: 'USD',
+    total: 32.52,
+    saved: 110.59,
+    lost: 4.56,
+    estimated: true,
+    models: [
+      { modelName: 'Orchestrator', turns: 40, cost: 22.19, pricing: { input: 4, cachedInput: 0.4, output: 20, source: 'default', estimated: true } },
+      { modelName: 'Gemini 4 Hydrogen', turns: 172, cost: 10.33, pricing: { input: 1.25, cachedInput: 0.125, output: 10, source: 'override', estimated: false } },
+    ],
+    delegation: {
+      orchestrator: 'Orchestrator',
+      executors: ['Gemini 4 Hydrogen'],
+      orchestratorCost: 22.19,
+      executorCost: 10.33,
+      executorTurns: 172,
+      executorAtOrchestratorCost: 31.18,
+      saved: 20.85,
+    },
+    ...extra,
+  };
+}
+
+test('the cache section shows estimated cost, cache savings and the delegation split', async () => {
+  const app = await bootApp({ snapshot: snap({ cost: costSummary() }) });
+  assert.equal(app.$('kv-cost-row').classList.contains('hidden'), false);
+  assert.equal(app.$('kv-cost').textContent, '≈$32.5');
+  assert.match(app.$('kv-cost').title, /^Orchestrator: \$22\.2 over 40 turns \(\$4 in \/ \$0\.4 cached \/ \$20 out per MTok, estimated\)/);
+  assert.match(app.$('kv-cost').title, /Gemini 4 Hydrogen: \$10\.3 over 172 turns \(\$1\.25 in \/ \$0\.125 cached \/ \$10 out per MTok, override\)/);
+  assert.match(app.$('kv-cost').title, /context-monitor-pricing\.json/);
+  assert.equal(app.$('kv-cache-saved').textContent, '≈$111 saved · $4.56 lost');
+  assert.equal(app.$('kv-delegation').textContent, '≈$20.9 saved');
+  assert.equal(
+    app.$('kv-delegation').title,
+    'Gemini 4 Hydrogen ran 172 turns for $10.3; on Orchestrator the same tokens would cost $31.2. Orchestrator itself: $22.2',
+  );
+
+  // Exact prices, no cache activity, no hand-off.
+  app.setSnapshot(
+    snap({ cost: costSummary({ estimated: false, saved: 0, lost: 0, delegation: null, total: 0.004, models: [costSummary().models[1]] }) }),
+  );
+  await app.pollNow();
+  assert.equal(app.$('kv-cost').textContent, '<$0.01');
+  assert.ok(app.$('kv-cache-saved-row').classList.contains('hidden'));
+  assert.ok(app.$('kv-delegation-row').classList.contains('hidden'));
+
+  app.setSnapshot(snap());
+  await app.pollNow();
+  assert.ok(app.$('kv-cost-row').classList.contains('hidden'));
+});
+
+function subagentRollup() {
+  return {
+    count: 2,
+    found: 1,
+    turns: 56,
+    inputTokens: 3_265_562,
+    cachedTokens: 2_878_608,
+    outputTokens: 49_801,
+    totalTokens: 3_315_363,
+    cacheRate: 0.8815,
+    cost: 1.34,
+    costEstimated: true,
+    items: [
+      { id: 'bbbbbbbb-1111-2222-3333-444444444444', role: 'Smoke Tester', type: 'browser', turn: 2, found: true, modelName: 'Gemini 4 Hydrogen', turns: 56, inputTokens: 3_265_562, cachedTokens: 2_878_608, outputTokens: 49_801, cacheRate: 0.8815, cost: 1.34, costEstimated: true },
+      { id: 'cccccccc-1111-2222-3333-444444444444', role: '', type: 'research', turn: 99, found: false, modelName: '', turns: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheRate: 0, cost: 0 },
+    ],
+  };
+}
+
+test('subagents roll up in a collapsed section that lists each child and opens its spawning turn', async () => {
+  const s = orchestratorSnap(6);
+  s.subagents = subagentRollup();
+  const app = await bootApp({ snapshot: s });
+  const sec = app.$('sec-subagents');
+  assert.equal(sec.classList.contains('hidden'), false);
+  assert.ok(sec.classList.contains('collapsed'), 'collapsed by default');
+  assert.equal(app.$('subagents-meta').textContent, '2 · 3.3M tok · 88% cached · ≈$1.34');
+
+  const rows = app.$('subagents-list').querySelectorAll('.waste-row');
+  const cell = (row, cls) => row.querySelector(`.${cls}`).textContent;
+  assert.deepEqual(
+    rows.map((r) => [cell(r, 'waste-name'), cell(r, 'waste-tag'), cell(r, 'waste-tok'), cell(r, 'waste-where')]),
+    [
+      ['Smoke Tester', 'browser · Gemini 4 Hydrogen', '3.3M', '56 turns · 88% cached · ≈$1.34 · spawned T2'],
+      ['research', 'research', '—', 'Transcript not found'],
+    ],
+  );
+  // The parent's context bar is unaffected.
+  assert.equal(app.$('used-tokens').textContent, '60.0K');
+
+  assert.equal(rows[1].tagName.toLowerCase(), 'div');
+  rows[0].click();
+  assert.equal(app.hooks.state.tab, 'history');
+  assert.equal(app.hooks.state.hoverTurnIdx, 1);
+
+  app.setSnapshot(orchestratorSnap(6));
+  await app.pollNow();
+  assert.ok(app.$('sec-subagents').classList.contains('hidden'));
+});
+
+// ---- Optimal compaction (Auto alert) ----------------------------------------
+
+function planFixture(over = {}) {
+  return {
+    target: 243_000,
+    optimum: 243_000,
+    floor: 113_000,
+    lo: 184_000,
+    hi: 351_000,
+    clamped: false,
+    floorAboveCap: false,
+    task: 'mixed',
+    costRatio: 1,
+    params: { S: 30_000, D: 1_500, SUMM: 3_000, P: 55, measuredP: 20, source: 'learned', compactions: 4, measuredCompactions: 4, sessions: 3 },
+    coverage: { atTarget: 0.82, medianDistance: 60_000, samples: 120 },
+    taskProfile: { kind: 'mixed', label: 'Mixed', calls: 30 },
+    readAmplification: 240,
+    ...over,
+  };
+}
+
+function autoSnap(ctx, { plan = planFixture(), ...rest } = {}) {
+  return snap({ turns: [turn(1, ctx - 20_000), turn(2, ctx - 10_000), turn(3, ctx)], compactionPlan: plan, ...rest });
+}
+
+test('Auto compact alert uses the learned plan: label, band and explanatory tooltip', async () => {
+  const app = await bootApp({ snapshot: autoSnap(100_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.match(app.$('compact-btn').textContent, /^Auto · 243/);
+  const opt = app.$('compact-menu').querySelector('[data-compact="auto"]');
+  assert.match(opt.textContent, /^Auto \(Learned ~243/);
+  assert.match(opt.title, /near-optimal band 184.*351/);
+  assert.match(opt.title, /Learned from 4 compactions across 3 sessions/);
+  assert.match(opt.title, /Keeps 82% of repeat file touches/);
+
+  const band = app.$('compact-band');
+  assert.equal(band.classList.contains('hidden'), false);
+  assert.equal(band.style.left, '18.40%');
+  assert.equal(band.style.width, '16.70%');
+  assert.equal(app.$('compact-marker').style.left, '24.30%');
+  assert.equal(app.$('compact-status').classList.contains('hidden'), true);
+
+  // Before anything is learned the option says it is an estimate.
+  const est = await bootApp({
+    snapshot: autoSnap(100_000, { plan: planFixture({ params: { ...planFixture().params, source: 'prior' } }) }),
+    storage: { 'agy-ctx-compact-at': 'auto' },
+  });
+  assert.match(est.$('compact-menu').querySelector('[data-compact="auto"]').textContent, /^Auto \(Est\. ~243/);
+  assert.match(est.$('compact-btn').title, /No compactions observed yet: using priors/);
+});
+
+test('Auto alert is clamped to 85% of the window and reports Compact ready past the target', async () => {
+  const small = autoSnap(150_000, { modelContextLimit: 200_000 });
+  const app = await bootApp({ snapshot: small, storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.equal(app.hooks.state.compactSetting, 'auto');
+  assert.match(app.$('compact-btn').title, /Capped at 85% of the window: 170/);
+
+  const ready = await bootApp({ snapshot: autoSnap(250_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.equal(ready.$('compact-status').textContent, 'Compact ready');
+  assert.ok(ready.$('compact-status').classList.contains('reached'));
+});
+
+test('inside the band, a cold cache or heavy dead weight makes it a Good window', async () => {
+  const cold = await bootApp({
+    snapshot: autoSnap(200_000, { lastTurnMs: Date.now() - 2 * 60 * 60_000 }),
+    storage: { 'agy-ctx-compact-at': 'auto' },
+  });
+  const status = cold.$('compact-status');
+  assert.equal(status.textContent, 'Good window');
+  assert.ok(status.classList.contains('window'));
+  assert.match(status.title, /cache is already cold/);
+
+  const dead = await bootApp({
+    snapshot: autoSnap(200_000, { deadWeight: { totalTokens: 50_000, items: [] } }),
+    storage: { 'agy-ctx-compact-at': 'auto' },
+  });
+  assert.equal(dead.$('compact-status').textContent, 'Good window');
+  assert.match(dead.$('compact-status').title, /50\.0K of it is reclaimable/);
+
+  // Below the band, or with a warm cache and little dead weight: no nudge.
+  for (const s of [autoSnap(150_000, { lastTurnMs: Date.now() - 2 * 60 * 60_000 }), autoSnap(200_000)]) {
+    const a = await bootApp({ snapshot: s, storage: { 'agy-ctx-compact-at': 'auto' } });
+    assert.equal(a.$('compact-status').classList.contains('hidden'), true);
+  }
+});
+
+test('a manual alert below the learned floor warns that it compacts too early', async () => {
+  const floorAt = (ctx) => autoSnap(ctx, { plan: planFixture({ floor: 140_000 }) });
+  const app = await bootApp({ snapshot: floorAt(60_000), storage: { 'agy-ctx-compact-at': '128000' } });
+  assert.match(app.$('compact-btn').title, /^Below the learned floor \(~140\.0K\)/);
+  assert.equal(app.$('compact-band').classList.contains('hidden'), true);
+  const above = await bootApp({ snapshot: floorAt(60_000), storage: { 'agy-ctx-compact-at': '150000' } });
+  assert.equal(above.$('compact-btn').title, 'Set compact alert threshold');
+});
+
+test('subagents that start heavy or run long are flagged', async () => {
+  const s = orchestratorSnap(6);
+  const rollup = subagentRollup();
+  rollup.items[0] = { ...rollup.items[0], startContext: 180_000, heavyStart: true, longRun: true };
+  s.subagents = rollup;
+  const app = await bootApp({ snapshot: s });
+  const row = app.$('subagents-list').querySelectorAll('.waste-row')[0];
+  assert.ok(row.classList.contains('sub-heavy'));
+  assert.equal(row.querySelector('.waste-dot').dataset.reason, 'subagent-heavy');
+  assert.match(row.querySelector('.waste-where').textContent, /starts at 180\.0K · long run$/);
+  assert.match(row.title, /inherited a large context/);
+});

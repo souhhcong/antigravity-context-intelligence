@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 11;
+const PARSER_VERSION = 12;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -15,6 +15,7 @@ const CROSS_SESSION_SCAN_TTL_MS = 60_000;
 const snapshotCache = new Map();
 const ttlObsCache = new Map();
 const crossSessionScanCache = new Map();
+const subagentCache = new Map();
 const MAX_CACHE_ENTRIES = 64;
 
 const FILE_READ_TOOLS = new Set([
@@ -210,6 +211,512 @@ function createDeadWeightTracker() {
       };
     },
   };
+}
+
+/** Turns after a compaction in which re-reads of earlier files count as thrash. */
+export const COMPACTION_ROI_WINDOW = 10;
+
+const MAX_ROI_FILES = 8;
+
+/**
+ * Tracks which files the context held before each compaction and how many of
+ * them the agent read again in the turns right after it ("re-read thrash").
+ */
+function createCompactionRoiTracker() {
+  // Files read (by normalized path) since the last compaction: key -> label.
+  let reads = new Map();
+  // Reads a CHECKPOINT dropped, waiting for the first turn after it.
+  let checkpointReads = null;
+  // The compaction whose window is still open.
+  let active = null;
+  return {
+    /** A CHECKPOINT dropped everything read so far (back-to-back ones keep the union). */
+    checkpoint() {
+      if (checkpointReads) for (const [k, v] of reads) checkpointReads.set(k, v);
+      else checkpointReads = reads;
+      reads = new Map();
+    },
+    /** Turn `turn` is the first one after a compaction from `before` to `after` tokens. */
+    compacted(turn, before, after, { fromCheckpoint = false, summaryTokens = null } = {}) {
+      let preReads;
+      if (fromCheckpoint) {
+        preReads = checkpointReads || new Map();
+        checkpointReads = null;
+      } else {
+        preReads = reads;
+        reads = new Map();
+      }
+      const info = {
+        beforeTokens: Math.max(0, Math.round(before || 0)),
+        afterTokens: Math.max(0, Math.round(after || 0)),
+        reReadFiles: 0,
+        reReadTokens: 0,
+        files: [],
+        windowTurns: 0,
+        windowSize: COMPACTION_ROI_WINDOW,
+        filesBefore: preReads.size,
+        summaryTokens: Number.isFinite(summaryTokens) ? summaryTokens : null,
+      };
+      active = { info, preReads, turn, seen: new Set() };
+      return info;
+    },
+    /** A read whose result first reached the context in `turn`. */
+    read(tc, tokens, turn) {
+      const key = normalizeFilePath(readPathArg(tc?.args));
+      if (!key) return;
+      const label = basename(key) || key;
+      if (
+        active &&
+        turn > active.turn &&
+        turn <= active.turn + COMPACTION_ROI_WINDOW &&
+        active.preReads.has(key)
+      ) {
+        const info = active.info;
+        info.reReadTokens += Math.max(0, Math.round(tokens || 0));
+        if (!active.seen.has(key)) {
+          active.seen.add(key);
+          info.reReadFiles += 1;
+          if (info.files.length < MAX_ROI_FILES) info.files.push(label);
+        }
+      }
+      reads.set(key, label);
+    },
+    /** An edit after the compaction makes a later re-read of that file legitimate. */
+    edit(tc, turn) {
+      const key = normalizeFilePath(editPathArg(tc?.args));
+      if (key && active && turn > active.turn) active.preReads.delete(key);
+    },
+    /** Close out `turn` for the open window. */
+    endTurn(turn) {
+      if (active && turn > active.turn) {
+        active.info.windowTurns = Math.min(COMPACTION_ROI_WINDOW, turn - active.turn);
+      }
+    },
+  };
+}
+
+// ---- Optimal compaction point ----------------------------------------------
+//
+// Cycle-cost model (LangWatch, "Finding the Optimal Context Window for Coding
+// Agents"): a session cycling from post-compaction context S up to threshold T,
+// growing D tokens per turn, pays per productive turn
+//   f(T) = (n·(S+T)/2 + T + SUMM + P·S) / (n − P),  n = (T − S) / D
+// where SUMM is the summary size and P the turns each compaction costs in
+// recovery. Its minimum is closed-form; the curve is a bathtub with a steep
+// left wall, so when unsure we lean late. S, D, SUMM and P are learned from the
+// user's own transcripts; the curve's shape is what carries over.
+
+/** Turns after a compaction counted as rediscovery when measuring P. */
+export const RECOVERY_WINDOW = 25;
+/** Measured re-ingestion understates P: the paper's 28 measured turns behaved like 55. */
+export const BEHAVIORAL_MULTIPLIER = 1.95;
+const PRIOR_PARAMS = { S: 30_000, D: 1_500, SUMM: 3_000, P: 55 };
+// Pseudo-compactions of prior weight when shrinking a measured P toward the prior.
+const P_PRIOR_WEIGHT = 3;
+const STEADY_WARMUP_TURNS = 10;
+const MAX_REPEAT_DISTANCES = 500;
+const MAX_GROWTH_SAMPLES = 200;
+const NEAR_OPTIMAL = 1.1;
+const MAX_TARGET_SHARE = 0.85;
+
+function median(values) {
+  const v = values.filter(Number.isFinite).sort((a, b) => a - b);
+  if (!v.length) return null;
+  const mid = Math.floor(v.length / 2);
+  return v.length % 2 ? v[mid] : (v[mid - 1] + v[mid]) / 2;
+}
+
+function emptyTaskMix() {
+  return { edit: 0, read: 0, shell: 0, git: 0, web: 0, total: 0 };
+}
+
+const GIT_CMD_RE = /(?:^|[\s;&|(])(?:git|gh)\s+(?:push|pull|commit|rebase|merge|checkout|switch|pr|diff|log|status|fetch|cherry-pick)\b/;
+
+function countTaskTool(mix, tc) {
+  const name = tc?.name;
+  if (!name || name === 'exit_plan_mode' || name === 'enter_plan_mode') return;
+  mix.total += 1;
+  if (EDIT_TOOLS.has(name)) mix.edit += 1;
+  else if (FILE_READ_TOOLS.has(name)) mix.read += 1;
+  else if (WEB_TOOLS.has(name)) mix.web += 1;
+  else if (SHELL_TOOLS.has(name)) {
+    mix.shell += 1;
+    if (GIT_CMD_RE.test(unquoteArg(tc.args?.CommandLine))) mix.git += 1;
+  }
+}
+
+const TASK_LABELS = {
+  building: 'Building',
+  understanding: 'Code understanding',
+  research: 'Research',
+  pr: 'PR driving',
+  mixed: 'Mixed',
+};
+
+/**
+ * What the run since the last compaction looks like, from its tool-call mix.
+ * Building and code understanding lean on verbatim history (compact later);
+ * PR driving barely does (compact earlier).
+ */
+export function classifyTaskMix(mix = emptyTaskMix()) {
+  const total = mix.total || 0;
+  let kind = 'mixed';
+  if (total >= 8) {
+    const share = (k) => (mix[k] || 0) / total;
+    if (share('web') >= 0.3) kind = 'research';
+    else if (share('git') >= 0.2 && share('edit') < 0.1) kind = 'pr';
+    else if (share('edit') >= 0.15) kind = 'building';
+    else if (share('read') >= 0.4) kind = 'understanding';
+  }
+  return { kind, label: TASK_LABELS[kind], calls: total, mix: { ...mix } };
+}
+
+/** Context tokens read per output token over the last `window` turns (U-shaped in context size). */
+export function computeReadAmplification(turns = [], window = 10) {
+  const recent = turns.filter((t) => t && !t.isCheckpoint && t.contextTokens > 0).slice(-window);
+  const read = recent.reduce((a, t) => a + t.contextTokens, 0);
+  const out = recent.reduce((a, t) => a + (t.outputTokens || 0), 0);
+  return out > 0 && recent.length >= 3 ? Math.round(read / out) : null;
+}
+
+/**
+ * One transcript's evidence for the cycle-cost model: steady-state growth per
+ * session turn (of the model that costs the most), and per compaction its
+ * post-compaction base S, summary size and measured recovery turns. Writes
+ * `recoveryTurns` onto each compaction turn's `compaction` info.
+ */
+export function buildCompactionLearning(turns = [], { model = '', repeatDistances = [] } = {}) {
+  const series = [];
+  const compIdx = [];
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i];
+    if (!t || t.isCheckpoint) continue;
+    if (t.compacted && t.compaction) compIdx.push(i);
+    if (t.contextTokens > 0 && (!model || t.modelName === model)) series.push(i);
+  }
+  const lastCompBefore = (i) => {
+    let c = -1;
+    for (const k of compIdx) if (k <= i) c = k;
+    return c;
+  };
+
+  const samples = [];
+  for (let k = 1; k < series.length; k++) {
+    const a = series[k - 1];
+    const b = series[k];
+    const c = lastCompBefore(b);
+    if (c > a) continue; // spans a compaction
+    if (b < STEADY_WARMUP_TURNS) continue;
+    if (c >= 0 && b - c <= RECOVERY_WINDOW) continue; // still recovering
+    const d = (turns[b].contextTokens - turns[a].contextTokens) / (b - a);
+    if (d >= 0) samples.push(d);
+  }
+  const D = samples.length >= 5 ? median(samples) : null;
+
+  const compactions = [];
+  for (let j = 0; j < compIdx.length; j++) {
+    const c = compIdx[j];
+    const info = turns[c].compaction;
+    const next = j + 1 < compIdx.length ? compIdx[j + 1] : Infinity;
+    const first = series.find((i) => i >= c && i < next);
+    let last = null;
+    for (const i of series) if (i > (first ?? c) && i < next && i - c <= RECOVERY_WINDOW) last = i;
+    let pRedisc = null;
+    if (D > 0 && first != null && last != null && last - first >= STEADY_WARMUP_TURNS) {
+      const span = last - first;
+      const excess = turns[last].contextTokens - turns[first].contextTokens - span * D;
+      pRedisc = Math.max(0, excess / D);
+      info.recoveryTurns = Math.round(pRedisc);
+      info.recoveryWindow = span;
+    }
+    // A drop of under 40% is a smaller context, not a compaction worth learning from.
+    if (!(info.afterTokens < info.beforeTokens * 0.6)) continue;
+    compactions.push({
+      before: info.beforeTokens,
+      after: info.afterTokens,
+      summary: info.summaryTokens ?? null,
+      pRedisc,
+    });
+  }
+
+  return {
+    D,
+    growthSamples: samples.slice(-MAX_GROWTH_SAMPLES),
+    compactions,
+    repeatDistances: (repeatDistances || []).slice(-MAX_REPEAT_DISTANCES),
+  };
+}
+
+/**
+ * Pool transcripts' evidence into the cycle-cost parameters. Missing evidence
+ * falls back to priors; a measured P is shrunk toward the prior until a few
+ * compactions back it.
+ */
+export function learnCompactionParams(learnings = []) {
+  const list = (learnings || []).filter(Boolean);
+  const comps = list.flatMap((l) => l.compactions || []);
+  const growth = list.flatMap((l) => l.growthSamples || []);
+  const afters = comps.map((c) => c.after).filter((v) => v > 0);
+  const summaries = comps.map((c) => c.summary).filter((v) => v > 0);
+  const ps = comps.map((c) => c.pRedisc).filter(Number.isFinite);
+
+  const S = afters.length ? median(afters) : PRIOR_PARAMS.S;
+  const D = growth.length >= 5 ? Math.max(50, median(growth)) : PRIOR_PARAMS.D;
+  const SUMM = summaries.length ? median(summaries) : PRIOR_PARAMS.SUMM;
+  // Recovery cost is linear in P and long-tailed (most compactions are cheap,
+  // a few are expensive), so the expected cost needs the mean, not the median.
+  const measuredP = ps.length ? ps.reduce((a, v) => a + v, 0) / ps.length : null;
+  const P = measuredP != null
+    ? Math.min(150, Math.max(8, (ps.length * measuredP * BEHAVIORAL_MULTIPLIER + P_PRIOR_WEIGHT * PRIOR_PARAMS.P) / (ps.length + P_PRIOR_WEIGHT)))
+    : PRIOR_PARAMS.P;
+
+  const learned = [afters.length > 0, growth.length >= 5, ps.length > 0].filter(Boolean).length;
+  return {
+    S: Math.round(S),
+    D: Math.round(D),
+    SUMM: Math.round(SUMM),
+    P: Number(P.toFixed(1)),
+    measuredP: measuredP != null ? Number(measuredP.toFixed(1)) : null,
+    source: ps.length >= 3 && growth.length >= 5 ? 'learned' : learned > 0 ? 'learning' : 'prior',
+    compactions: comps.length,
+    measuredCompactions: ps.length,
+    growthSamples: growth.length,
+    sessions: list.length,
+    repeatDistances: list.flatMap((l) => l.repeatDistances || []),
+  };
+}
+
+/** Amortized context tokens per productive turn for threshold T (Infinity at or below the floor). */
+export function cycleCost(T, { S, D, SUMM, P }) {
+  const n = (T - S) / D;
+  if (!(n > P)) return Infinity;
+  return (n * ((S + T) / 2) + T + SUMM + P * S) / (n - P);
+}
+
+function solveBand(params, from, to, level) {
+  // f is monotone between `from` and `to`; find where it crosses `level`.
+  let a = from;
+  let b = to;
+  for (let i = 0; i < 60; i++) {
+    const m = (a + b) / 2;
+    const above = cycleCost(m, params) > level;
+    const aAbove = cycleCost(a, params) > level;
+    if (above === aAbove) a = m;
+    else b = m;
+  }
+  return (a + b) / 2;
+}
+
+/**
+ * Optimal compaction threshold for cycle-cost parameters: the closed-form
+ * optimum, the floor where recovery eats the whole cycle, the band within 10%
+ * of optimal, and a target nudged inside the band by the task profile and
+ * clamped to 85% of the model's window.
+ */
+export function planCompaction(rawParams, { limit = 0, task = 'mixed', repeatDistances = null } = {}) {
+  const num = (v, fallback, min) => (Number.isFinite(v) && v >= min ? v : fallback);
+  const params = {
+    ...rawParams,
+    S: num(rawParams?.S, PRIOR_PARAMS.S, 0),
+    D: num(rawParams?.D, PRIOR_PARAMS.D, 1),
+    SUMM: num(rawParams?.SUMM, PRIOR_PARAMS.SUMM, 0),
+    P: num(rawParams?.P, PRIOR_PARAMS.P, 0),
+  };
+  const { S, D, SUMM, P } = params;
+  const u = Math.sqrt(P * P + 2 * P + (2 * (2 * P + 1) * S + 2 * SUMM) / D);
+  const floor = S + D * P;
+  const optimum = S + D * (P + u);
+  const best = cycleCost(optimum, params);
+  const level = best * NEAR_OPTIMAL;
+  const lo = solveBand(params, floor + 1e-6, optimum, level);
+  let far = optimum + D;
+  while (cycleCost(far, params) <= level && far < optimum * 64) far = optimum + (far - optimum) * 2;
+  const hi = solveBand(params, optimum, far, level);
+
+  let target = optimum;
+  if (task === 'building' || task === 'understanding') target = optimum + 0.4 * (hi - optimum);
+  else if (task === 'pr') target = optimum - 0.4 * (optimum - lo);
+
+  const cap = limit > 0 ? limit * MAX_TARGET_SHARE : Infinity;
+  const clamped = target > cap;
+  const round = (v) => Math.round(v / 1000) * 1000;
+  const out = {
+    target: round(Math.min(target, cap)),
+    optimum: round(optimum),
+    floor: round(floor),
+    lo: round(Math.min(lo, cap)),
+    hi: round(Math.min(hi, cap)),
+    clamped,
+    floorAboveCap: floor > cap,
+    task,
+    // Relative cost of compacting at the target vs. the optimum (null below the floor).
+    costRatio: Number.isFinite(cycleCost(Math.min(target, cap), params) / best)
+      ? Number((cycleCost(Math.min(target, cap), params) / best).toFixed(3))
+      : null,
+    params: {
+      S: params.S,
+      D: params.D,
+      SUMM: params.SUMM,
+      P: params.P,
+      measuredP: params.measuredP ?? null,
+      source: params.source || 'prior',
+      compactions: params.compactions || 0,
+      measuredCompactions: params.measuredCompactions || 0,
+      sessions: params.sessions || 0,
+    },
+    coverage: null,
+  };
+  const dists = repeatDistances || params.repeatDistances || [];
+  if (dists.length >= 20) {
+    out.coverage = {
+      atTarget: Number((dists.filter((d) => d <= out.target).length / dists.length).toFixed(3)),
+      medianDistance: Math.round(median(dists)),
+      samples: dists.length,
+    };
+  }
+  return out;
+}
+
+const SUBAGENT_ID_RE =/"conversationId"\s*:\s*"([0-9a-f][0-9a-f-]{7,})"/i;
+
+/**
+ * `invoke_subagent` calls in a transcript and the child conversation each one
+ * created (read from the tool result), in order, one entry per child.
+ */
+export function findSubagentLinks(steps = []) {
+  const links = [];
+  const seen = new Set();
+  let calls = [];
+  let resultIdx = 0;
+  let turns = 0;
+  for (const s of steps) {
+    if (!s || typeof s !== 'object') continue;
+    if (s.type === 'PLANNER_RESPONSE') {
+      if (Number.isFinite(s.input_tokens) || Number.isFinite(s.cache_read_tokens)) turns += 1;
+      calls = Array.isArray(s.tool_calls) ? s.tool_calls : [];
+      resultIdx = 0;
+      continue;
+    }
+    if (
+      s.type === 'USER_INPUT' ||
+      s.source === 'USER_EXPLICIT' ||
+      s.type === 'SYSTEM_MESSAGE' ||
+      s.type === 'ERROR_MESSAGE' ||
+      s.type === 'CHECKPOINT'
+    ) {
+      continue;
+    }
+    const tc = calls[resultIdx];
+    resultIdx += 1;
+    if (tc?.name !== 'invoke_subagent' || typeof s.content !== 'string') continue;
+    const m = s.content.match(SUBAGENT_ID_RE);
+    if (!m || !ID_RE.test(m[1]) || seen.has(m[1])) continue;
+    seen.add(m[1]);
+    const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
+    links.push({
+      id: m[1],
+      role: truncateText(unquoteArg(args.Role), 48),
+      type: unquoteArg(args.TypeName),
+      model: unquoteArg(args.Model),
+      turn: turns + 1,
+      createdAt: s.created_at || null,
+    });
+  }
+  return links;
+}
+
+function systemMessageInner(content) {
+  const s = String(content || '');
+  const i = s.lastIndexOf('<SYSTEM_MESSAGE>');
+  const inner = i >= 0 ? s.slice(i + '<SYSTEM_MESSAGE>'.length) : s;
+  return inner.replace(/<\/SYSTEM_MESSAGE>[\s\S]*$/, '').trim();
+}
+
+/** A short name for what a harness SYSTEM_MESSAGE injected. */
+export function describeSystemMessage(content) {
+  const inner = systemMessageInner(content);
+  if (/^Reminder: work efficiently/i.test(inner)) return 'efficiency reminder';
+  if (/plan mode is (on|off)|\[plan review/i.test(inner)) return 'plan-mode notice';
+  if (/BROWSER_HOST_FACTS/.test(inner)) return 'browser host facts';
+  if (/All your (subagents|background tasks)/i.test(inner)) return 'background-task notice';
+  if (/latest_browser_step_result/i.test(inner)) return 'browser step result';
+  const sender = inner.match(/^\[Message\][^\n]*?\bsender=(\S+)/i)?.[1] || '';
+  if (sender && sender !== 'system') return /\/task-\d+/.test(sender) ? 'background task result' : 'subagent message';
+  return 'harness message';
+}
+
+// Tools whose effect is to change the tool set or system prompt the next request carries.
+const TOOLSET_TOOL_RE = /plugin|marketplace|install|enable|disable|connect|mcp_server|load_tool|skill/i;
+const NON_TOOLSET_TOOLS = new Set(['call_mcp_tool', 'read_resource', 'list_resources']);
+const HARNESS_REPROMPT_RE = /you did not call any tools|continue calling tools/i;
+
+/**
+ * Best guess at what changed the prompt prefix between two turns of one model,
+ * from the steps in between and the previous turn's own tool calls.
+ * Returns `{ kind, label, detail, others }`.
+ */
+export function attributeCacheBreak({ between = [], prevToolCalls = [], prevStepIndex = null } = {}) {
+  const causes = [];
+  const add = (kind, label, detail) => {
+    if (!causes.some((c) => c.kind === kind)) causes.push({ kind, label, detail });
+  };
+
+  // Steps are often logged a few indices out of order, so only a user message
+  // numbered before the previous turn marks a rewind (the history was cut back
+  // to it and renumbered).
+  if (
+    Number.isFinite(prevStepIndex) &&
+    between.some((s) => (s?.type === 'USER_INPUT' || s?.source === 'USER_EXPLICIT') && Number.isFinite(s.step_index) && s.step_index < prevStepIndex)
+  ) {
+    add('rewind', 'Rewind / edit', 'The conversation was rewound to an earlier message and continued from there');
+  }
+
+  for (const tc of prevToolCalls) {
+    if (FILE_READ_TOOLS.has(tc?.name) && classifyTool(tc.name, tc.args) === 'skills') {
+      const desc = describeToolCall(tc);
+      add('skill', `Skill loaded: ${desc.label}`, desc.detail);
+    }
+  }
+  const toolset = prevToolCalls
+    .map((tc) => tc?.name)
+    .filter((n) => typeof n === 'string' && !NON_TOOLSET_TOOLS.has(n) && !FILE_READ_TOOLS.has(n) && TOOLSET_TOOL_RE.test(n));
+  if (toolset.length) {
+    add('tools', 'Tool set changed', `Plugin/MCP tool calls before this turn: ${[...new Set(toolset)].join(', ')}`);
+  }
+
+  for (const s of between) {
+    if (s?.type === 'SYSTEM_MESSAGE') {
+      const what = describeSystemMessage(s.content);
+      add('system_message', `Harness injection: ${what}`, truncateText(systemMessageInner(s.content), 160));
+    }
+  }
+  for (const s of between) {
+    if (s?.type === 'USER_INPUT' || s?.source === 'USER_EXPLICIT') {
+      const text = String(s.content || '');
+      if (HARNESS_REPROMPT_RE.test(text)) {
+        add('reprompt', 'Harness re-prompt', truncateText(cleanUserPromptTitle(text) || text, 160));
+      } else {
+        add('user', 'New user message', truncateText(cleanUserPromptTitle(text), 160));
+      }
+    }
+  }
+  if (prevToolCalls.some((tc) => tc?.name === 'enter_plan_mode' || tc?.name === 'exit_plan_mode')) {
+    add('plan_mode', 'Plan mode toggled', 'The system prompt changes with plan mode');
+  }
+  if (between.some((s) => s?.type === 'ERROR_MESSAGE')) {
+    add('error', 'API error / retry', 'A failed request was retried in between');
+  }
+
+  if (!causes.length) {
+    return {
+      kind: 'unknown',
+      label: 'No visible cause',
+      detail: 'Nothing in the transcript changed the prefix: likely a provider-side eviction or routing change',
+      others: [],
+    };
+  }
+  const [first, ...rest] = causes;
+  return { ...first, others: rest.map((c) => c.label) };
 }
 
 /**
@@ -764,6 +1271,8 @@ export function clearParserCaches() {
   snapshotCache.clear();
   ttlObsCache.clear();
   crossSessionScanCache.clear();
+  subagentCache.clear();
+  pricingFileCache = { path: '', mtimeMs: -1, overrides: {} };
   lineCache.clear();
   parserStats.fullReads = 0;
   parserStats.incrementalReads = 0;
@@ -834,6 +1343,220 @@ export function inferModelContextLimit(rawModel) {
   if (/\bo[134](?:-|$)/.test(m)) return 200_000;
   if (/gpt-4o/.test(m)) return 128_000;
   return 200_000;
+}
+
+/**
+ * Built-in USD prices per million tokens, first match wins (tested against the
+ * model id without its effort suffix). Claude rates are Anthropic's list
+ * prices; `estimated` rows are placeholders for models without a published
+ * rate (Antigravity's internal Gemini models) and should be overridden.
+ */
+export const DEFAULT_MODEL_PRICING = [
+  { match: 'claude-(?:fable|mythos)-5-2', input: 8, cachedInput: 0.2, output: 40 },
+  { match: 'claude-(?:fable|mythos)-5(?:-1)?$', input: 10, cachedInput: 1, output: 50 },
+  { match: 'claude-opus-5-5', input: 4, cachedInput: 0.2, output: 20 },
+  { match: 'claude-opus-(?:5|4-8|4-7|4-6)$', input: 5, cachedInput: 0.5, output: 25 },
+  { match: 'claude-sonnet-5-5', input: 2, cachedInput: 0.1, output: 10 },
+  { match: 'claude-sonnet-5$', input: 2, cachedInput: 0.2, output: 10 },
+  { match: 'claude-sonnet-4', input: 3, cachedInput: 0.3, output: 15 },
+  { match: 'claude-haiku-5-5', input: 0.1, cachedInput: 0.01, output: 0.5 },
+  { match: 'claude-haiku-4', input: 1, cachedInput: 0.1, output: 5 },
+  { match: 'claude-opus', input: 5, cachedInput: 0.5, output: 25, estimated: true },
+  { match: 'claude', input: 3, cachedInput: 0.3, output: 15, estimated: true },
+  { match: '(?:^|-)neon(?:-|$)', input: 4, cachedInput: 0.4, output: 20, estimated: true },
+  { match: '(?:^|-)hydrogen(?:-|$)', input: 1.25, cachedInput: 0.125, output: 10, estimated: true },
+  { match: '(?:^|-)argon(?:-|$)', input: 2, cachedInput: 0.2, output: 12, estimated: true },
+  { match: 'flash', input: 0.3, cachedInput: 0.03, output: 2.5, estimated: true },
+  { match: 'gemini', input: 1.25, cachedInput: 0.125, output: 10, estimated: true },
+  { match: 'gpt', input: 2, cachedInput: 0.2, output: 10, estimated: true },
+  { match: '', input: 2, cachedInput: 0.2, output: 10, estimated: true },
+];
+
+const pricingRegexCache = new Map();
+
+function pricingRegex(pattern) {
+  let re = pricingRegexCache.get(pattern);
+  if (!re) {
+    re = new RegExp(pattern, 'i');
+    pricingRegexCache.set(pattern, re);
+  }
+  return re;
+}
+
+function priceNumber(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * Clean a user pricing override: `{ "<model id or fragment>": { input, cachedInput, output } }`
+ * ($ per million tokens). Entries without a valid `input` and `output` are dropped;
+ * `cachedInput` defaults to 10% of `input`.
+ */
+export function normalizePricingOverrides(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [name, val] of Object.entries(raw)) {
+    const key = normalizeModelKey(name);
+    if (!key || !val || typeof val !== 'object') continue;
+    const input = priceNumber(val.input);
+    const output = priceNumber(val.output);
+    if (input == null || output == null) continue;
+    const cached = priceNumber(val.cachedInput ?? val.cached ?? val.cacheRead);
+    out[key] = { input, cachedInput: cached ?? input * 0.1, output };
+  }
+  return out;
+}
+
+/**
+ * $/MTok rates for a model: an override whose key the model id contains wins
+ * (longest key first), then the built-in table.
+ */
+export function resolveModelPricing(rawModel, overrides = {}) {
+  const key = normalizeModelKey(rawModel);
+  const keys = Object.keys(overrides || {}).sort((a, b) => b.length - a.length);
+  for (const k of keys) {
+    if (key && (key === k || key.includes(k))) return { ...overrides[k], source: 'override', estimated: false };
+  }
+  for (const row of DEFAULT_MODEL_PRICING) {
+    if (pricingRegex(row.match).test(key)) {
+      return {
+        input: row.input,
+        cachedInput: row.cachedInput,
+        output: row.output,
+        source: 'default',
+        estimated: Boolean(row.estimated),
+      };
+    }
+  }
+  return null;
+}
+
+const ORCHESTRATOR_NAME = 'Orchestrator';
+
+/**
+ * Dollar cost of a session's turns: spend, what cache hits saved, what cache
+ * drops cost, per model, and (for Orchestrator sessions) what running the
+ * executor turns on cheaper models saved versus running them all on the
+ * Orchestrator.
+ */
+export function computeCostSummary(turns = [], { overrides = {}, plannerModelName = '' } = {}) {
+  const byModel = new Map();
+  let estimated = false;
+  const rateFor = new Map();
+  const pricingOf = (raw) => {
+    if (!rateFor.has(raw)) rateFor.set(raw, resolveModelPricing(raw, overrides));
+    return rateFor.get(raw);
+  };
+  const priceTurn = (t, p) =>
+    ((t.newInputTokens || 0) * p.input + (t.cacheReadTokens || 0) * p.cachedInput + (t.outputTokens || 0) * p.output) / 1e6;
+
+  for (const t of turns || []) {
+    if (!t || t.isCheckpoint || !t.model) continue;
+    const p = pricingOf(t.model);
+    if (!p) continue;
+    if (p.estimated) estimated = true;
+    const name = t.modelName || t.model;
+    let m = byModel.get(name);
+    if (!m) {
+      m = {
+        modelName: name,
+        model: normalizeModelKey(t.model),
+        pricing: p,
+        turns: 0,
+        inputTokens: 0,
+        cachedTokens: 0,
+        outputTokens: 0,
+        cost: 0,
+        saved: 0,
+        lost: 0,
+      };
+      byModel.set(name, m);
+    }
+    m.turns += 1;
+    m.inputTokens += t.newInputTokens || 0;
+    m.cachedTokens += t.cacheReadTokens || 0;
+    m.outputTokens += t.outputTokens || 0;
+    m.cost += priceTurn(t, p);
+    const discount = Math.max(0, p.input - p.cachedInput) / 1e6;
+    m.saved += (t.cacheReadTokens || 0) * discount;
+    if (t.cacheEvent === 'ttl_expired' || t.cacheEvent === 'prefix_mutated') {
+      m.lost += (t.missedCacheTokens || 0) * discount;
+    }
+  }
+
+  const models = [...byModel.values()].sort((a, b) => b.cost - a.cost);
+  const total = models.reduce((a, m) => a + m.cost, 0);
+  const saved = models.reduce((a, m) => a + m.saved, 0);
+  const lost = models.reduce((a, m) => a + m.lost, 0);
+
+  let delegation = null;
+  const orchName = byModel.has(ORCHESTRATOR_NAME)
+    ? ORCHESTRATOR_NAME
+    : plannerModelName && byModel.has(plannerModelName) && byModel.size > 1
+      ? plannerModelName
+      : '';
+  if (orchName) {
+    const orch = byModel.get(orchName);
+    let executorCost = 0;
+    let executorAtOrch = 0;
+    let executorTurns = 0;
+    for (const t of turns || []) {
+      if (!t || t.isCheckpoint || !t.model || (t.modelName || t.model) === orchName) continue;
+      const p = pricingOf(t.model);
+      if (!p) continue;
+      executorTurns += 1;
+      executorCost += priceTurn(t, p);
+      executorAtOrch += priceTurn(t, orch.pricing);
+    }
+    if (executorTurns > 0) {
+      const executors = models.filter((m) => m.modelName !== orchName).map((m) => m.modelName);
+      delegation = {
+        orchestrator: orchName,
+        executors,
+        orchestratorCost: orch.cost,
+        executorCost,
+        executorTurns,
+        executorAtOrchestratorCost: executorAtOrch,
+        saved: executorAtOrch - executorCost,
+      };
+    }
+  }
+
+  return {
+    currency: 'USD',
+    total,
+    saved,
+    lost,
+    estimated,
+    models: models.map((m) => ({ ...m, pricing: { ...m.pricing } })),
+    delegation,
+  };
+}
+
+let pricingFileCache = { path: '', mtimeMs: -1, overrides: {} };
+
+/**
+ * Pricing overrides from `$AGY_CTX_PRICING_FILE`, else
+ * `~/.gemini/context-monitor-pricing.json` (re-read only when it changes).
+ */
+export function loadPricingOverrides({ env = process.env, home = homedir() } = {}) {
+  const path = env.AGY_CTX_PRICING_FILE || join(home, '.gemini', 'context-monitor-pricing.json');
+  let mtimeMs = -1;
+  try {
+    mtimeMs = statSync(path).mtimeMs;
+  } catch {
+    return {};
+  }
+  if (pricingFileCache.path === path && pricingFileCache.mtimeMs === mtimeMs) return pricingFileCache.overrides;
+  let overrides = {};
+  try {
+    overrides = normalizePricingOverrides(JSON.parse(readFileSync(path, 'utf-8')));
+  } catch {
+    overrides = {};
+  }
+  pricingFileCache = { path, mtimeMs, overrides };
+  return overrides;
 }
 
 /**
@@ -1178,6 +1901,12 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     wastedTokens: 0,
   };
   const deadWeight = createDeadWeightTracker();
+  const roi = createCompactionRoiTracker();
+  const breakCauses = {};
+  // Context size when each file was last read or edited since the last compaction.
+  let lastTouchCtx = new Map();
+  const repeatDistances = [];
+  let taskMix = emptyTaskMix();
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
@@ -1196,6 +1925,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       lastByModelPhase.clear();
       lastCtxByModel.clear();
       deadWeight.reset();
+      roi.checkpoint();
       const summaryTokens =
         Number.isFinite(step.output_tokens) && step.output_tokens > 0
           ? tokenCount(step.output_tokens)
@@ -1362,6 +2092,9 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     }
 
     let compacted = false;
+    let compactBefore = 0;
+    let fromCheckpoint = false;
+    let checkpointSummary = null;
     let delta = prevTurnIdx === -1 ? ctx : ctx - prevCtx;
     let topContributors = null;
     // Scale from estimated read sizes to tokens actually in context (0 = drop).
@@ -1369,6 +2102,9 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
 
     if (pendingCheckpoint) {
       compacted = true;
+      fromCheckpoint = true;
+      checkpointSummary = pendingCheckpoint.summaryTokens;
+      compactBefore = pendingCheckpoint.preCompactCtx;
       delta = ctx - pendingCheckpoint.preCompactCtx;
       buckets.systemPrompt = Math.min(buckets.systemPrompt, ctx);
       const remAfterSys = Math.max(0, ctx - buckets.systemPrompt);
@@ -1458,6 +2194,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       // model's own context shrank; otherwise it is just a smaller context.
       const prevOwnCtx = lastCtxByModel.get(normalizeModelKey(step.model || rawModel));
       compacted = sameModel || (prevOwnCtx != null && ctx < prevOwnCtx * 0.7);
+      if (compacted) compactBefore = sameModel || prevOwnCtx == null ? prevCtx : prevOwnCtx;
       buckets.systemPrompt = Math.min(buckets.systemPrompt, ctx);
       const rem = Math.max(0, ctx - buckets.systemPrompt);
       const priorNonSys = SCALABLE_KEYS.reduce((acc, k) => acc + buckets[k], 0);
@@ -1479,16 +2216,36 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       }
     }
 
+    if (compacted) {
+      lastTouchCtx = new Map();
+      taskMix = emptyTaskMix();
+    }
+    const touch = (tc, pathOf) => {
+      const key = normalizeFilePath(pathOf(tc?.args));
+      if (!key) return;
+      const last = lastTouchCtx.get(key);
+      if (last != null && ctx >= last && repeatDistances.length < MAX_REPEAT_DISTANCES) repeatDistances.push(ctx - last);
+      lastTouchCtx.set(key, ctx);
+    };
+    const compaction = compacted
+      ? roi.compacted(turnNumber, compactBefore, ctx, { fromCheckpoint, summaryTokens: checkpointSummary })
+      : null;
+
     // Replay the previous turn's calls in order: a read joins the context,
     // an edit supersedes every earlier read of that file.
     for (let j = 0; j < prevToolCalls.length; j++) {
       const tc = prevToolCalls[j];
       if (readEst.has(j)) {
         if (readScale > 0) deadWeight.read(tc, Math.round(readEst.get(j) * readScale), turnNumber);
+        roi.read(tc, Math.round(readEst.get(j) * (readScale > 0 ? readScale : 1)), turnNumber);
+        touch(tc, readPathArg);
       } else if (EDIT_TOOLS.has(tc?.name)) {
         deadWeight.edit(tc, turnNumber);
+        roi.edit(tc, turnNumber);
+        touch(tc, editPathArg);
       }
     }
+    roi.endTurn(turnNumber);
 
     const turnModel = step.model || rawModel;
     const turnModelName = formatModelName(turnModel);
@@ -1514,6 +2271,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     }
     const modelPhaseKey = `${turnModelKey}:${phase}`;
     const prevSame = lastByModelPhase.get(modelPhaseKey) || null;
+    const prevSameStep = prevSame && prevSame.stepIdx != null ? steps[prevSame.stepIdx] : null;
 
     const turnTs = step.created_at ? Date.parse(step.created_at) : NaN;
     const hasTurnTs = Number.isFinite(turnTs);
@@ -1629,6 +2387,15 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     totalCacheRead += cacheRead;
     let cacheEvent = null;
     let missedCacheTokens = 0;
+    let cacheBreak = null;
+    const explainBreak = (missedTokens) => ({
+      ...attributeCacheBreak({
+        between,
+        prevToolCalls: prevSameStep && Array.isArray(prevSameStep.tool_calls) ? prevSameStep.tool_calls : prevToolCalls,
+        prevStepIndex: prevSameStep && Number.isFinite(prevSameStep.step_index) ? prevSameStep.step_index : null,
+      }),
+      missedTokens,
+    });
     if (compacted) {
       cacheEvent = 'compacted';
     } else if (prevTurnIdx >= 0 && (turnModelKey !== prevModelKey || phase !== prevPhase)) {
@@ -1647,11 +2414,26 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
         cacheEvent = 'prefix_mutated';
         busts.prefixMutated += 1;
         busts.wastedTokens += missedCacheTokens;
+        cacheBreak = explainBreak(missedCacheTokens);
+        breakCauses[cacheBreak.kind] = (breakCauses[cacheBreak.kind] || 0) + 1;
       } else {
         cacheEvent = 'ttl_expired';
         busts.ttlExpired += 1;
         busts.wastedTokens += missedCacheTokens;
       }
+    } else if (
+      !compacted &&
+      !isIncompleteTurn &&
+      hasHarnessMessage &&
+      isConsecutiveSameModelPhase &&
+      prevSame &&
+      prevSame.ctx >= 4096 &&
+      retention < 0.25 &&
+      turnGapMs !== null &&
+      turnGapMs < 30_000
+    ) {
+      // Not a bust (the harness rewrote the prompt on purpose), but say why the cache reset.
+      cacheBreak = explainBreak(Math.max(0, prevSame.ctx - cacheRead));
     }
 
     if (turnModelName) {
@@ -1676,6 +2458,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     if (!isIncompleteTurn) {
       lastCtxByModel.set(turnModelKey, ctx);
       lastByModelPhase.set(modelPhaseKey, {
+        stepIdx: i,
         ctx,
         turnStartMs: turnMs,
         turnEndMs,
@@ -1704,9 +2487,12 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       gapMs: turnGapMs,
       missedCacheTokens,
       ...(topContributors ? { topContributors } : {}),
+      ...(compaction ? { compaction } : {}),
+      ...(cacheBreak ? { cacheBreak } : {}),
     });
 
     if (Array.isArray(step.tool_calls)) {
+      for (const tc of step.tool_calls) countTaskTool(taskMix, tc);
       for (const tc of step.tool_calls) {
         if (tc?.name === 'exit_plan_mode') {
           inExecutionPhase = true;
@@ -1756,6 +2542,16 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       cacheEvent: 'compacted',
       gapMs: null,
       missedCacheTokens: 0,
+      compaction: {
+        beforeTokens: Math.max(0, Math.round(pendingCheckpoint.preCompactCtx || 0)),
+        afterTokens: compactedCtx,
+        reReadFiles: 0,
+        reReadTokens: 0,
+        files: [],
+        windowTurns: 0,
+        windowSize: COMPACTION_ROI_WINDOW,
+        pending: true,
+      },
     });
   }
 
@@ -1834,6 +2630,19 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       ? cacheModels[cacheModels.length - 1].survival
       : buildSurvivalSummary([], { excludedCompactions: compactionCount }));
 
+  const cost = computeCostSummary(turns, { plannerModelName });
+  const compactionLearning = buildCompactionLearning(turns, {
+    model: cost.models[0]?.modelName || '',
+    repeatDistances,
+  });
+  const taskProfile = classifyTaskMix(taskMix);
+  const readAmplification = computeReadAmplification(turns);
+  const compactionPlan = planCompaction(learnCompactionParams([compactionLearning]), {
+    limit: modelContextLimit,
+    task: taskProfile.kind,
+    repeatDistances,
+  });
+
   return {
     hasData: turns.length > 0,
     rawModel,
@@ -1852,7 +2661,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       peakContext,
       totalOutput,
       totalCacheRead,
-      busts,
+      busts: { ...busts, causes: breakCauses },
       ttl: activeTtl,
       survival: activeSurvival,
       transcriptBytes: fileSizeBytes,
@@ -1869,6 +2678,10 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     compactionCount,
     growth: computeContextGrowth(turns),
     deadWeight: deadWeight.summarize(buckets.files),
+    cost,
+    subagentLinks: findSubagentLinks(steps),
+    compactionLearning,
+    compactionPlan: { ...compactionPlan, taskProfile, readAmplification },
   };
 }
 
@@ -1960,20 +2773,25 @@ function setLruCache(map, key, value) {
   map.set(key, value);
 }
 
-function getCrossSessionCacheLearning(
-  dirs,
-  activePath,
-  activeKey,
-  activeObservations,
-  activeSurvivalEvents,
-  activeCompactions,
-) {
-  setLruCache(ttlObsCache, activePath, {
-    key: activeKey,
-    observations: activeObservations || [],
-    survivalEvents: activeSurvivalEvents || [],
-    compactionCount: activeCompactions || 0,
-  });
+/** The per-transcript facts cross-session learning keeps (TTL, survival, compaction). */
+function learningEntry(key, snap, id = '') {
+  return {
+    key,
+    id,
+    observations: snap?.ttlObservations || [],
+    survivalEvents: snap?.survivalEvents || [],
+    compactionCount: snap?.compactionCount || 0,
+    compactionLearning: snap?.compactionLearning || null,
+    childIds: (snap?.subagentLinks || []).map((l) => l.id),
+  };
+}
+
+function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapshot) {
+  const activeEntry = learningEntry(activeKey, activeSnapshot);
+  const activeObservations = activeEntry.observations;
+  const activeSurvivalEvents = activeEntry.survivalEvents;
+  const activeCompactions = activeEntry.compactionCount;
+  setLruCache(ttlObsCache, activePath, activeEntry);
 
   const nowMs = Date.now();
   const dirKey = dirs.join('\0');
@@ -2027,6 +2845,7 @@ function getCrossSessionCacheLearning(
 
   pushGrouped(obsByModel, activeObservations);
   pushGrouped(survByModel, activeSurvivalEvents);
+  const siblings = [];
 
   for (const file of scanEntry.files) {
     if (file.path === activePath) continue;
@@ -2035,25 +2854,14 @@ function getCrossSessionCacheLearning(
     if (!obsEntry || obsEntry.key !== fileKey) {
       const snapCached = snapshotCache.get(file.path);
       if (snapCached && snapCached.key === fileKey) {
-        obsEntry = {
-          key: fileKey,
-          observations: snapCached.snapshot.ttlObservations || [],
-          survivalEvents: snapCached.snapshot.survivalEvents || [],
-          compactionCount: snapCached.snapshot.compactionCount || 0,
-        };
+        obsEntry = learningEntry(fileKey, snapCached.snapshot, file.id);
       } else {
         try {
           const text = readFileSync(file.path, 'utf-8');
           parserStats.siblingParses += 1;
-          const parsed = parseTranscript(text, file.size, file.mtimeMs);
-          obsEntry = {
-            key: fileKey,
-            observations: parsed.ttlObservations || [],
-            survivalEvents: parsed.survivalEvents || [],
-            compactionCount: parsed.compactionCount || 0,
-          };
+          obsEntry = learningEntry(fileKey, parseTranscript(text, file.size, file.mtimeMs), file.id);
         } catch {
-          obsEntry = { key: fileKey, observations: [], survivalEvents: [], compactionCount: 0 };
+          obsEntry = learningEntry(fileKey, null, file.id);
         }
       }
       setLruCache(ttlObsCache, file.path, obsEntry);
@@ -2064,9 +2872,19 @@ function getCrossSessionCacheLearning(
     pushGrouped(obsByModel, obsEntry.observations);
     pushGrouped(survByModel, obsEntry.survivalEvents);
     totalCompactions += obsEntry.compactionCount || 0;
+    siblings.push({ ...obsEntry, id: file.id });
   }
 
+  // Subagent transcripts run their own harness (smaller windows, early
+  // compactions): keep them out of the main-session compaction model.
+  const childIds = new Set([...activeEntry.childIds, ...siblings.flatMap((e) => e.childIds || [])]);
+  const learnings = [
+    activeEntry.compactionLearning,
+    ...siblings.filter((e) => !childIds.has(e.id)).map((e) => e.compactionLearning),
+  ];
+
   return {
+    compactionParams: learnCompactionParams(learnings),
     profileForKey: (modelKey) => estimateTtlProfile(obsByModel.get(modelKey) || [], { nowMs }),
     survivalForKey: (modelKey) =>
       buildSurvivalSummary(survByModel.get(modelKey) || [], { excludedCompactions: totalCompactions }),
@@ -2074,15 +2892,14 @@ function getCrossSessionCacheLearning(
 }
 
 function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs) {
-  const { ttlObservations, survivalEvents, compactionCount, ...publicSnap } = snapshot;
-  const { profileForKey, survivalForKey } = getCrossSessionCacheLearning(
-    dirs,
-    activePath,
-    activeKey,
-    ttlObservations,
-    survivalEvents,
-    compactionCount,
-  );
+  const { ttlObservations, survivalEvents, compactionCount, compactionLearning, ...publicSnap } = snapshot;
+  const { profileForKey, survivalForKey, compactionParams } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot);
+  const ownPlan = publicSnap.compactionPlan || {};
+  const compactionPlan = {
+    ...planCompaction(compactionParams, { limit: publicSnap.modelContextLimit, task: ownPlan.taskProfile?.kind || 'mixed' }),
+    taskProfile: ownPlan.taskProfile,
+    readAmplification: ownPlan.readAmplification ?? null,
+  };
   const models = (publicSnap.cache?.models || []).map((m) => ({
     ...m,
     ttl: m.modelKey ? profileForKey(m.modelKey) : m.ttl,
@@ -2101,6 +2918,7 @@ function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs) {
 
   return {
     ...publicSnap,
+    compactionPlan,
     cache: {
       ...publicSnap.cache,
       ttl: activeTtl,
@@ -2110,40 +2928,175 @@ function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs) {
   };
 }
 
+const MAX_SUBAGENTS = 24;
+// A child that starts this big inherited its parent's context (fresh ones start ~30K).
+export const HEAVY_SUBAGENT_START = 150_000;
+// Subagent runs past the LangWatch corpus's p90 step count.
+export const LONG_SUBAGENT_TURNS = 72;
+
+function childFileKey(stat) {
+  return `v${PARSER_VERSION}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+}
+
+/** Stat signature of every linked child transcript (changes when any child grows). */
+function subagentSignature(links, dirs) {
+  const parts = [];
+  for (const link of (links || []).slice(0, MAX_SUBAGENTS)) {
+    const f = findTranscriptFile(link.id, dirs);
+    parts.push(f ? `${f.stat.size}:${f.stat.mtimeMs}` : '-');
+  }
+  return parts.join(',');
+}
+
+/**
+ * Summarize the child transcripts a session's `invoke_subagent` calls created,
+ * reading each from disk only when it changed. Kept apart from the parent's
+ * context numbers: a child's tokens never sit in the parent's window.
+ */
+export function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {}) {
+  if (!Array.isArray(links) || links.length === 0) return null;
+  const dirs = appDataDirs || findAppDataDirs();
+  const items = [];
+  for (const link of links.slice(0, MAX_SUBAGENTS)) {
+    const base = { id: link.id, role: link.role || '', type: link.type || '', turn: link.turn ?? null };
+    const found = findTranscriptFile(link.id, dirs);
+    if (!found) {
+      items.push({ ...base, found: false, modelName: '', turns: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheRate: 0, peakContext: 0, cost: 0 });
+      continue;
+    }
+    const key = childFileKey(found.stat);
+    let entry = subagentCache.get(found.path);
+    if (!entry || entry.key !== key) {
+      let summary;
+      try {
+        const snap = parseTranscript(readFileSync(found.path, 'utf-8'), found.stat.size, found.stat.mtimeMs);
+        parserStats.siblingParses += 1;
+        const real = snap.turns.filter((t) => !t.isCheckpoint);
+        summary = {
+          modelName: snap.modelName || '',
+          turns: real,
+          turnCount: real.length,
+          plannerModelName: snap.plannerModelName || '',
+          inputTokens: real.reduce((a, t) => a + (t.contextTokens || 0), 0),
+          cachedTokens: real.reduce((a, t) => a + (t.cacheReadTokens || 0), 0),
+          outputTokens: snap.cache.totalOutput || 0,
+          peakContext: snap.cache.peakContext || 0,
+          startContext: real[0]?.contextTokens || 0,
+          lastTurnAt: snap.cache.lastTurnAt || null,
+          compactions: snap.compactionCount || 0,
+        };
+      } catch {
+        summary = null;
+      }
+      entry = { key, summary };
+      setLruCache(subagentCache, found.path, entry);
+    }
+    const sm = entry.summary;
+    if (!sm) {
+      items.push({ ...base, found: false, modelName: '', turns: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheRate: 0, peakContext: 0, cost: 0 });
+      continue;
+    }
+    const cost = computeCostSummary(sm.turns, { overrides: pricing, plannerModelName: sm.plannerModelName });
+    items.push({
+      ...base,
+      found: true,
+      modelName: sm.modelName,
+      turns: sm.turnCount,
+      inputTokens: sm.inputTokens,
+      cachedTokens: sm.cachedTokens,
+      outputTokens: sm.outputTokens,
+      cacheRate: sm.inputTokens > 0 ? sm.cachedTokens / sm.inputTokens : 0,
+      peakContext: sm.peakContext,
+      startContext: sm.startContext || 0,
+      heavyStart: (sm.startContext || 0) >= HEAVY_SUBAGENT_START,
+      longRun: sm.turnCount >= LONG_SUBAGENT_TURNS,
+      lastTurnAt: sm.lastTurnAt,
+      compactions: sm.compactions,
+      cost: cost.total,
+      costEstimated: cost.estimated,
+    });
+  }
+  const sum = (k) => items.reduce((a, it) => a + (it[k] || 0), 0);
+  const inputTokens = sum('inputTokens');
+  const cachedTokens = sum('cachedTokens');
+  return {
+    count: links.length,
+    found: items.filter((it) => it.found).length,
+    turns: sum('turns'),
+    inputTokens,
+    cachedTokens,
+    outputTokens: sum('outputTokens'),
+    totalTokens: inputTokens + sum('outputTokens'),
+    cacheRate: inputTokens > 0 ? cachedTokens / inputTokens : 0,
+    cost: sum('cost'),
+    costEstimated: items.some((it) => it.costEstimated),
+    heavy: items.filter((it) => it.heavyStart || it.longRun).length,
+    items,
+  };
+}
+
+function pricingSignature(pricing) {
+  const keys = Object.keys(pricing || {});
+  if (!keys.length) return '';
+  let h = 0;
+  const str = JSON.stringify(keys.sort().map((k) => [k, pricing[k]]));
+  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
 /**
  * Read and cache a conversation's context snapshot, returning `{ unchanged: true }`
- * when the client's `etag` matches the current file stat key.
+ * when the client's `etag` matches the current file stat key (plus the stat of
+ * every linked subagent transcript and the pricing in use).
+ *
+ * `pricing`: $/MTok overrides (see `normalizePricingOverrides`); defaults to
+ * `loadPricingOverrides()`.
  */
-export function readContextSnapshot(conversationId, { etag = '', appDataDirs } = {}) {
+export function readContextSnapshot(conversationId, { etag = '', appDataDirs, pricing } = {}) {
   const dirs = appDataDirs || findAppDataDirs();
   const found = findTranscriptFile(conversationId, dirs);
   if (!found) {
     return { conversationId, etag: 'empty', hasData: false };
   }
+  const prices = pricing === undefined ? loadPricingOverrides() : normalizePricingOverrides(pricing);
 
   const { path, stat } = found;
   const key = `v${PARSER_VERSION}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
-  if (etag && etag === key) {
-    return { conversationId, unchanged: true, etag: key };
-  }
-
   const cached = snapshotCache.get(path);
+  let snapshot;
   if (cached && cached.key === key) {
     snapshotCache.delete(path);
     snapshotCache.set(path, cached);
-    return {
-      conversationId,
-      etag: key,
-      ...enrichSnapshotTtl(cached.snapshot, path, key, dirs),
-    };
+    snapshot = cached.snapshot;
+  }
+  const fullEtag = (snap) => {
+    const extra = [pricingSignature(prices), snap?.subagentLinks?.length ? subagentSignature(snap.subagentLinks, dirs) : '']
+      .filter(Boolean)
+      .join('|');
+    return extra ? `${key}|${extra}` : key;
+  };
+  if (snapshot && etag && etag === fullEtag(snapshot)) {
+    return { conversationId, unchanged: true, etag };
   }
 
-  const snapshot = analyzeTranscriptSteps(readTranscriptSteps(path, stat), stat.size, stat.mtimeMs);
-  setLruCache(snapshotCache, path, { key, snapshot });
+  if (!snapshot) {
+    snapshot = analyzeTranscriptSteps(readTranscriptSteps(path, stat), stat.size, stat.mtimeMs);
+    setLruCache(snapshotCache, path, { key, snapshot });
+  }
+  const nextEtag = fullEtag(snapshot);
+  if (etag && etag === nextEtag) {
+    return { conversationId, unchanged: true, etag: nextEtag };
+  }
 
+  const { subagentLinks, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs);
+  const subagents = summarizeSubagents(subagentLinks, { appDataDirs: dirs, pricing: prices });
   return {
     conversationId,
-    etag: key,
-    ...enrichSnapshotTtl(snapshot, path, key, dirs),
+    etag: nextEtag,
+    ...rest,
+    cost: Object.keys(prices).length
+      ? computeCostSummary(rest.turns, { overrides: prices, plannerModelName: rest.plannerModelName })
+      : rest.cost,
+    subagents,
   };
 }

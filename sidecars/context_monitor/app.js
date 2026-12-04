@@ -10,6 +10,7 @@
   const TTL_PRESETS = new Set(['auto', '300000', '600000', '900000', '1800000', '3600000']);
   const COMPACT_PRESETS = new Set([
     'off',
+    'auto',
     '128000',
     '150000',
     '200000',
@@ -252,9 +253,56 @@
     return resolveAutoLimit(snap);
   }
 
-  function resolveCompactTarget(limit) {
+  /** The learned compaction plan, clamped to the window in use (null when there is none). */
+  function compactionPlanFor(snap, limit) {
+    const plan = snap?.compactionPlan;
+    if (!plan || !(plan.target > 0)) return null;
+    const cap = limit > 0 ? Math.round(limit * 0.85) : Infinity;
+    return {
+      ...plan,
+      target: Math.min(plan.target, cap),
+      lo: Math.min(plan.lo, cap),
+      hi: Math.min(plan.hi, cap),
+      capped: plan.clamped || plan.target > cap,
+    };
+  }
+
+  const TASK_NOTES = {
+    building: 'leans later: building needs verbatim history',
+    understanding: 'leans later: code understanding needs verbatim history',
+    pr: 'leans earlier: PR driving needs little verbatim history',
+  };
+
+  /** Why the Auto alert sits where it does, from the user's own numbers. */
+  function compactionPlanText(plan) {
+    if (!plan) return '';
+    const p = plan.params || {};
+    const lines = [
+      `Optimal ~${fmtTok(plan.optimum)} · near-optimal band ${fmtTok(plan.lo)}–${fmtTok(plan.hi)} · floor ${fmtTok(plan.floor)}`,
+    ];
+    const basis =
+      p.source === 'prior'
+        ? 'No compactions observed yet: using priors'
+        : `${p.source === 'learned' ? 'Learned' : 'Learning'} from ${p.compactions} compaction${p.compactions === 1 ? '' : 's'} across ${p.sessions} session${p.sessions === 1 ? '' : 's'}`;
+    lines.push(
+      `${basis} (base ${fmtTok(p.S)}, +${fmtTok(p.D)}/turn, summary ${fmtTok(p.SUMM)}, ~${Math.round(p.P)}-turn recovery${p.measuredP != null ? `, ${Math.round(p.measuredP)} measured` : ''})`,
+    );
+    if (plan.taskProfile && TASK_NOTES[plan.task]) {
+      lines.push(`Task: ${plan.taskProfile.label} → ${fmtTok(plan.target)} (${TASK_NOTES[plan.task]})`);
+    }
+    if (plan.capped) lines.push(`Capped at 85% of the window: ${fmtTok(plan.target)}`);
+    if (plan.coverage) {
+      lines.push(`Keeps ${Math.round(plan.coverage.atTarget * 100)}% of repeat file touches in reach (median gap ${fmtTok(plan.coverage.medianDistance)})`);
+    }
+    if (plan.readAmplification) lines.push(`Now reading ${plan.readAmplification.toLocaleString('en-US')} context tokens per output token`);
+    lines.push('Compacting too early costs more than compacting too late: below the floor, recovery eats the whole cycle.');
+    return lines.join('\n');
+  }
+
+  function resolveCompactTarget(limit, snap = state.snapshot) {
     const s = state.compactSetting;
     if (!s || s === 'off') return null;
+    if (s === 'auto') return compactionPlanFor(snap, limit)?.target ?? null;
     if (s.startsWith('pct:')) {
       const pct = Number(s.slice(4));
       if (Number.isFinite(pct) && pct > 0 && limit > 0) {
@@ -266,9 +314,13 @@
     return Number.isFinite(n) && n > 0 ? n : null;
   }
 
-  function formatCompactLabel() {
+  function formatCompactLabel(limit, snap = state.snapshot) {
     const s = state.compactSetting;
     if (!s || s === 'off') return 'Off';
+    if (s === 'auto') {
+      const plan = compactionPlanFor(snap, limit);
+      return plan ? `Auto · ${fmtLimit(plan.target)}` : 'Auto';
+    }
     if (s.startsWith('pct:')) return `${s.slice(4)}%`;
     return fmtLimit(Number(s));
   }
@@ -317,21 +369,66 @@
     }
   }
 
-  function updateCompactMenuUI() {
+  function updateCompactMenuUI(limit = resolveLimit(state.snapshot), snap = state.snapshot) {
     const menu = $('compact-menu');
     for (const opt of menu.querySelectorAll('.limit-opt')) {
       opt.classList.toggle('active', opt.dataset.compact === state.compactSetting);
+      if (opt.dataset.compact === 'auto') {
+        const plan = snap ? compactionPlanFor(snap, limit) : null;
+        const tag = plan?.params?.source === 'learned' ? 'Learned' : 'Est.';
+        opt.textContent = plan ? `Auto (${tag} ~${fmtLimit(plan.target)})` : 'Auto';
+        opt.title = plan ? compactionPlanText(plan) : 'Learn the cheapest compaction point from your transcripts';
+      }
     }
   }
 
-  function renderCompactControl(ctx, limit) {
-    const target = resolveCompactTarget(limit);
+  /** Signals that make now a cheap moment to compact, inside the band. */
+  function goodWindowReasons(snap, ctx) {
+    const reasons = [];
+    const cache = snap?.cache || {};
+    const lastMs = Number(cache.lastTurnMs || 0);
+    const manualMs = state.ttlSetting !== 'auto' ? Number(state.ttlSetting) : 0;
+    const ttlMs = manualMs || cache.ttl?.ttlMs || DEFAULT_TTL_MS;
+    if (lastMs > 0 && Date.now() - lastMs > ttlMs) reasons.push('cache is already cold');
+    const dead = Number(snap?.deadWeight?.totalTokens) || 0;
+    if (ctx > 0 && dead / ctx >= 0.15) reasons.push(`~${fmtTok(dead)} of it is reclaimable`);
+    return reasons;
+  }
+
+  function renderCompactControl(ctx, limit, snap = state.snapshot) {
+    const target = resolveCompactTarget(limit, snap);
     const btn = $('compact-btn');
     const statusEl = $('compact-status');
     const marker = $('compact-marker');
+    const band = $('compact-band');
+    const auto = state.compactSetting === 'auto';
+    const plan = compactionPlanFor(snap, limit);
 
-    btn.textContent = formatCompactLabel();
-    updateCompactMenuUI();
+    btn.textContent = formatCompactLabel(limit, snap);
+    updateCompactMenuUI(limit, snap);
+    statusEl.title = '';
+    statusEl.classList.remove('window');
+
+    if (auto && plan) {
+      btn.title = `${compactionPlanText(plan)}\nClick to change`;
+    } else if (target && plan && target < plan.floor) {
+      btn.title = `Below the learned floor (~${fmtTok(plan.floor)}): compacting this early costs more than it saves. Auto suggests ~${fmtTok(plan.target)}`;
+    } else {
+      btn.title = 'Set compact alert threshold';
+    }
+
+    if (band) {
+      if (auto && plan && limit > 0 && plan.hi > plan.lo) {
+        const left = Math.min(100, (plan.lo / limit) * 100);
+        const width = Math.max(0, Math.min(100, (plan.hi / limit) * 100) - left);
+        band.style.left = `${left.toFixed(2)}%`;
+        band.style.width = `${width.toFixed(2)}%`;
+        band.title = `Near-optimal compaction band ${fmtTok(plan.lo)}–${fmtTok(plan.hi)}`;
+        band.classList.remove('hidden');
+      } else {
+        band.classList.add('hidden');
+      }
+    }
 
     if (!target) {
       statusEl.textContent = '';
@@ -343,10 +440,16 @@
     }
 
     const reached = ctx >= target;
+    const reasons = auto && plan && !reached && ctx >= plan.lo && !snap?.compactedPending ? goodWindowReasons(snap, ctx) : [];
     if (reached) {
       statusEl.textContent = 'Compact ready';
       statusEl.classList.remove('hidden');
       statusEl.classList.add('reached');
+    } else if (reasons.length) {
+      statusEl.textContent = 'Good window';
+      statusEl.title = `Inside the near-optimal band and ${reasons.join(' and ')}: compacting now costs little`;
+      statusEl.classList.remove('hidden', 'reached');
+      statusEl.classList.add('window');
     } else {
       statusEl.textContent = '';
       statusEl.classList.add('hidden');
@@ -438,6 +541,66 @@
   function fmtTurnList(turns, max = 3) {
     const list = (Array.isArray(turns) ? turns : []).map((n) => `T${n}`);
     return list.length > max ? `${list.slice(0, max).join(', ')} +${list.length - max}` : list.join(', ');
+  }
+
+  function fmtUsd(n) {
+    const v = Number(n) || 0;
+    const a = Math.abs(v);
+    const sign = v < 0 ? '−' : '';
+    if (a === 0) return '$0';
+    if (a < 0.01) return `${sign}<$0.01`;
+    if (a < 10) return `${sign}$${a.toFixed(2)}`;
+    if (a < 100) return `${sign}$${a.toFixed(1)}`;
+    if (a < 1000) return `${sign}$${Math.round(a)}`;
+    return `${sign}$${(a / 1000).toFixed(1)}K`;
+  }
+
+  /** "412K → 18K (−96%)" and "3 files re-read (+19K)" for a compaction. */
+  function compactionText(c) {
+    if (!c) return null;
+    const before = Number(c.beforeTokens) || 0;
+    const after = Number(c.afterTokens) || 0;
+    const pct = before > 0 ? Math.round((1 - after / before) * 100) : 0;
+    const head = `${fmtTok(before)} → ${c.pending ? '~' : ''}${fmtTok(after)} (${pct >= 0 ? '−' : '+'}${Math.abs(pct)}%)`;
+    let reread = '';
+    if (c.pending) {
+      reread = 're-reads tracked from the next turn';
+    } else if (c.reReadFiles > 0) {
+      reread = `${c.reReadFiles} file${c.reReadFiles === 1 ? '' : 's'} re-read (+${fmtTok(c.reReadTokens)})`;
+    } else if (c.windowTurns > 0) {
+      reread = 'no re-reads';
+    }
+    if (reread && !c.pending && c.windowTurns < c.windowSize) {
+      reread += ` · ${c.windowTurns}/${c.windowSize} turns so far`;
+    }
+    const files = Array.isArray(c.files) && c.files.length ? `: ${c.files.join(', ')}` : '';
+    const recovery =
+      c.recoveryTurns != null
+        ? `. Recovery: context grew ~${c.recoveryTurns} turn${c.recoveryTurns === 1 ? '' : 's'}' worth faster than usual over the next ${c.recoveryWindow} turns`
+        : '';
+    const title = c.pending
+      ? `Context before → estimated after compaction`
+      : `Context before → after compaction. Files the agent read again within ${c.windowSize} turns that it had already read before compacting${files || ' (none)'}${recovery}`;
+    return { head, reread, title };
+  }
+
+  const BREAK_KIND_NAMES = {
+    rewind: 'rewind',
+    skill: 'skill loaded',
+    tools: 'tool set changed',
+    system_message: 'harness injection',
+    reprompt: 'harness re-prompt',
+    user: 'new user message',
+    plan_mode: 'plan mode toggled',
+    error: 'API retry',
+    unknown: 'no visible cause',
+  };
+
+  function cacheBreakTitle(b) {
+    if (!b) return '';
+    const also = Array.isArray(b.others) && b.others.length ? ` · Also: ${b.others.join(', ')}` : '';
+    const missed = b.missedTokens > 0 ? ` · ${fmtTok(b.missedTokens)} re-prefilled` : '';
+    return `${b.label}: ${b.detail || ''}${also}${missed}`;
   }
 
   /** Where a superseded read sits: "Read T4, T6 · edited T9" / "Read T3 · re-read T8". */
@@ -848,7 +1011,13 @@
         busts.wastedTokens > 0 ? `${totalDrops}× · ${fmtTok(busts.wastedTokens)}` : `${totalDrops}×`;
       const detailParts = [];
       if (ttlExpired > 0) detailParts.push(`${ttlExpired} TTL expired`);
-      if (prefixMutated > 0) detailParts.push(`${prefixMutated} prefix mutated`);
+      if (prefixMutated > 0) {
+        const causes = Object.entries(busts.causes || {})
+          .filter(([, n]) => n > 0)
+          .sort((a, b) => b[1] - a[1])
+          .map(([kind, n]) => `${n} ${BREAK_KIND_NAMES[kind] || kind}`);
+        detailParts.push(`${prefixMutated} prefix mutated${causes.length ? ` (${causes.join(', ')})` : ''}`);
+      }
       dropsEl.title =
         detailParts.join(', ') +
         (busts.wastedTokens > 0 ? ` · ${fmtTok(busts.wastedTokens)} tokens re-prefilled` : '');
@@ -856,8 +1025,134 @@
       dropsRow.classList.add('hidden');
     }
 
+    renderCost(snap);
+
     updateTtlMenuUI(snap);
     renderCacheTTL(snap);
+  }
+
+  function pricingLine(m) {
+    const p = m.pricing || {};
+    const rate = (v) => `$${Number(v || 0).toFixed(Number(v) < 1 ? 3 : 2).replace(/\.?0+$/, '')}`;
+    return `${m.modelName}: ${fmtUsd(m.cost)} over ${m.turns} turn${m.turns === 1 ? '' : 's'} (${rate(p.input)} in / ${rate(p.cachedInput)} cached / ${rate(p.output)} out per MTok${p.estimated ? ', estimated' : p.source === 'override' ? ', override' : ''})`;
+  }
+
+  function renderCost(snap) {
+    const cost = snap?.cost;
+    const costRow = $('kv-cost-row');
+    const savedRow = $('kv-cache-saved-row');
+    const delegRow = $('kv-delegation-row');
+    if (!costRow || !savedRow || !delegRow) return;
+    const models = Array.isArray(cost?.models) ? cost.models : [];
+    if (!cost || !models.length || !(cost.total > 0)) {
+      costRow.classList.add('hidden');
+      savedRow.classList.add('hidden');
+      delegRow.classList.add('hidden');
+      return;
+    }
+    const approx = cost.estimated ? '≈' : '';
+    const overrideHint = 'Prices: built-in table; override in ~/.gemini/context-monitor-pricing.json';
+    costRow.classList.remove('hidden');
+    $('kv-cost').textContent = `${approx}${fmtUsd(cost.total)}`;
+    $('kv-cost').title = [...models.map(pricingLine), cost.estimated ? 'Some rates are estimates. ' + overrideHint : overrideHint].join('\n');
+
+    if (cost.saved > 0 || cost.lost > 0) {
+      savedRow.classList.remove('hidden');
+      const savedEl = $('kv-cache-saved');
+      savedEl.textContent = cost.lost > 0
+        ? `${approx}${fmtUsd(cost.saved)} saved · ${fmtUsd(cost.lost)} lost`
+        : `${approx}${fmtUsd(cost.saved)} saved`;
+      savedEl.title =
+        `Cache hits billed at the cached rate instead of full input: ${fmtUsd(cost.saved)} saved` +
+        (cost.lost > 0 ? `. Cache drops (TTL expired, prefix mutated) re-billed at full rate: ${fmtUsd(cost.lost)}` : '');
+    } else {
+      savedRow.classList.add('hidden');
+    }
+
+    const d = cost.delegation;
+    if (d && d.executorTurns > 0) {
+      delegRow.classList.remove('hidden');
+      const who = d.executors.length === 1 ? d.executors[0] : 'Executors';
+      const el = $('kv-delegation');
+      el.textContent = d.saved >= 0 ? `${approx}${fmtUsd(d.saved)} saved` : `${approx}${fmtUsd(-d.saved)} extra`;
+      el.title =
+        `${who} ran ${d.executorTurns} turn${d.executorTurns === 1 ? '' : 's'} for ${fmtUsd(d.executorCost)}; ` +
+        `on ${d.orchestrator} the same tokens would cost ${fmtUsd(d.executorAtOrchestratorCost)}. ` +
+        `${d.orchestrator} itself: ${fmtUsd(d.orchestratorCost)}`;
+    } else {
+      delegRow.classList.add('hidden');
+    }
+  }
+
+  function renderSubagents(snap) {
+    const sec = $('sec-subagents');
+    const listEl = $('subagents-list');
+    if (!sec || !listEl) return;
+    const sub = snap?.subagents;
+    const items = Array.isArray(sub?.items) ? sub.items : [];
+    sec.classList.toggle('hidden', !items.length);
+    listEl.innerHTML = '';
+    if (!items.length) return;
+    const metaParts = [String(sub.count)];
+    if (sub.found > 0) {
+      metaParts.push(`${fmtTok(sub.totalTokens)} tok`, `${Math.round((sub.cacheRate || 0) * 100)}% cached`);
+      if (sub.cost > 0) metaParts.push(`${sub.costEstimated ? '≈' : ''}${fmtUsd(sub.cost)}`);
+    }
+    $('subagents-meta').textContent = metaParts.join(' · ');
+    $('subagents-meta').title = `${sub.count} subagent${sub.count === 1 ? '' : 's'} · ${fmtTok(sub.inputTokens)} input (${fmtTok(sub.cachedTokens)} cached) · ${fmtTok(sub.outputTokens)} output across ${sub.turns} turns`;
+
+    const turnNumbers = new Set((snap.turns || []).filter((t) => !t.isCheckpoint).map((t) => t.turn));
+    for (const it of items) {
+      const target = it.turn != null && turnNumbers.has(it.turn) ? it.turn : null;
+      const row = document.createElement(target != null ? 'button' : 'div');
+      row.className = 'waste-row sub-row';
+      if (target != null) {
+        row.type = 'button';
+        row.dataset.turn = String(target);
+      }
+      const name = it.role || it.type || it.id.slice(0, 8);
+      const warn = [
+        it.heavyStart ? `started at ${fmtTok(it.startContext)}: it inherited a large context and re-reads it every turn (a fresh subagent starts ~30K)` : '',
+        it.longRun ? `${it.turns} turns: longer than 90% of subagent runs, each paying for its whole context` : '',
+      ].filter(Boolean);
+      row.title = `${name} · ${it.id}${warn.length ? ` · ${warn.join('; ')}` : ''}${target != null ? ` · Show T${target} (spawned) in History` : ''}`;
+      if (warn.length) row.classList.add('sub-heavy');
+
+      const dot = document.createElement('span');
+      dot.className = 'waste-dot';
+      dot.dataset.reason = !it.found ? 'subagent-missing' : warn.length ? 'subagent-heavy' : 'subagent';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'waste-name';
+      nameEl.textContent = name;
+
+      const tag = document.createElement('span');
+      tag.className = 'waste-tag';
+      tag.textContent = [it.type, it.modelName].filter(Boolean).join(' · ');
+
+      const tok = document.createElement('span');
+      tok.className = 'waste-tok num';
+      tok.textContent = it.found ? fmtTok((it.inputTokens || 0) + (it.outputTokens || 0)) : '—';
+
+      const where = document.createElement('span');
+      where.className = 'waste-where num';
+      where.textContent = it.found
+        ? [
+            `${it.turns} turn${it.turns === 1 ? '' : 's'}`,
+            `${Math.round((it.cacheRate || 0) * 100)}% cached`,
+            it.cost > 0 ? `${it.costEstimated ? '≈' : ''}${fmtUsd(it.cost)}` : '',
+            it.turn != null ? `spawned T${it.turn}` : '',
+            it.heavyStart ? `starts at ${fmtTok(it.startContext)}` : '',
+            it.longRun ? 'long run' : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : 'Transcript not found';
+
+      row.append(dot, nameEl, tag, tok, where);
+      if (target != null) row.addEventListener('click', () => jumpToTurn(target));
+      listEl.appendChild(row);
+    }
   }
 
   function renderHogs(snap) {
@@ -1004,6 +1299,7 @@
     causeEl.textContent = '';
     causeEl.title = '';
     causeEl.classList.add('hidden');
+    secondary.title = '';
     if (state.hoverTurnIdx == null || !turns[state.hoverTurnIdx]) {
       dotEl.classList.add('hidden');
       titleEl.textContent = 'Hover a turn for details';
@@ -1017,7 +1313,11 @@
     if (t.isCheckpoint) {
       dotEl.classList.add('hidden');
       titleEl.textContent = 'Compacted';
-      secondary.textContent = `~${fmtTok(t.contextTokens)} (${pct}%) · ${fmtSignedTok(t.deltaTokens)} · summary ${fmtTok(t.outputTokens)}`;
+      const roi = compactionText(t.compaction);
+      secondary.textContent = roi
+        ? `${roi.head} · summary ${fmtTok(t.outputTokens)}`
+        : `~${fmtTok(t.contextTokens)} (${pct}%) · ${fmtSignedTok(t.deltaTokens)} · summary ${fmtTok(t.outputTokens)}`;
+      if (roi) secondary.title = roi.title;
       box.classList.add('active');
       return;
     }
@@ -1058,6 +1358,9 @@
       eventTag = t.gapMs != null ? `TTL expired (${fmtDurationShort(t.gapMs)})` : 'TTL expired';
     } else if (t.cacheEvent === 'prefix_mutated') {
       eventTag = t.gapMs != null ? `Prefix mutated (${fmtDurationShort(t.gapMs)})` : 'Prefix mutated';
+      if (t.cacheBreak?.label) eventTag += `: ${t.cacheBreak.label}`;
+    } else if (!t.cacheEvent && t.cacheBreak?.label) {
+      eventTag = `Cache reset: ${t.cacheBreak.label}`;
     } else if (t.cacheEvent === 'effort_switch') {
       eventTag = 'Effort switch';
     } else if (t.cacheEvent === 'model_switch') {
@@ -1072,15 +1375,30 @@
         .join(', ')}`;
       causeEl.classList.remove('hidden');
     }
-    secondary.textContent = [
-      `${fmtTok(t.contextTokens)} (${pct}%)`,
-      deltaPart,
-      `${cachePct}% cached`,
-      `${fmtTok(t.outputTokens)} out`,
-      eventTag,
-    ]
-      .filter(Boolean)
-      .join(' · ');
+    const roi = t.compacted ? compactionText(t.compaction) : null;
+    if (roi) {
+      if (!causeEl.textContent && roi.reread) {
+        // The re-read cost is the headline for a compaction turn.
+        causeEl.textContent = roi.reread;
+        causeEl.title = roi.title;
+        causeEl.classList.remove('hidden');
+      }
+      secondary.textContent = [roi.head, causeEl.textContent === roi.reread ? '' : roi.reread, `${cachePct}% cached`]
+        .filter(Boolean)
+        .join(' · ');
+      secondary.title = roi.title;
+    } else {
+      secondary.textContent = [
+        `${fmtTok(t.contextTokens)} (${pct}%)`,
+        deltaPart,
+        `${cachePct}% cached`,
+        `${fmtTok(t.outputTokens)} out`,
+        eventTag,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      if (t.cacheBreak) secondary.title = cacheBreakTitle(t.cacheBreak);
+    }
     box.classList.add('active');
   }
 
@@ -1254,6 +1572,20 @@
 
     const limit = resolveLimit(snap);
     const compactTarget = resolveCompactTarget(limit);
+    const bandEl = $('chart-compact-band');
+    const bandPlan = state.compactSetting === 'auto' ? compactionPlanFor(snap, limit) : null;
+    if (bandEl && bandPlan && bandPlan.hi > bandPlan.lo && bandPlan.lo < yTop && bandPlan.hi > yBottom) {
+      const yOf = (v) => padTop + (1 - Math.min(1, Math.max(0, (v - yBottom) / span))) * usableH;
+      const yHi = yOf(bandPlan.hi);
+      const yLo = yOf(bandPlan.lo);
+      bandEl.setAttribute('x', String(plotLeft));
+      bandEl.setAttribute('width', String(Math.max(0, plotRight - plotLeft)));
+      bandEl.setAttribute('y', yHi.toFixed(2));
+      bandEl.setAttribute('height', Math.max(0, yLo - yHi).toFixed(2));
+      bandEl.classList.remove('hidden');
+    } else if (bandEl) {
+      bandEl.classList.add('hidden');
+    }
     if (compactTarget && compactTarget >= yBottom && compactTarget <= yTop) {
       const cRatio = Math.min(1, Math.max(0, (compactTarget - yBottom) / span));
       const cy = Number((padTop + (1 - cRatio) * usableH).toFixed(2));
@@ -2075,6 +2407,7 @@
     renderBurnHint(snap, limit);
     renderWasteHint(snap);
     renderCacheSection(snap);
+    renderSubagents(snap);
     renderHogs(snap);
 
     const turnStr = String(snap.turnCount || 0);
