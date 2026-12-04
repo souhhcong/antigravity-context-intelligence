@@ -474,9 +474,10 @@ function buildWebviewHtml(context, webview) {
 
 let pollTimer = null;
 
-// Per poll, how long the extension host may spend parsing other recent
-// transcripts for cross-session learning. The active session is served right
-// away; the rest are learned a batch per poll instead of blocking a cold load.
+// Per poll, how long the extension host may spend reading other recent
+// transcripts: first to spot subagents (so Auto stays on the parent), then for
+// cross-session learning. The active session is served right away; the rest
+// are read a batch per poll instead of blocking a cold load.
 const SIBLING_BUDGET_MS = 25;
 const EMPTY_SNAPSHOT = Object.freeze({ conversationId: '', etag: 'empty', hasData: false });
 
@@ -519,7 +520,7 @@ function activate(context) {
 
   const themeColor = (id) => (typeof vscode.ThemeColor === 'function' ? new vscode.ThemeColor(id) : undefined);
 
-  function resolveActiveSession(parser) {
+  function resolveActiveSession(parser, budgetMs = Infinity) {
     if (pinnedConvId) {
       const found = parser.findTranscriptFile(pinnedConvId);
       if (found) {
@@ -528,7 +529,7 @@ function activate(context) {
       pinnedConvId = null;
     }
     // Subagent transcripts are excluded so Auto stays on the parent session.
-    const latestConv = parser.listRecentConversations({ limit: 1, excludeSubagents: true })[0];
+    const latestConv = parser.listRecentConversations({ limit: 1, excludeSubagents: true, budgetMs })[0];
     if (!latestConv) return { id: '', title: '' };
     return { id: latestConv.id, title: latestConv.title || '' };
   }
@@ -563,19 +564,26 @@ function activate(context) {
   /**
    * The single poll behind both the status bar and the webview. Skipped when
    * neither is showing, unless `always` (a webview request) or `force`.
+   * `push: false` (a webview request, answered with the result) sends no
+   * separate snapshot message.
    */
-  async function tick({ force = false, always = false } = {}) {
+  async function runTick({ force = false, always = false, push = true } = {}) {
     const { showStatusBar } = getConfig();
     if (!showStatusBar) statusBarItem.hide();
     if (!showStatusBar && !webviewVisible() && !force && !always) return;
+    const send = (snap) => {
+      if (push) pushSnapshot(snap);
+    };
     try {
       const parser = await parserReady;
-      const session = resolveActiveSession(parser);
+      // One budget per poll, shared by subagent detection and sibling learning.
+      const startMs = performance.now();
+      const session = resolveActiveSession(parser, SIBLING_BUDGET_MS);
       if (!session.id) {
         const changed = !latest || latest.convId !== '';
         latest = { convId: '', title: '', snap: EMPTY_SNAPSHOT, etag: EMPTY_SNAPSHOT.etag, at: Date.now() };
         applyStatusBar(null, '');
-        if (changed || force) pushSnapshot(EMPTY_SNAPSHOT);
+        if (changed || force) send(EMPTY_SNAPSHOT);
         return;
       }
       const sameSession = latest && latest.convId === session.id;
@@ -583,7 +591,7 @@ function activate(context) {
       const snap = parser.readContextSnapshot(session.id, {
         etag,
         pricing: snapshotPricing(parser),
-        siblingBudgetMs: SIBLING_BUDGET_MS,
+        siblingBudgetMs: Math.max(0, SIBLING_BUDGET_MS - (performance.now() - startMs)),
       });
       if (snap.unchanged && sameSession) {
         latest.title = session.title;
@@ -591,12 +599,26 @@ function activate(context) {
         if (snap.etag) latest.etag = snap.etag;
       } else if (!snap.unchanged) {
         latest = { convId: session.id, title: session.title, snap, etag: snap.etag || '', at: Date.now() };
-        pushSnapshot(snap);
+        send(snap);
       }
       if (latest) applyStatusBar(latest.snap, latest.title);
     } catch {
       // Ignore transient read/parse errors during active transcript writes.
     }
+  }
+
+  // Concurrent ticks coalesce: a caller joins the one in flight, and a forced
+  // tick runs once more after it so it never reuses a stale etag.
+  let inFlight = null;
+  function tick(opts = {}) {
+    if (inFlight) {
+      if (!opts.force) return inFlight;
+      return inFlight.then(() => tick(opts));
+    }
+    inFlight = runTick(opts).finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
   }
 
   function startPolling() {
@@ -652,7 +674,7 @@ function activate(context) {
         // while both the status bar and the view were hidden).
         try {
           if (!latest || Date.now() - latest.at > getConfig().pollIntervalMs) {
-            await tick({ always: true });
+            await tick({ always: true, push: false });
           }
           if (!latest) throw new Error('No context snapshot available');
           const data =

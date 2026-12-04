@@ -2473,10 +2473,9 @@
     const usedPct = limit > 0 ? Math.round((ctx / limit) * 100) : 0;
     $('used-pct').textContent = `${usedPct}% used`;
     $('used-tokens').textContent = fmtTok(ctx);
-    $('used-tokens').title = snap.compactedPending
-      ? 'Estimated after compaction (exact on next turn)'
-      : HEADLINE_NOTE;
-    $('used-pct').title = HEADLINE_NOTE;
+    const headlineTitle = snap.compactedPending ? 'Estimated after compaction (exact on next turn)' : HEADLINE_NOTE;
+    $('used-tokens').title = headlineTitle;
+    $('used-pct').title = headlineTitle;
     const limitBtn = $('limit-btn');
     limitBtn.textContent = fmtLimit(limit);
     limitBtn.title =

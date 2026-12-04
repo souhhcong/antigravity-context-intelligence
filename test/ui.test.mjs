@@ -1580,4 +1580,5 @@ test('the headline and breakdown explain what they measure', async () => {
   // After a compaction the headline keeps its own, more specific note.
   const pending = await bootApp({ snapshot: snap({ turns: [turn(1, 40_000), turn(2, 9_000, { isCheckpoint: true })] }) });
   assert.equal(pending.$('used-tokens').title, 'Estimated after compaction (exact on next turn)');
+  assert.equal(pending.$('used-pct').title, 'Estimated after compaction (exact on next turn)');
 });

@@ -7,6 +7,7 @@ import {
   analyzeTranscriptSteps,
   clearParserCaches,
   parseTranscript,
+  listRecentConversations,
   parserCacheStats,
   readContextSnapshot,
   readTranscriptSteps,
@@ -308,6 +309,69 @@ test('a sibling time budget serves the active session first and learns siblings 
     unchanged: true,
     etag,
   });
+});
+
+test('the sibling budget counts from the start of the call, so a slow active parse uses it up', (t) => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-budget-clock-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const appDir = join(root, 'antigravity');
+  const write = (id, lines) => {
+    const logs = join(appDir, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, 'transcript.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  };
+  const one = sessionLines();
+  // An active transcript that takes well over 1 ms to parse.
+  const big = Array.from({ length: 150 }, (_, r) => one.map((l) => ({ ...l, step_index: r * one.length + l.step_index }))).flat();
+  const active = 'aaaaaaaa-0000-0000-0000-000000000001';
+  write('bbbbbbbb-0000-0000-0000-000000000002', one);
+  write(active, big);
+
+  const cold = readContextSnapshot(active, { appDataDirs: [appDir], siblingBudgetMs: 1 });
+  assert.equal(cold.hasData, true);
+  assert.equal(parserCacheStats().siblingParses, 0, 'no sibling parsed after the active parse spent the budget');
+  assert.equal(cold.learningPending, 1);
+
+  // The next (cached) call still makes progress.
+  const warm = readContextSnapshot(active, { etag: cold.etag, appDataDirs: [appDir], siblingBudgetMs: 1 });
+  assert.equal(parserCacheStats().siblingParses, 1);
+  assert.equal(warm.learningPending, 0);
+});
+
+test('a subagent-detection budget reads a batch per call and converges on excluding the child', (t) => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-sub-budget-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const appDir = join(root, 'antigravity');
+  const PARENT = 'aaaaaaaa-0000-0000-0000-00000000000a';
+  const CHILD = 'cccccccc-0000-0000-0000-00000000000c';
+  const write = (id, lines, ageMs) => {
+    const logs = join(appDir, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    const file = join(logs, 'transcript.jsonl');
+    writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const at = new Date(Date.now() - ageMs);
+    utimesSync(file, at, at);
+  };
+  const user = (text) => ({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` });
+  write(PARENT, [
+    user('Parent'),
+    { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 1000, cache_read_tokens: 0, output_tokens: 10, tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Checker' } }] },
+    { step_index: 2, type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{\n  "conversationId": "${CHILD}"\n}` },
+  ], 60_000);
+  for (let i = 0; i < 3; i++) write(`dddddddd-0000-0000-0000-00000000000${i}`, [user(`Other ${i}`)], 30_000 - i * 1000);
+  write(CHILD, [user('Child')], 0);
+
+  // Unbudgeted: the child is excluded at once.
+  assert.notEqual(listRecentConversations({ appDataDirs: [appDir], limit: 1 })[0].id, CHILD);
+  clearParserCaches();
+
+  // Budget 0: one unseen transcript per call, newest first, until the parent is read.
+  const picks = [];
+  for (let i = 0; i < 6; i++) picks.push(listRecentConversations({ appDataDirs: [appDir], limit: 1, budgetMs: 0 })[0].id);
+  assert.equal(picks[0], CHILD, 'cold: the parent has not been read yet');
+  assert.notEqual(picks[picks.length - 1], CHILD, 'converges once the parent is read');
 });
 
 function assertAllFinite(value, path = 'snapshot') {

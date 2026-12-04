@@ -989,7 +989,8 @@ function collectTranscriptCandidates(appDataDirs) {
  * incremental line cache for transcripts already being followed, and skips
  * parsing files that never mention `invoke_subagent`.
  */
-function transcriptChildIds(c) {
+/** Child ids known for a transcript without reading it (child-id, snapshot or learning caches), else null. */
+function cachedChildIds(c) {
   const key = `v${PARSER_VERSION}:${c.ino}:${c.size}:${c.mtimeMs}`;
   const cached = childIdCache.get(c.path);
   if (cached && cached.key === key) return cached.ids;
@@ -998,27 +999,42 @@ function transcriptChildIds(c) {
   if (snap && snap.key === key) ids = (snap.snapshot?.subagentLinks || []).map((l) => l.id);
   const learned = ids ? null : ttlObsCache.get(c.path);
   if (learned && learned.key === key) ids = learned.childIds || [];
-  if (!ids) {
-    try {
-      if (lineCache.has(c.path)) {
-        ids = findSubagentLinks(readTranscriptSteps(c.path)).map((l) => l.id);
-      } else {
-        const text = readFileSync(c.path, 'utf-8');
-        ids = text.includes('invoke_subagent') ? findSubagentLinks(parseJsonLines(text)).map((l) => l.id) : [];
-      }
-    } catch {
-      ids = [];
+  if (ids) setLruCache(childIdCache, c.path, { key, ids });
+  return ids;
+}
+
+function transcriptChildIds(c) {
+  const key = `v${PARSER_VERSION}:${c.ino}:${c.size}:${c.mtimeMs}`;
+  let ids = cachedChildIds(c);
+  if (ids) return ids;
+  try {
+    if (lineCache.has(c.path)) {
+      ids = findSubagentLinks(readTranscriptSteps(c.path)).map((l) => l.id);
+    } else {
+      const text = readFileSync(c.path, 'utf-8');
+      ids = text.includes('invoke_subagent') ? findSubagentLinks(parseJsonLines(text)).map((l) => l.id) : [];
     }
+  } catch {
+    ids = [];
   }
   setLruCache(childIdCache, c.path, { key, ids });
   return ids;
 }
 
 /** Ids of conversations that a recent transcript spawned as a subagent. */
-function knownSubagentIds(candidates) {
+function knownSubagentIds(candidates, { deadline = Infinity } = {}) {
   const ids = new Set();
+  let read = 0;
+  // Newest first: a child that just wrote usually has a recently active parent.
   for (const c of candidates.slice(0, CROSS_SESSION_LIMIT)) {
-    for (const id of transcriptChildIds(c)) ids.add(id);
+    let childIds = cachedChildIds(c);
+    if (!childIds) {
+      // Past the deadline, leave the rest for a later call (after at least one read).
+      if (read > 0 && performance.now() >= deadline) continue;
+      childIds = transcriptChildIds(c);
+      read += 1;
+    }
+    for (const id of childIds) ids.add(id);
   }
   return ids;
 }
@@ -1030,10 +1046,16 @@ function knownSubagentIds(candidates) {
  * `invoke_subagent`) are left out by default: a child writes last while its
  * parent waits, so "latest" would otherwise jump to the child. Pass
  * `excludeSubagents: false` to list them too, flagged `isSubagent: true`.
+ *
+ * `budgetMs` caps how long one call may spend reading transcripts it has not
+ * seen yet to find those children (at least one is read per call); the rest
+ * are read on later calls, so on a cold start a child can briefly count as a
+ * top-level session. By default every recent transcript is read.
  */
-export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit = 20, excludeSubagents = true } = {}) {
+export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit = 20, excludeSubagents = true, budgetMs = Infinity } = {}) {
+  const deadline = performance.now() + Math.max(0, budgetMs);
   const { candidates } = collectTranscriptCandidates(appDataDirs);
-  const childIds = knownSubagentIds(candidates);
+  const childIds = knownSubagentIds(candidates, { deadline });
   const list = excludeSubagents ? candidates.filter((c) => !childIds.has(c.id)) : candidates;
   return list.slice(0, Math.max(0, limit)).map((c) => ({
     id: c.id,
@@ -3275,6 +3297,9 @@ export function readContextSnapshot(
   conversationId,
   { etag = '', appDataDirs, pricing, nowMs = Date.now(), siblingBudgetMs = Infinity } = {},
 ) {
+  // The sibling budget counts from the start of the call, so time spent
+  // parsing the active transcript uses it up first.
+  const deadline = performance.now() + Math.max(0, siblingBudgetMs);
   const dirs = appDataDirs || findAppDataDirs();
   const found = findTranscriptFile(conversationId, dirs);
   if (!found) {
@@ -3299,13 +3324,7 @@ export function readContextSnapshot(
   // siblings once over budget; otherwise it learns at least one, so polling
   // always makes progress.
   const warm = (parsedActive) =>
-    budgeted
-      ? warmSiblingLearning(dirs, path, {
-          deadline: performance.now() + Math.max(0, siblingBudgetMs),
-          minParses: parsedActive ? 0 : 1,
-          scanOpts,
-        })
-      : 0;
+    budgeted ? warmSiblingLearning(dirs, path, { deadline, minParses: parsedActive ? 0 : 1, scanOpts }) : 0;
   const fullEtag = (snap, pending) => {
     const extra = [
       pricingSignature(prices),

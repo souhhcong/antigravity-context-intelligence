@@ -122,15 +122,19 @@ jobs:
       - name: Check whether the release already has the .vsix
         id: check
         run: |
-          if assets=$(gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null); then
+          if assets=$(gh release view "$TAG" --json assets --jq '.assets[].name' 2>err.log); then
             echo "release=true" >> "$GITHUB_OUTPUT"
             if printf '%s\n' "$assets" | grep -qxF "$VSIX"; then
               echo "Release $TAG already has $VSIX; skipping."
               echo "attach=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-          else
+          elif grep -qi 'release not found' err.log; then
             echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            # An API or auth error is not "missing": fail so a re-run retries.
+            cat err.log >&2
+            exit 1
           fi
           echo "attach=true" >> "$GITHUB_OUTPUT"
 
