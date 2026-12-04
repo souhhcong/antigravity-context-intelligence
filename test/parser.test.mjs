@@ -829,6 +829,35 @@ test('parseTranscript computes prefix retention, Cache-Bust Autopsy tags, and fi
   );
 });
 
+test('parseTranscript clamps prefix retention at 100% when cache_read_tokens exceeds prior turn context', () => {
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-03T10:00:00Z', content: 'start' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T10:00:05Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 10000,
+        cache_read_tokens: 0,
+        output_tokens: 300,
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-03T10:00:25Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 200,
+        cache_read_tokens: 10300,
+        output_tokens: 100,
+      }),
+    ].join('\n') + '\n',
+  );
+
+  assert.equal(res.survivalEvents[0].retention, 1);
+  assert.equal(res.cache.survival.dots[0].retention, 1);
+});
+
 test('readContextSnapshot aggregates learned TTL across sibling sessions while preserving ETag fast-path', () => {
   clearParserCaches();
   const root = mkdtempSync(join(tmpdir(), 'agy-ttl-cross-'));

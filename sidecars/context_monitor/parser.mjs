@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 9;
+const PARSER_VERSION = 10;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -404,10 +404,11 @@ export function buildSurvivalSummary(events = [], { excludedCompactions = 0 } = 
     const mustKeep = e === longestHitEvent || (!e.warm && e.selfEviction);
     if (!mustKeep && cur >= maxPerOutcome) continue;
     counts.set(bin.id, cur + 1);
+    const dotRetention = Math.min(1, Math.max(0, e.retention || 0));
     dots.push({
       gapMs: Math.round(e.gapMs),
       warm: e.warm,
-      retention: Number((e.retention || 0).toFixed(3)),
+      retention: Number(dotRetention.toFixed(3)),
       selfEviction: Boolean(e.selfEviction),
       runMs: Math.round(e.prevRunMs || 0),
       idleMs: e.idleMs != null ? Math.round(e.idleMs) : null,
@@ -429,7 +430,7 @@ export function buildSurvivalSummary(events = [], { excludedCompactions = 0 } = 
     longestHit: longestHitEvent
       ? {
           gapMs: Math.round(longestHitEvent.gapMs),
-          retention: Number((longestHitEvent.retention || 0).toFixed(3)),
+          retention: Number(Math.min(1, Math.max(0, longestHitEvent.retention || 0)).toFixed(3)),
         }
       : null,
     selfEvictions: {
@@ -1373,7 +1374,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     const isConsecutiveSameModelPhase =
       prevTurnIdx >= 0 && turnModelKey === prevModelKey && phase === prevPhase;
 
-    const retention = prevSame && prevSame.ctx > 0 ? cacheRead / prevSame.ctx : 0;
+    const retention = prevSame && prevSame.ctx > 0 ? Math.min(1, Math.max(0, cacheRead / prevSame.ctx)) : 0;
     const isEffortSwitch = Boolean(
       !compacted &&
         !isIncompleteTurn &&

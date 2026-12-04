@@ -1461,7 +1461,8 @@
       } else {
         dotEl.style.background = d.warm ? 'var(--c-files)' : 'var(--c-ttl-bust)';
         titleEl.textContent = `${d.warm ? 'Cache hit' : 'Cache miss'} · ${fmtDurationShort(d.gapMs)}`;
-        subEl.textContent = `${Math.round((d.retention || 0) * 100)}% prefix retained${d.runMs ? ` · prev ran ${fmtDurationShort(d.runMs)}` : ''}`;
+        const retPct = Math.min(100, Math.max(0, Math.round((d.retention || 0) * 100)));
+        subEl.textContent = `${retPct}% prefix retained${d.runMs ? ` · prev ran ${fmtDurationShort(d.runMs)}` : ''}`;
       }
       box.classList.add('active');
       return;
