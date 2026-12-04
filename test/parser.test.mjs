@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -1601,6 +1601,71 @@ test('subagent rollups past the cap report how many children the totals cover', 
     assert.equal(sub.truncated, true);
     assert.equal(sub.items.length, 24);
     assert.equal(sub.inputTokens, 240_000, 'totals cover the shown children only');
+  } finally {
+    clearParserCaches();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an idle session picks up new and grown sibling sessions on a forced refresh or after the scan TTL', () => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-sibfresh-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const active = 'aaaaaaaa-0000-0000-0000-000000000001';
+    const file = (id) => {
+      const dir = join(appDir, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      return join(dir, 'transcript.jsonl');
+    };
+    const t0 = Date.parse('2026-12-03T10:00:00Z');
+    // Warm cache hits 60s apart on one model: each gap is a TTL observation.
+    const session = (turns, from = 0) =>
+      Array.from({ length: turns }, (_, i) => ({
+        step_index: from + i,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(t0 + (from + i) * 60_000).toISOString(),
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 1_000,
+        cache_read_tokens: 20_000 + (from + i) * 1_000,
+        output_tokens: 100,
+      }));
+    const write = (id, steps, append = false) => {
+      const body = steps.map((x) => JSON.stringify(x)).join('\n') + '\n';
+      if (append) appendFileSync(file(id), body);
+      else writeFileSync(file(id), body);
+    };
+    write(active, session(3));
+    const samples = (snap) => snap.cache.ttl.sampleCount;
+    let now = Date.now();
+
+    const first = readContextSnapshot(active, { appDataDirs: [appDir], pricing: {}, nowMs: now });
+    assert.equal(samples(first), 2);
+    assert.equal(readContextSnapshot(active, { etag: first.etag, appDataDirs: [appDir], pricing: {}, nowMs: now }).unchanged, true);
+
+    // A new sibling session: the idle session's ETag changes and it learns from it.
+    const sib = 'bbbbbbbb-0000-0000-0000-000000000002';
+    write(sib, session(4));
+    const withSib = readContextSnapshot(active, { etag: first.etag, appDataDirs: [appDir], pricing: {}, nowMs: now });
+    assert.notEqual(withSib.unchanged, true, 'new sibling changes the ETag');
+    assert.equal(samples(withSib), 2 + 3);
+
+    // The sibling grows. Within the scan TTL a normal poll may serve the cached scan...
+    write(sib, session(2, 4), true);
+    assert.equal(readContextSnapshot(active, { etag: withSib.etag, appDataDirs: [appDir], pricing: {}, nowMs: now }).unchanged, true);
+    // ...but a forced refresh re-lists siblings right away.
+    const forced = readContextSnapshot(active, { etag: '', appDataDirs: [appDir], pricing: {}, nowMs: now });
+    assert.equal(samples(forced), 2 + 5);
+    assert.notEqual(forced.etag, withSib.etag);
+
+    // Grows again: picked up by an ordinary poll once the scan TTL has passed.
+    write(sib, session(2, 6), true);
+    assert.equal(readContextSnapshot(active, { etag: forced.etag, appDataDirs: [appDir], pricing: {}, nowMs: now }).unchanged, true);
+    now += 61_000;
+    const later = readContextSnapshot(active, { etag: forced.etag, appDataDirs: [appDir], pricing: {}, nowMs: now });
+    assert.notEqual(later.unchanged, true, 'post-TTL poll sees the grown sibling');
+    assert.equal(samples(later), 2 + 7);
+    assert.equal(readContextSnapshot(active, { etag: later.etag, appDataDirs: [appDir], pricing: {}, nowMs: now }).unchanged, true);
   } finally {
     clearParserCaches();
     rmSync(root, { recursive: true, force: true });

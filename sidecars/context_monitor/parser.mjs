@@ -1862,6 +1862,10 @@ function parseJsonLines(text, into = []) {
 
 const NEWLINE = 0x0a;
 const SIG_BYTES = 256;
+// Interior anchors checked besides head and tail: ANCHOR_COUNT slices of
+// ANCHOR_BYTES at even fractions of the committed offset.
+const ANCHOR_COUNT = 7;
+const ANCHOR_BYTES = 64;
 const MAX_LINE_CACHE_ENTRIES = 8;
 const lineCache = new Map();
 const parserStats = { fullReads: 0, incrementalReads: 0, siblingParses: 0 };
@@ -1889,9 +1893,9 @@ function readBytes(fd, position, length) {
  * Read a transcript's parsed JSONL steps, re-parsing only bytes appended since
  * the last call. Only complete (newline-terminated) lines are committed; a
  * trailing partial line is parsed on each read but never cached. Falls back to
- * a full parse when the file shrank, was replaced (inode), its head or the
- * bytes just before the committed offset changed (rewrite), or the parser
- * version changed. The returned array is equivalent to
+ * a full parse when the file shrank, was replaced (inode), was modified
+ * without growing, its head, interior anchors or the bytes just before the
+ * committed offset changed (rewrite), or the parser version changed. The returned array is equivalent to
  * `parseJsonLines(readFileSync(path, 'utf-8'))`.
  */
 export function readTranscriptSteps(path, stat = statSync(path)) {
@@ -1904,18 +1908,25 @@ export function readTranscriptSteps(path, stat = statSync(path)) {
     const ino = String(fstatSync(fd, { bigint: true }).ino);
     let entry = lineCache.get(path);
     let start = 0;
+    const mtimeMs = Number(stat.mtimeMs);
     if (
       entry &&
       entry.version === PARSER_VERSION &&
       entry.ino === ino &&
       size >= entry.offset &&
-      entry.offset > 0
+      entry.offset > 0 &&
+      // Same size as committed but modified since: rewritten in place.
+      !(size === entry.offset && Number.isFinite(mtimeMs) && Number.isFinite(entry.mtimeMs) && mtimeMs !== entry.mtimeMs)
     ) {
       const headLen = Math.min(SIG_BYTES, entry.offset);
       const tailLen = Math.min(SIG_BYTES, entry.offset);
       const head = readBytes(fd, 0, headLen);
       const tail = readBytes(fd, entry.offset - tailLen, tailLen);
-      if (head.equals(entry.headSig) && tail.equals(entry.tailSig)) {
+      if (
+        head.equals(entry.headSig) &&
+        tail.equals(entry.tailSig) &&
+        entry.anchors.every((a) => readBytes(fd, a.pos, a.sig.length).equals(a.sig))
+      ) {
         start = entry.offset;
       } else {
         entry = null;
@@ -1943,9 +1954,32 @@ export function readTranscriptSteps(path, stat = statSync(path)) {
         committedEnd >= tailLen
           ? Buffer.from(chunk.subarray(committedEnd - tailLen, committedEnd))
           : readBytes(fd, offset - tailLen, tailLen);
+      // Interior anchors catch mid-file rewrites (an edit followed by an
+      // append keeps the head and the bytes before the old offset intact).
+      const anchors = [];
+      if (offset > SIG_BYTES * 2) {
+        for (let k = 1; k <= ANCHOR_COUNT; k++) {
+          const pos = Math.floor((offset * k) / (ANCHOR_COUNT + 1));
+          const sig =
+            pos >= start && pos + ANCHOR_BYTES <= start + committedEnd
+              ? Buffer.from(chunk.subarray(pos - start, pos - start + ANCHOR_BYTES))
+              : readBytes(fd, pos, Math.min(ANCHOR_BYTES, offset - pos));
+          anchors.push({ pos, sig });
+        }
+      }
       lineCache.delete(path);
       if (lineCache.size >= MAX_LINE_CACHE_ENTRIES) lineCache.delete(lineCache.keys().next().value);
-      lineCache.set(path, { version: PARSER_VERSION, ino, offset, steps, headSig, tailSig });
+      lineCache.set(path, {
+        version: PARSER_VERSION,
+        ino,
+        offset,
+        // Only meaningful when nothing past the offset was read (no partial line).
+        mtimeMs: offset === size ? mtimeMs : NaN,
+        steps,
+        headSig,
+        tailSig,
+        anchors,
+      });
     } else {
       lineCache.delete(path);
     }
@@ -2894,16 +2928,14 @@ function learningEntry(key, snap, id = '') {
   };
 }
 
-function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapshot) {
-  const activeEntry = learningEntry(activeKey, activeSnapshot);
-  const activeObservations = activeEntry.observations;
-  const activeSurvivalEvents = activeEntry.survivalEvents;
-  const activeCompactions = activeEntry.compactionCount;
-  setLruCache(ttlObsCache, activePath, activeEntry);
-
-  const nowMs = Date.now();
+/**
+ * The recent transcripts cross-session learning reads, re-listed when the scan
+ * is older than CROSS_SESSION_SCAN_TTL_MS, a brain directory changed (a session
+ * was added or removed), or `force` (a client's forced refresh).
+ */
+function getCrossSessionScan(dirs, { nowMs = Date.now(), force = false } = {}) {
   const dirKey = dirs.join('\0');
-  let scanEntry = crossSessionScanCache.get(dirKey);
+  let scanEntry = force ? null : crossSessionScanCache.get(dirKey);
 
   let currentBrainSigs = null;
   if (scanEntry && nowMs - scanEntry.scannedAtMs < CROSS_SESSION_SCAN_TTL_MS) {
@@ -2926,13 +2958,35 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
 
   if (!scanEntry) {
     const { candidates, brainSig } = collectTranscriptCandidates(dirs);
+    const files = candidates.slice(0, CROSS_SESSION_LIMIT);
     scanEntry = {
       scannedAtMs: nowMs,
       brainSig,
-      files: candidates.slice(0, CROSS_SESSION_LIMIT),
+      files,
+      // Stat signature of every listed transcript: changes when a sibling grows.
+      filesSig: files.map((f) => `${f.path}:${f.ino}:${f.size}:${f.mtimeMs}`),
     };
     setLruCache(crossSessionScanCache, dirKey, scanEntry);
   }
+  return scanEntry;
+}
+
+/** A short revision of the sibling transcripts cross-session learning reads (for the ETag). */
+function siblingRevision(dirs, activePath, opts) {
+  const scan = getCrossSessionScan(dirs, opts);
+  // Order-insensitive: the active session moving to the top is not a change.
+  return hashString(scan.filesSig.filter((_, i) => scan.files[i].path !== activePath).sort().join('|'));
+}
+
+function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapshot, scanOpts = {}) {
+  const activeEntry = learningEntry(activeKey, activeSnapshot);
+  const activeObservations = activeEntry.observations;
+  const activeSurvivalEvents = activeEntry.survivalEvents;
+  const activeCompactions = activeEntry.compactionCount;
+  setLruCache(ttlObsCache, activePath, activeEntry);
+
+  const nowMs = Date.now();
+  const scanEntry = getCrossSessionScan(dirs, scanOpts);
 
   const obsByModel = new Map();
   const survByModel = new Map();
@@ -2999,9 +3053,9 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
   };
 }
 
-function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs) {
+function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs, scanOpts = {}) {
   const { ttlObservations, survivalEvents, compactionCount, compactionLearning, ...publicSnap } = snapshot;
-  const { profileForKey, survivalForKey, compactionParams } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot);
+  const { profileForKey, survivalForKey, compactionParams } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot, scanOpts);
   const ownPlan = publicSnap.compactionPlan || {};
   const compactionPlan = {
     ...planCompaction(compactionParams, { task: ownPlan.taskProfile?.kind || 'mixed' }),
@@ -3146,24 +3200,30 @@ export function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {
   };
 }
 
+function hashString(str) {
+  let h = 0;
+  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
 function pricingSignature(pricing) {
   const keys = Object.keys(pricing || {});
   if (!keys.length) return '';
-  let h = 0;
-  const str = JSON.stringify(keys.sort().map((k) => [k, pricing[k]]));
-  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
-  return (h >>> 0).toString(36);
+  return hashString(JSON.stringify(keys.sort().map((k) => [k, pricing[k]])));
 }
 
 /**
  * Read and cache a conversation's context snapshot, returning `{ unchanged: true }`
  * when the client's `etag` matches the current file stat key (plus the stat of
- * every linked subagent transcript and the pricing in use).
+ * every linked subagent transcript, the pricing in use, and a revision of the
+ * sibling transcripts cross-session learning reads). An empty `etag` (forced
+ * refresh) re-lists the siblings instead of trusting the cached scan.
+ * `nowMs` is the clock for the sibling scan's freshness (for tests).
  *
  * `pricing`: $/MTok overrides (see `normalizePricingOverrides`); defaults to
  * `loadPricingOverrides()`.
  */
-export function readContextSnapshot(conversationId, { etag = '', appDataDirs, pricing } = {}) {
+export function readContextSnapshot(conversationId, { etag = '', appDataDirs, pricing, nowMs = Date.now() } = {}) {
   const dirs = appDataDirs || findAppDataDirs();
   const found = findTranscriptFile(conversationId, dirs);
   if (!found) {
@@ -3180,11 +3240,19 @@ export function readContextSnapshot(conversationId, { etag = '', appDataDirs, pr
     snapshotCache.set(path, cached);
     snapshot = cached.snapshot;
   }
+  // An empty etag is a forced refresh: re-list sibling transcripts now rather
+  // than trust a scan up to CROSS_SESSION_SCAN_TTL_MS old.
+  const scanOpts = { nowMs, force: etag === '' };
   const fullEtag = (snap) => {
-    const extra = [pricingSignature(prices), snap?.subagentLinks?.length ? subagentSignature(snap.subagentLinks, dirs) : '']
+    const extra = [
+      pricingSignature(prices),
+      snap?.subagentLinks?.length ? subagentSignature(snap.subagentLinks, dirs) : '',
+      // Other sessions' learning (TTL, compactions) changes this one's numbers.
+      `s${siblingRevision(dirs, path, scanOpts)}`,
+    ]
       .filter(Boolean)
       .join('|');
-    return extra ? `${key}|${extra}` : key;
+    return `${key}|${extra}`;
   };
   if (snapshot && etag && etag === fullEtag(snapshot)) {
     return { conversationId, unchanged: true, etag };
@@ -3199,7 +3267,7 @@ export function readContextSnapshot(conversationId, { etag = '', appDataDirs, pr
     return { conversationId, unchanged: true, etag: nextEtag };
   }
 
-  const { subagentLinks, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs);
+  const { subagentLinks, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs, { nowMs });
   const subagents = summarizeSubagents(subagentLinks, { appDataDirs: dirs, pricing: prices });
   return {
     conversationId,

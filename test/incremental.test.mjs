@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -173,6 +173,44 @@ test('incremental reader falls back to a full parse on truncation, rewrite and f
   // Empty file: nothing cached, nothing returned.
   writeFileSync(path, '');
   assert.deepEqual(readTranscriptSteps(path), []);
+});
+
+test('an in-place mid-file edit is caught, with or without an append after it', (t) => {
+  clearParserCaches();
+  const path = tmpTranscript(t);
+  const lines = sessionLines().map((l) => JSON.stringify(l));
+  const base = Buffer.from(lines.slice(0, 12).join('\n') + '\n');
+  writeFileSync(path, base);
+  readTranscriptSteps(path);
+
+  // Same-length edit in the middle of the file (far from head and tail), then growth.
+  const edited = Buffer.from(base);
+  const mid = Math.floor(base.length / 2) + 10;
+  const replacement = edited[mid] === 0x41 ? 0x42 : 0x41;
+  assert.notEqual(edited[mid], 0x0a, 'fixture: not a line break');
+  edited[mid] = replacement;
+  writeFileSync(path, Buffer.concat([edited, Buffer.from(lines.slice(12, 14).join('\n') + '\n')]));
+  let before = parserCacheStats().fullReads;
+  assert.deepEqual(readTranscriptSteps(path), fullSteps(readFileSync(path, 'utf-8')));
+  assert.equal(parserCacheStats().fullReads, before + 1, 'mid-file edit + append re-parses in full');
+
+  // Same size but modified since the last read: a rewrite, even if the
+  // changed bytes miss every anchor.
+  const now = readFileSync(path);
+  const quarter = Math.floor(now.length / 3) + 5;
+  now[quarter] = now[quarter] === 0x41 ? 0x42 : 0x41;
+  writeFileSync(path, now);
+  const st = statSync(path);
+  utimesSync(path, st.atime, new Date(st.mtimeMs + 5_000));
+  before = parserCacheStats().fullReads;
+  assert.deepEqual(readTranscriptSteps(path), fullSteps(readFileSync(path, 'utf-8')));
+  assert.equal(parserCacheStats().fullReads, before + 1, 'same-size rewrite re-parses in full');
+
+  // Untouched: still incremental.
+  appendFileSync(path, lines[14] + '\n');
+  before = parserCacheStats().fullReads;
+  readTranscriptSteps(path);
+  assert.equal(parserCacheStats().fullReads, before);
 });
 
 test('closed sibling sessions are summarised once, not re-parsed on every active-session refresh', (t) => {
