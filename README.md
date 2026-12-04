@@ -17,8 +17,9 @@
 
 <br />
 
-<img src="assets/preview.png" alt="Context Monitor Overview tab" width="390" />
-<img src="assets/preview-history.png" alt="Context Monitor History tab" width="390" />
+<img src="assets/preview.png" alt="Context Monitor Overview tab" width="270" />
+<img src="assets/preview-history.png" alt="Context Monitor History tab" width="270" />
+<img src="assets/preview-cache.png" alt="Context Monitor Cache tab" width="270" />
 
 </div>
 
