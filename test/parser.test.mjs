@@ -1487,15 +1487,15 @@ test('deadWeight resets after a compaction checkpoint', () => {
   assert.deepEqual(dw.topItems, []);
 });
 
-test('deadWeight is capped at the files bucket', () => {
+test('deadWeight is capped at the files bucket and preserves live reads proportional share', () => {
   const res = deadWeightTranscript(
-    [[read('/src/app.js')], [read('/src/app.js')], Object.assign([], { ctxOverride: 15_000 })],
+    [[read('/src/app.js')], [read('/src/app.js'), read('/src/live.js')], Object.assign([], { ctxOverride: 15_000 })],
     { models: ['claude-sonnet-4-5', 'claude-sonnet-4-5', 'gemini-2.5-pro'] },
   );
   assert.equal(res.turns[2].compacted, false);
   assert.ok(res.breakdown.files < 10_000);
   assert.ok(res.deadWeight.totalTokens > 0);
-  assert.ok(res.deadWeight.totalTokens <= res.breakdown.files);
+  assert.ok(res.deadWeight.totalTokens < res.breakdown.files, 'live reads keep their share of files bucket');
   assert.ok(res.deadWeight.topItems.every((i) => i.tokens <= res.breakdown.files));
 });
 

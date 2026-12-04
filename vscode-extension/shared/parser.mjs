@@ -137,12 +137,15 @@ function createDeadWeightTracker() {
       }
     },
     summarize(cap) {
+      let live = 0;
       let stale = 0;
       let dup = 0;
       let staleCount = 0;
       let dupCount = 0;
       for (const r of reads) {
-        if (r.status === 'stale') {
+        if (r.status === 'live') {
+          live += r.tokens;
+        } else if (r.status === 'stale') {
           stale += r.tokens;
           staleCount += 1;
         } else if (r.status === 'duplicate') {
@@ -150,9 +153,9 @@ function createDeadWeightTracker() {
           dupCount += 1;
         }
       }
-      const raw = stale + dup;
+      const totalTracked = live + stale + dup;
       const limit = Math.max(0, cap || 0);
-      const ratio = raw > limit ? (raw > 0 ? limit / raw : 0) : 1;
+      const ratio = totalTracked > limit ? (totalTracked > 0 ? limit / totalTracked : 0) : 1;
       const groups = new Map();
       for (const r of reads) {
         if (r.status === 'live') continue;

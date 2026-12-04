@@ -2176,7 +2176,7 @@
   }
 
   /** Standalone "Turn history" card: context per turn, busts, compactions and model legend. */
-  function buildHistoryCardSvg(snap, { theme = currentTheme() } = {}) {
+  function buildHistoryCardSvg(snap, { theme = currentTheme(), modelFilter = state.chartModelFilter } = {}) {
     const pal = CARD_PALETTES[theme] || CARD_PALETTES.dark;
     const turns = Array.isArray(snap?.turns) ? snap.turns : [];
     const W = CARD_WIDTH;
@@ -2189,11 +2189,18 @@
     for (const t of turns) assign(t.modelName);
     const fallback = pal.models[0];
     const colorOf = (t) => (t?.isCheckpoint ? pal.warn : (t?.modelName && colorMap.get(t.modelName)) || fallback);
-    const multi = colorMap.size > 1;
+    const activeFilter = typeof modelFilter === 'string' && colorMap.has(modelFilter) ? modelFilter : null;
+    const activeItems = turns
+      .map((t, idx) => ({ t, idx }))
+      .filter((it) => !activeFilter || it.t.isCheckpoint || it.t.modelName === activeFilter);
+    const activeTurns = activeItems.map((it) => it.t);
+    const multi = !activeFilter && colorMap.size > 1;
 
-    const model = snap?.modelName || snap?.rawModel || 'Model';
-    const realTurns = turns.filter((t) => !t.isCheckpoint).length;
-    const peak = Math.max(snap?.cache?.peakContext || 0, ...turns.map((t) => t.contextTokens || 0), 0);
+    const model = activeFilter || snap?.modelName || snap?.rawModel || 'Model';
+    const realTurns = activeTurns.filter((t) => !t.isCheckpoint).length;
+    const peak = activeFilter
+      ? Math.max(...activeTurns.map((t) => t.contextTokens || 0), 0)
+      : Math.max(snap?.cache?.peakContext || 0, ...turns.map((t) => t.contextTokens || 0), 0);
     const subtitle = `${realTurns.toLocaleString()} turn${realTurns === 1 ? '' : 's'} · Peak ${fmtTok(peak)}`;
 
     const parts = [];
@@ -2216,7 +2223,7 @@
     const height = baseY + 22 + 50;
 
     let maxVal = 1;
-    for (const t of turns) if (t.contextTokens > maxVal) maxVal = t.contextTokens;
+    for (const t of activeTurns) if (t.contextTokens > maxVal) maxVal = t.contextTokens;
     const yTop = niceAxisMax(maxVal * 1.06);
     const yOf = (v) => padTop + (1 - Math.min(1, Math.max(0, v / yTop))) * usableH;
 
@@ -2230,10 +2237,10 @@
     }
 
     let defs = '';
-    if (turns.length) {
-      const pts = turns.map((t, i) => ({
+    if (activeItems.length) {
+      const pts = activeItems.map(({ t, idx }) => ({
         t,
-        x: turns.length === 1 ? plotRight : plotLeft + (i / (turns.length - 1)) * plotW,
+        x: turns.length === 1 ? plotRight : plotLeft + (idx / (turns.length - 1)) * plotW,
         y: yOf(t.contextTokens || 0),
         color: colorOf(t),
       }));
@@ -2245,7 +2252,7 @@
         series.get(k).push(p);
       }
       const f = (n) => Number(n.toFixed(2));
-      if (series.size <= 1) {
+      if (series.size <= 1 && (pts.length > 1 || turns.length === 1)) {
         const color = series.values().next().value?.[0]?.color || fallback;
         defs = cardGradient('card-hist-grad', color, 0.24, 0.03);
         const line = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${f(p.x)} ${f(p.y)}`).join(' ');
@@ -2256,8 +2263,9 @@
         parts.push(svgStr('path', { d, fill: 'url(#card-hist-grad)' }));
       }
       for (const sp of series.values()) {
+        if (sp.length === 1 && turns.length > 1) continue;
         const d =
-          sp.length === 1 && pts.length === 1
+          sp.length === 1 && turns.length === 1
             ? `M${plotLeft} ${f(sp[0].y)} L${f(sp[0].x)} ${f(sp[0].y)}`
             : sp.map((p, i) => `${i === 0 ? 'M' : 'L'}${f(p.x)} ${f(p.y)}`).join(' ');
         parts.push(
@@ -2302,10 +2310,11 @@
       }
     }
 
-    const busts = turns.filter((t) => t.cacheEvent === 'ttl_expired' || t.cacheEvent === 'prefix_mutated').length;
-    const compactions = turns.filter((t) => t.compacted).length;
+    const busts = activeTurns.filter((t) => t.cacheEvent === 'ttl_expired' || t.cacheEvent === 'prefix_mutated').length;
+    const compactions = activeTurns.filter((t) => t.compacted).length;
+    const nowCtx = activeFilter ? activeTurns[activeTurns.length - 1]?.contextTokens || 0 : snap?.currentContext || 0;
     const footer = [
-      `Now ${fmtTok(snap?.currentContext || 0)}`,
+      `Now ${fmtTok(nowCtx)}`,
       busts ? `${busts} cache drop${busts === 1 ? '' : 's'}` : '',
       compactions ? `${compactions} compaction${compactions === 1 ? '' : 's'}` : '',
     ]

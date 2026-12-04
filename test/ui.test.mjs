@@ -857,6 +857,40 @@ test('exported cards are standalone SVGs with literal theme colours', async () =
   assert.ok(svg.includes('fill="url(#card-hist-grad)"'));
 });
 
+test('exported history card respects active chartModelFilter and resets on show-all', async () => {
+  const multi = snap({
+    modelName: 'Orchestrator · Gemini 4 Hydrogen',
+    plannerModelName: 'Orchestrator',
+    executorModelName: 'Gemini 4 Hydrogen',
+    turns: [
+      turn(1, 10_000, { modelName: 'Orchestrator', model: 'gemini-4-neon-high' }),
+      turn(2, 18_000, { modelName: 'Gemini 4 Hydrogen', model: 'gemini-4-hydrogen-high' }),
+      turn(3, 24_000, { modelName: 'Orchestrator', model: 'gemini-4-neon-high' }),
+      turn(4, 30_000, { modelName: 'Gemini 4 Hydrogen', model: 'gemini-4-hydrogen-high' }),
+    ],
+  });
+  const app = await bootApp({ snapshot: multi, search: historyQuery });
+  const s = app.hooks.state.snapshot;
+  assert.equal(app.hooks.state.chartModelFilter, 'Orchestrator');
+
+  const isolated = app.hooks.buildHistoryCardSvg(s);
+  assertWellFormedSvg(isolated, 'isolated orchestrator');
+  assert.ok(isolated.includes('Orchestrator · Turn history'));
+  assert.ok(isolated.includes('2 turns · Peak 24.0K'));
+  assert.ok(isolated.includes('Now 24.0K'));
+  assert.ok(isolated.includes('fill="url(#card-hist-grad)"'), 'isolated model gets area gradient');
+  assert.ok(!isolated.includes('>Gemini 4 Hydrogen<'), 'legend omitted when isolated');
+
+  // Clicking the active Orchestrator legend pill switches back to all models.
+  app.doc.querySelector('#chart-legend .legend-item').click();
+  assert.equal(app.hooks.state.chartModelFilter, null);
+  const all = app.hooks.buildHistoryCardSvg(s);
+  assertWellFormedSvg(all, 'all models');
+  assert.ok(all.includes('Orchestrator · Gemini 4 Hydrogen · Turn history'));
+  assert.ok(all.includes('4 turns · Peak 30.0K'));
+  assert.ok(all.includes('>Orchestrator<') && all.includes('>Gemini 4 Hydrogen<'));
+});
+
 test('exported cards never contain session titles, ids, paths or file labels', async () => {
   const app = await bootApp({ snapshot: sensitiveSnap() });
   const s = app.hooks.state.snapshot;
