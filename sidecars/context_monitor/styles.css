@@ -635,7 +635,12 @@ button.waste-row:focus-visible {
 }
 
 .collapsible {
-  margin-bottom: 12px;
+  margin-bottom: 10px;
+}
+
+.collapsible + .collapsible {
+  border-top: 1px solid var(--cm-border);
+  padding-top: 8px;
 }
 
 .sec-toggle {
@@ -789,6 +794,7 @@ button.waste-row:focus-visible {
 
 .kv-label {
   color: var(--cm-fg-muted);
+  white-space: nowrap;
 }
 
 .kv-val {
@@ -1367,6 +1373,44 @@ button.waste-row:focus-visible {
   margin-top: 4px;
   font-size: 11px;
   color: var(--cm-fg-muted);
+}
+
+/* Beta: opt-in agent features. */
+.beta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0 3px 20px;
+  color: var(--cm-fg-2);
+  cursor: pointer;
+}
+
+.beta-row:hover {
+  color: var(--cm-fg);
+}
+
+.beta-check {
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--primary, #007acc);
+  cursor: pointer;
+}
+
+.beta-check:disabled {
+  cursor: progress;
+}
+
+.beta-check:focus-visible {
+  outline: 1px solid var(--cm-ring);
+  outline-offset: 1px;
+}
+
+#beta-status {
+  padding-left: 20px;
+}
+
+#beta-status.is-failed {
+  color: var(--c-ttl-bust);
 }
 
 /* Learned near-optimal compaction band (Auto compact alert). */

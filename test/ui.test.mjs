@@ -1241,6 +1241,7 @@ test('cache drops tooltip breaks prefix mutations down by cause', async () => {
     app.$('kv-drops').title,
     '1 TTL expired, 3 prefix mutated (2 skill loaded, 1 no visible cause) · 60.0K tokens re-prefilled',
   );
+  assert.equal(app.$('kv-drops-row').title, app.$('kv-drops').title);
 });
 
 test('uncertain cache misses are labelled as uncertain and follow a manual TTL override', async () => {
@@ -1299,14 +1300,17 @@ function costSummary(extra = {}) {
   };
 }
 
-test('the cache section shows estimated cost, cache savings and the delegation split', async () => {
+test('the cost section shows estimated cost, cache savings and the delegation split', async () => {
   const app = await bootApp({ snapshot: snap({ cost: costSummary() }) });
+  assert.equal(app.$('sec-cost').classList.contains('hidden'), false);
+  assert.equal(app.$('cost-meta').textContent, '~$32.5');
   assert.equal(app.$('kv-cost-row').classList.contains('hidden'), false);
   assert.equal(app.$('kv-cost').textContent, '~$32.5');
   assert.match(app.$('kv-cost').title, /^Orchestrator: \$22\.2 over 40 turns \(\$4 in \/ \$0\.4 cached \/ \$20 out per MTok, estimated\)/);
   assert.match(app.$('kv-cost').title, /Gemini 4 Hydrogen: \$10\.3 over 172 turns \(\$1\.25 in \/ \$0\.125 cached \/ \$10 out per MTok, override\)/);
   assert.match(app.$('kv-cost').title, /context-monitor-pricing\.json/);
   assert.equal(app.$('kv-cost-row').title, app.$('kv-cost').title);
+  assert.equal(app.$('cost-meta').title, app.$('kv-cost').title);
   assert.equal(app.$('kv-cache-saved').textContent, '~$111 saved · $4.56 lost');
   assert.equal(app.$('kv-cache-saved-row').title, app.$('kv-cache-saved').title);
   assert.equal(app.$('kv-delegation').textContent, '~$20.9 saved');
@@ -1316,17 +1320,42 @@ test('the cache section shows estimated cost, cache savings and the delegation s
   );
   assert.equal(app.$('kv-delegation-row').title, app.$('kv-delegation').title);
 
+  // Overview groups cache, cost, and output into their own sections.
+  const secCache = app.$('sec-cache');
+  const secCost = app.$('sec-cost');
+  const secOutput = app.$('sec-output');
+  for (const id of ['kv-cached', 'kv-new', 'kv-total-cached', 'kv-drops']) {
+    assert.ok(secCache.contains(app.$(id)), `sec-cache contains ${id}`);
+  }
+  for (const id of ['kv-cost', 'kv-cache-saved', 'kv-delegation', 'kv-last-out', 'kv-total-out']) {
+    assert.equal(secCache.contains(app.$(id)), false, `sec-cache excludes ${id}`);
+  }
+  for (const id of ['kv-cost-row', 'kv-cache-saved-row', 'kv-delegation-row']) {
+    assert.ok(secCost.contains(app.$(id)), `sec-cost contains ${id}`);
+  }
+  for (const id of ['kv-last-out', 'kv-total-out']) {
+    assert.ok(secOutput.contains(app.$(id)), `sec-output contains ${id}`);
+  }
+  assert.equal(app.$('output-meta').textContent, '1.2K tok');
+  assert.equal(app.$('kv-last-out').textContent, '400');
+  assert.equal(app.$('kv-total-out').textContent, '1.2K');
+
   // Exact prices, no cache activity, no hand-off.
   app.setSnapshot(
     snap({ cost: costSummary({ estimated: false, saved: 0, lost: 0, delegation: null, total: 0.004, models: [costSummary().models[1]] }) }),
   );
   await app.pollNow();
+  assert.equal(app.$('sec-cost').classList.contains('hidden'), false);
+  assert.equal(app.$('cost-meta').textContent, '<$0.01');
   assert.equal(app.$('kv-cost').textContent, '<$0.01');
   assert.ok(app.$('kv-cache-saved-row').classList.contains('hidden'));
   assert.ok(app.$('kv-delegation-row').classList.contains('hidden'));
 
   app.setSnapshot(snap());
   await app.pollNow();
+  assert.ok(app.$('sec-cost').classList.contains('hidden'));
+  assert.equal(app.$('cost-meta').textContent, '');
+  assert.equal(app.$('cost-meta').title, '');
   assert.ok(app.$('kv-cost-row').classList.contains('hidden'));
 });
 
@@ -1615,6 +1644,7 @@ test('a host that pushes snapshots replaces the page poll loop', async () => {
       sidecar: {
         conversationId: 'auto',
         fetch: async (url) => {
+          if (url.startsWith('/api/beta-config')) return { ok: true, status: 200, json: async () => ({}) };
           requests.push(url);
           return { ok: true, status: 200, json: async () => structuredClone(first) };
         },

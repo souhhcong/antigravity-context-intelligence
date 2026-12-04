@@ -88,6 +88,35 @@ Antigravity Context Monitor runs a lightweight, read-only local Node sidecar (`s
 3. Caches parsed snapshots by file stat ETag so polling stays fast and lightweight.
 4. Makes **zero** outbound network requests and **zero** LLM calls.
 
+## Agent Self-Inspection Skill
+
+Alongside the side-pane UI, the plugin bundles an on-demand `context-intelligence` skill ([`skills/context-intelligence/SKILL.md`](skills/context-intelligence/SKILL.md)) backed by a local zero-dependency CLI (`skills/context-intelligence/scripts/inspect.mjs`). The CLI is a [Beta feature](#beta-features-opt-in): until **Self-inspection CLI** is checked it only prints how to turn it on.
+
+- **Zero idle overhead:** Progressive disclosure keeps the skill out of the prompt until needed, and it runs locally inside Antigravity's standard sandbox with 0 network calls.
+- **Compact telemetry for the agent:** Reports active context, growth rate, compaction band/status, cache warmth and drops, reclaimable stale/duplicate reads, top context hogs, cost/quota, and subagent flags:
+
+```bash
+node skills/context-intelligence/scripts/inspect.mjs --conversation "<conversation-id>" --app-data-dir "<app-data-dir>"
+```
+
+- **Benchmarking (`bench/run-bench.mjs`):** Compare existing transcripts at 0 extra quota with `node bench/run-bench.mjs score --control <id> --treatment <id>`, or preview/run budgeted A/B scenarios with `node bench/run-bench.mjs run --dry-run`. Pick which Beta features the treatment arm turns on with `--beta <flag,...|all|none>` (default `selfInspectionSkill`); the control arm runs with all of them off.
+
+## Beta Features (opt-in)
+
+Expand **Beta** at the bottom of the **Overview** tab (sidecar or VS Code extension) to turn on features that feed the same telemetry back to the agent. All six are **off by default**: until one is checked, the plugin's lifecycle hooks (`hooks.json`, `hooks/context-hooks.mjs`) answer `{}` without reading any transcript and inject **0 tokens**.
+
+| Feature | Flag | Hook | What the agent gets |
+| :--- | :--- | :--- | :--- |
+| Compaction nudge | `compactionNudge` | `PreInvocation` | When context enters a `Good window` or is `Compact ready`, a note to wrap up the current step and suggest `/compact`. |
+| Duplicate read guard | `duplicateReadGuard` | `PreToolUse` (`read_file\|view_file`) | A re-read of a range that is still in context and unchanged on disk is blocked once with the reason; the same read retried goes through, so the agent never gets stuck. |
+| Runaway output alert | `runawayOutputAlert` | `PreInvocation` | When one tool step adds 25K+ tokens, a nudge toward filtered or paged output (`head`, `grep`, `StartLine`/`EndLine`). |
+| Heavy-context subagent nudge | `heavyContextSubagentNudge` | `PreInvocation` | At 150K+ context growing 5K+ per turn, a suggestion to delegate broad read-only work to a fresh `research` subagent. |
+| Quota pressure nudge | `quotaPressureNudge` | `PreInvocation` | When the active model group has 20% or less of its cached 5h or weekly quota left, a note to keep steps lean. |
+| Self-inspection CLI | `selfInspectionSkill` | — | Unlocks `inspect.mjs` for the `context-intelligence` skill. |
+
+- Each advisory fires **at most once per compaction cycle** per conversation (state lives in the plugin's data directory, or the OS temp directory), starts with `[Context Intelligence]`, and shows up on the Cache tab as a `Context Intelligence nudge` when it changes the prompt prefix.
+- Settings are stored in `~/.gemini/context-monitor-beta.json` (override the path with `AGY_CTX_BETA_CONFIG`), shared by the sidecar, the VS Code extension, the hooks and the CLI.
+
 ## FAQ
 
 ### If conversation context is shared between models in Orchestrator mode, why are there separate prompt caches?
@@ -112,7 +141,7 @@ No—it is a visual threshold and reminder only (showing a marker on the usage b
 # Run unit tests (Node built-in test runner)
 node --test
 
-# Validate plugin manifest & structure strictly
+# Validate plugin manifest & structure strictly (expects `hooks 1`)
 agy plugin validate --strict .
 ```
 

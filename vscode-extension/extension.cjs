@@ -411,7 +411,7 @@ function buildBridgeScript() {
         if (!entry) return;
         pending.delete(msg.reqId);
         entry.resolve(msg.result || { error: 'No result' });
-      } else if (msg.type === 'fetchContextResult') {
+      } else if (msg.type === 'fetchContextResult' || msg.type === 'betaConfigResult') {
         const entry = pending.get(msg.reqId);
         if (!entry) return;
         pending.delete(msg.reqId);
@@ -462,13 +462,15 @@ function buildBridgeScript() {
       onSnapshot(cb) {
         if (typeof cb === 'function') snapshotHandlers.push(cb);
       },
-      fetch(url) {
+      fetch(url, init) {
         return new Promise((resolve, reject) => {
           const reqId = ++reqSeq;
           let etag = '';
+          let pathname = '';
           try {
             const parsed = new URL(url, 'https://sidecar.local');
             etag = parsed.searchParams.get('etag') || '';
+            pathname = parsed.pathname;
           } catch {}
           const timer = setTimeout(() => {
             if (pending.has(reqId)) {
@@ -486,6 +488,13 @@ function buildBridgeScript() {
               reject(err);
             },
           });
+          if (pathname === '/api/beta-config') {
+            const method = String((init && init.method) || 'GET').toUpperCase();
+            let body = null;
+            try { body = init && init.body ? JSON.parse(init.body) : null; } catch {}
+            vscode.postMessage({ type: 'betaConfig', reqId, method, body });
+            return;
+          }
           vscode.postMessage({ type: 'fetchContext', reqId, etag });
         });
       },
@@ -722,6 +731,21 @@ function activate(context) {
             result = { error: err instanceof Error ? err.message : String(err) };
           }
           webviewView.webview.postMessage({ type: 'saveExportResult', reqId: msg.reqId, result });
+          return;
+        }
+        if (msg && msg.type === 'betaConfig') {
+          // Same file the sidecar's /api/beta-config and the plugin's hooks use.
+          try {
+            const parser = await parserReady;
+            const data = msg.method === 'POST' ? parser.saveBetaConfig(msg.body) : parser.loadBetaConfig();
+            webviewView.webview.postMessage({ type: 'betaConfigResult', reqId: msg.reqId, data });
+          } catch (err) {
+            webviewView.webview.postMessage({
+              type: 'betaConfigResult',
+              reqId: msg.reqId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
           return;
         }
         if (!msg || msg.type !== 'fetchContext') return;

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -154,6 +154,12 @@ function createDeadWeightTracker() {
           r.supersededTurn = turn;
         }
       }
+    },
+    /** Reads whose result is still in context unchanged: not edited since, not re-read by a covering read. */
+    live() {
+      return reads
+        .filter((r) => r.status === 'live')
+        .map(({ key, path, range, label, tokens, turn }) => ({ key, path, range, label, tokens, turn }));
     },
     summarize(cap) {
       let live = 0;
@@ -772,6 +778,7 @@ function systemMessageInner(content) {
 /** A short name for what a harness SYSTEM_MESSAGE injected. */
 export function describeSystemMessage(content) {
   const inner = systemMessageInner(content);
+  if (/^\[Context Intelligence\]/.test(inner)) return 'Context Intelligence nudge';
   if (/^Reminder: work efficiently/i.test(inner)) return 'efficiency reminder';
   if (/plan mode is (on|off)|\[plan review/i.test(inner)) return 'plan-mode notice';
   if (/BROWSER_HOST_FACTS/.test(inner)) return 'browser host facts';
@@ -1830,6 +1837,63 @@ export function loadPricingOverrides({ env = process.env, home = homedir() } = {
   }
   pricingFileCache = { path, sig, overrides };
   return overrides;
+}
+
+/**
+ * Opt-in beta features. Every flag defaults to off: until one is turned on the
+ * plugin's hooks inject nothing and return before reading any transcript.
+ */
+export const BETA_FLAGS = Object.freeze([
+  'compactionNudge',
+  'duplicateReadGuard',
+  'runawayOutputAlert',
+  'heavyContextSubagentNudge',
+  'quotaPressureNudge',
+  'selfInspectionSkill',
+]);
+
+/** Which beta flags each lifecycle hook event serves. */
+export const BETA_HOOK_FLAGS = Object.freeze({
+  PreInvocation: Object.freeze(['compactionNudge', 'runawayOutputAlert', 'heavyContextSubagentNudge', 'quotaPressureNudge']),
+  PreToolUse: Object.freeze(['duplicateReadGuard']),
+});
+
+/** `$AGY_CTX_BETA_CONFIG`, else `~/.gemini/context-monitor-beta.json`. */
+export function betaConfigPath({ env = process.env, home = homedir() } = {}) {
+  return env.AGY_CTX_BETA_CONFIG || join(home, '.gemini', 'context-monitor-beta.json');
+}
+
+/** Keeps only known flags, as booleans; anything missing or malformed is off. */
+export function normalizeBetaConfig(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  for (const flag of BETA_FLAGS) out[flag] = src[flag] === true;
+  return out;
+}
+
+/** The saved beta flags (all off when the file is absent or unreadable). */
+export function loadBetaConfig({ env = process.env, home = homedir() } = {}) {
+  try {
+    return normalizeBetaConfig(JSON.parse(readFileSync(betaConfigPath({ env, home }), 'utf-8')));
+  } catch {
+    return normalizeBetaConfig(null);
+  }
+}
+
+/** Merges `patch` (known boolean flags only) into the saved config and writes it atomically. */
+export function saveBetaConfig(patch, { env = process.env, home = homedir() } = {}) {
+  const next = loadBetaConfig({ env, home });
+  if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
+    for (const flag of BETA_FLAGS) {
+      if (typeof patch[flag] === 'boolean') next[flag] = patch[flag];
+    }
+  }
+  const path = betaConfigPath({ env, home });
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`);
+  renameSync(tmp, path);
+  return next;
 }
 
 export const QUOTA_GROUP_NAMES = {
@@ -3407,6 +3471,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     compactionCount,
     growth: computeContextGrowth(turns),
     deadWeight: deadWeight.summarize(buckets.files),
+    liveReads: deadWeight.live(),
     cost,
     subagentLinks: findSubagentLinks(steps),
     compactionLearning,
@@ -3698,7 +3763,7 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
 }
 
 function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs, { planPricing = null, scanOpts = {} } = {}) {
-  const { ttlObservations, survivalEvents, compactionCount, compactionLearning, ...publicSnap } = snapshot;
+  const { ttlObservations, survivalEvents, compactionCount, compactionLearning, liveReads, ...publicSnap } = snapshot;
   const { profileForKey, survivalForKey, compactionParams, turnUsages } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot, scanOpts);
   const ownPlan = publicSnap.compactionPlan || {};
   const compactionPlan = {

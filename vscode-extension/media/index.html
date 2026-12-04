@@ -93,7 +93,7 @@
           </span>
         </section>
 
-        <section class="collapsible" data-section="cache">
+        <section id="sec-cache" class="collapsible" data-section="cache">
           <button type="button" class="sec-toggle" aria-expanded="true" aria-controls="sec-cache-body">
             <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
               <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
@@ -103,10 +103,6 @@
           </button>
           <div id="sec-cache-body" class="sec-body">
             <div id="cache-single">
-              <div class="kv-row">
-                <span class="kv-label">Cached prefix</span>
-                <span id="kv-cached" class="kv-val num">0</span>
-              </div>
               <div class="kv-row">
                 <span class="kv-label">Cache TTL</span>
                 <span class="kv-val ttl-val num">
@@ -124,7 +120,11 @@
                   </span>
                 </span>
               </div>
-              <div class="kv-row">
+              <div id="kv-cached-row" class="kv-row" title="Cached input tokens reused from prompt cache on the last turn">
+                <span class="kv-label">Cached prefix</span>
+                <span id="kv-cached" class="kv-val num">0</span>
+              </div>
+              <div id="kv-new-row" class="kv-row" title="Fresh uncached input tokens sent on the last turn">
                 <span class="kv-label">New input</span>
                 <span id="kv-new" class="kv-val num">0</span>
               </div>
@@ -144,14 +144,6 @@
                 </div>
               </span>
             </div>
-            <div class="kv-row">
-              <span class="kv-label">Last output</span>
-              <span id="kv-last-out" class="kv-val num">0</span>
-            </div>
-            <div class="kv-row">
-              <span class="kv-label">Total output</span>
-              <span id="kv-total-out" class="kv-val num">0</span>
-            </div>
             <div id="kv-total-cached-row" class="kv-row hidden">
               <span class="kv-label">Total cached</span>
               <span id="kv-total-cached" class="kv-val num">0</span>
@@ -160,6 +152,18 @@
               <span class="kv-label">Cache drops</span>
               <span id="kv-drops" class="kv-val impact-bust num"></span>
             </div>
+          </div>
+        </section>
+
+        <section id="sec-cost" class="collapsible hidden" data-section="cost">
+          <button type="button" class="sec-toggle" aria-expanded="true" aria-controls="sec-cost-body">
+            <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="sec-title">Cost</span>
+            <span id="cost-meta" class="sec-meta num"></span>
+          </button>
+          <div id="sec-cost-body" class="sec-body">
             <div id="kv-cost-row" class="kv-row hidden">
               <span class="kv-label">Est. cost</span>
               <span id="kv-cost" class="kv-val num"></span>
@@ -175,6 +179,26 @@
           </div>
         </section>
 
+        <section id="sec-output" class="collapsible" data-section="output">
+          <button type="button" class="sec-toggle" aria-expanded="true" aria-controls="sec-output-body">
+            <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="sec-title">Output</span>
+            <span id="output-meta" class="sec-meta num">0 tok</span>
+          </button>
+          <div id="sec-output-body" class="sec-body">
+            <div id="kv-last-out-row" class="kv-row" title="Output tokens generated on the last recorded turn">
+              <span class="kv-label">Last turn</span>
+              <span id="kv-last-out" class="kv-val num">0</span>
+            </div>
+            <div id="kv-total-out-row" class="kv-row" title="Cumulative output tokens generated across all turns">
+              <span class="kv-label">Session total</span>
+              <span id="kv-total-out" class="kv-val num">0</span>
+            </div>
+          </div>
+        </section>
+
         <section id="sec-subagents" class="collapsible collapsed hidden" data-section="subagents">
           <button type="button" class="sec-toggle" aria-expanded="false" aria-controls="sec-subagents-body">
             <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
@@ -186,6 +210,43 @@
           <div id="sec-subagents-body" class="sec-body">
             <div id="subagents-list" class="waste-list sub-list"></div>
             <div class="sub-note">Each runs in its own context; not counted in this window.</div>
+          </div>
+        </section>
+
+        <section id="sec-beta" class="collapsible collapsed" data-section="beta">
+          <button type="button" class="sec-toggle" aria-expanded="false" aria-controls="sec-beta-body">
+            <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="sec-title">Beta</span>
+            <span id="beta-meta" class="sec-meta num">0/6 on</span>
+          </button>
+          <div id="sec-beta-body" class="sec-body">
+            <label class="beta-row" title="Once per compaction cycle, when context enters a Good window or is Compact ready, tells the agent to wrap up the current step and suggest /compact.">
+              <input type="checkbox" class="beta-check" data-flag="compactionNudge">
+              <span class="beta-name">Compaction nudge</span>
+            </label>
+            <label class="beta-row" title="Blocks a read_file / view_file of a range that is already in context and unchanged, once. Retrying the same read lets it through, so the agent never gets stuck.">
+              <input type="checkbox" class="beta-check" data-flag="duplicateReadGuard">
+              <span class="beta-name">Duplicate read guard</span>
+            </label>
+            <label class="beta-row" title="Once per compaction cycle, when a single tool step adds 25K+ tokens, nudges the agent toward filtered or paged output (head, grep, StartLine/EndLine).">
+              <input type="checkbox" class="beta-check" data-flag="runawayOutputAlert">
+              <span class="beta-name">Runaway output alert</span>
+            </label>
+            <label class="beta-row" title="Once per compaction cycle, when context is 150K+ and growing fast, suggests delegating broad read-only work to a fresh research subagent.">
+              <input type="checkbox" class="beta-check" data-flag="heavyContextSubagentNudge">
+              <span class="beta-name">Heavy-context subagent nudge</span>
+            </label>
+            <label class="beta-row" title="Once per compaction cycle, when the active model group has 20% or less of its 5h or weekly quota left, asks the agent to keep steps lean.">
+              <input type="checkbox" class="beta-check" data-flag="quotaPressureNudge">
+              <span class="beta-name">Quota pressure nudge</span>
+            </label>
+            <label class="beta-row" title="Lets the context-intelligence skill run inspect.mjs to read the session telemetry. When off, the CLI only says how to turn it on.">
+              <input type="checkbox" class="beta-check" data-flag="selfInspectionSkill">
+              <span class="beta-name">Self-inspection CLI</span>
+            </label>
+            <div id="beta-status" class="sub-note">Off by default. Checked features add short advisories to the agent's context, starting with its next request.</div>
           </div>
         </section>
       </div>

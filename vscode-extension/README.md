@@ -20,6 +20,7 @@ Live session context window breakdown, prompt cache survival & adaptive learned 
 - **Auto Session Tracking & Switcher** — Automatically follows the most recently active Antigravity conversation, or use the **Select Antigravity Session** (`$(list-selection)`) toolbar button to pin any conversation.
 - **Windows, macOS, Linux and WSL** — Reads sessions from `~/.gemini` (`%USERPROFILE%\.gemini` on Windows). When the extension runs inside WSL, it also finds the sessions Antigravity writes on the Windows side.
 - **Full Feature Parity** — Includes Overview / History / Cache tabs, 10-category breakdown, `Compact alert` threshold, **Adaptive Learned Cache TTL** & empirical **Cache survival** curve, **Cache-Bust Autopsy** with per-break causes, compaction ROI / re-read thrash, a learned **optimal compaction point** (`Auto` compact alert with its near-optimal band, also in the status bar tooltip), cost and cache savings, a subagent rollup, and per-model Turn history curves.
+- **Beta Features (opt-in)** — The collapsed **Beta** section on the Overview tab edits the same `~/.gemini/context-monitor-beta.json` the Antigravity plugin's hooks and self-inspection CLI read; all features are off by default.
 - **Model Pricing Overrides** — Set `antigravityContextMonitor.modelPricing` (USD per million tokens, keyed by model id or fragment) to replace the built-in rates used for cost estimates; it is merged over `~/.gemini/context-monitor-pricing.json`.
 
 ## Install

@@ -28,7 +28,10 @@ export class SidecarApp {
     (globalThis.__sidecarApps ||= []).push(this);
   }
   page(route, fn) { this.pages.set(route, fn); }
-  api(route, fn, method = 'GET') { this.apis.set(route, { fn, method }); }
+  api(route, fn, method = 'GET') {
+    if (method === 'GET') this.apis.set(route, { fn, method });
+    else (this.posts ||= new Map()).set(route, { fn, method });
+  }
   run() { this.running = true; }
 }
 `;
@@ -76,7 +79,8 @@ test('main.mjs registers the page, static assets and the context API, then runs'
   const { app, dir } = await loadSidecar(t);
   assert.equal(app.running, true);
   assert.deepEqual([...app.pages.keys()], ['/']);
-  assert.deepEqual([...app.apis.keys()].sort(), ['/api/context', '/app.js', '/styles.css']);
+  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/app.js', '/styles.css']);
+  assert.deepEqual([...(app.posts?.keys() || [])], ['/api/beta-config']);
   for (const { method } of app.apis.values()) assert.equal(method, 'GET');
 
   assert.equal(app.pages.get('/')(), readFileSync(join(dir, 'index.html'), 'utf-8'));
@@ -131,4 +135,25 @@ test('/api/context falls back to app.config, returns a snapshot, then answers a 
   // The request's id wins over app.config.
   const other = 'eeeeeeee-1111-2222-3333-444444444444';
   assert.deepEqual(api({ conversationId: other }), { conversationId: other, etag: 'empty', hasData: false });
+});
+
+test('/api/beta-config reads and saves the shared beta config file', async (t) => {
+  const { app } = await loadSidecar(t);
+  const dir = mkdtempSync(join(tmpdir(), 'agy-sidecar-beta-'));
+  const saved = process.env.AGY_CTX_BETA_CONFIG;
+  t.after(() => {
+    if (saved === undefined) delete process.env.AGY_CTX_BETA_CONFIG;
+    else process.env.AGY_CTX_BETA_CONFIG = saved;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const file = join(dir, 'beta.json');
+  process.env.AGY_CTX_BETA_CONFIG = file;
+  const get = app.apis.get('/api/beta-config').fn;
+  const post = app.posts.get('/api/beta-config').fn;
+  assert.equal(Object.values(get({})).filter(Boolean).length, 0, 'all off by default');
+  const next = post({ runawayOutputAlert: true, conversationId: 'ignored' });
+  assert.equal(next.runawayOutputAlert, true);
+  assert.equal(next.conversationId, undefined);
+  assert.equal(JSON.parse(readFileSync(file, 'utf-8')).runawayOutputAlert, true);
+  assert.deepEqual(get({}), next);
 });

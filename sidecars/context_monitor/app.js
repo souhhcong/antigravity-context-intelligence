@@ -1068,8 +1068,6 @@
     const multiTtlRow = $('cache-ttl-mode-row');
 
     $('cache-rate').textContent = `${Math.round((cache.cacheRate || 0) * 100)}% cached`;
-    $('kv-last-out').textContent = fmtTok(cache.lastOutput);
-    $('kv-total-out').textContent = fmtTok(cache.totalOutput);
 
     if (models.length > 1) {
       singleEl.classList.add('hidden');
@@ -1141,9 +1139,12 @@
     if (totalCacheRead > 0) {
       totalCachedRow.classList.remove('hidden');
       totalCachedEl.textContent = fmtTok(totalCacheRead);
-      totalCachedEl.title = 'Cumulative cached input tokens read across all turns';
+      const totalCachedTitle = 'Cumulative cached input tokens read across all turns';
+      totalCachedEl.title = totalCachedTitle;
+      totalCachedRow.title = totalCachedTitle;
     } else {
       totalCachedRow.classList.add('hidden');
+      totalCachedRow.title = '';
     }
 
     const ttlExpired = busts.ttlExpired || 0;
@@ -1168,17 +1169,28 @@
           .map(([kind, n]) => `${n} ${BREAK_KIND_NAMES[kind] || kind}`);
         detailParts.push(`${prefixMutated} prefix mutated${causes.length ? ` (${causes.join(', ')})` : ''}`);
       }
-      dropsEl.title =
+      const dropsTitle =
         detailParts.join(', ') +
         (busts.wastedTokens > 0 ? ` · ${fmtTok(busts.wastedTokens)} tokens re-prefilled` : '');
+      dropsEl.title = dropsTitle;
+      dropsRow.title = dropsTitle;
     } else {
       dropsRow.classList.add('hidden');
+      dropsRow.title = '';
     }
-
-    renderCost(snap);
 
     updateTtlMenuUI(snap);
     renderCacheTTL(snap);
+  }
+
+  function renderOutputSection(snap) {
+    const cache = snap?.cache || {};
+    const metaEl = $('output-meta');
+    if (metaEl) metaEl.textContent = `${fmtTok(cache.totalOutput)} tok`;
+    const lastEl = $('kv-last-out');
+    if (lastEl) lastEl.textContent = fmtTok(cache.lastOutput);
+    const totalEl = $('kv-total-out');
+    if (totalEl) totalEl.textContent = fmtTok(cache.totalOutput);
   }
 
   function pricingLine(m) {
@@ -1270,12 +1282,19 @@
 
   function renderCost(snap) {
     const cost = snap?.cost;
+    const costSec = $('sec-cost');
+    const costMeta = $('cost-meta');
     const costRow = $('kv-cost-row');
     const savedRow = $('kv-cache-saved-row');
     const delegRow = $('kv-delegation-row');
     if (!costRow || !savedRow || !delegRow) return;
     const models = Array.isArray(cost?.models) ? cost.models : [];
     if (!cost || !models.length || !(cost.total > 0)) {
+      costSec?.classList.add('hidden');
+      if (costMeta) {
+        costMeta.textContent = '';
+        costMeta.title = '';
+      }
       costRow.classList.add('hidden');
       savedRow.classList.add('hidden');
       delegRow.classList.add('hidden');
@@ -1283,6 +1302,7 @@
     }
     const approx = cost.estimated ? '~' : '';
     const overrideHint = 'Prices: built-in table; override in ~/.gemini/context-monitor-pricing.json';
+    costSec?.classList.remove('hidden');
     costRow.classList.remove('hidden');
     const costEl = $('kv-cost');
     costEl.textContent = '';
@@ -1312,6 +1332,10 @@
       cost.estimated ? 'Some rates are estimates. ' + overrideHint : overrideHint,
     ].join('\n');
     costRow.title = costEl.title;
+    if (costMeta) {
+      costMeta.textContent = `${approx}${fmtUsd(cost.total)}`;
+      costMeta.title = costEl.title;
+    }
 
     if (cost.saved > 0 || cost.lost > 0) {
       savedRow.classList.remove('hidden');
@@ -2690,6 +2714,8 @@
     renderBurnHint(snap, limit);
     renderWasteHint(snap);
     renderCacheSection(snap);
+    renderCost(snap);
+    renderOutputSection(snap);
     renderSubagents(snap);
     renderHogs(snap);
 
@@ -3662,6 +3688,62 @@
     schedulePoll();
   });
 
+  // Beta: opt-in agent features, stored in the file the plugin's hooks read.
+  const betaChecks = [...document.querySelectorAll('.beta-check')];
+  const betaStatus = $('beta-status');
+  const betaNote = betaStatus ? betaStatus.textContent : '';
+
+  function setBetaStatus(text, failed = false) {
+    if (!betaStatus) return;
+    betaStatus.textContent = text || betaNote;
+    betaStatus.classList.toggle('is-failed', Boolean(failed));
+  }
+
+  function renderBeta(cfg) {
+    let on = 0;
+    for (const box of betaChecks) {
+      box.checked = cfg?.[box.dataset.flag] === true;
+      if (box.checked) on += 1;
+    }
+    $('beta-meta').textContent = `${on}/${betaChecks.length} on`;
+  }
+
+  async function betaRequest(method, body) {
+    const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+    const init =
+      method === 'GET'
+        ? { method }
+        : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+    const res = await f('/api/beta-config', init);
+    if (!res.ok) throw new Error(`/api/beta-config: ${res.status}`);
+    return res.json();
+  }
+
+  async function loadBeta() {
+    try {
+      renderBeta(await betaRequest('GET'));
+      setBetaStatus('');
+    } catch {
+      setBetaStatus('Beta settings are unavailable in this host.', true);
+    }
+  }
+
+  for (const box of betaChecks) {
+    box.addEventListener('change', async () => {
+      const want = box.checked === true;
+      box.disabled = true;
+      try {
+        renderBeta(await betaRequest('POST', { [box.dataset.flag]: want }));
+        setBetaStatus('');
+      } catch {
+        box.checked = !want;
+        setBetaStatus('Could not save the Beta setting.', true);
+      } finally {
+        box.disabled = false;
+      }
+    });
+  }
+
   // Test-only seam: the node:test harness passes a hooks object in; browsers never do.
   if (window.__agyCtxTestHooks && typeof window.__agyCtxTestHooks === 'object') {
     Object.assign(window.__agyCtxTestHooks, {
@@ -3686,8 +3768,10 @@
       CARD_PALETTES,
       mapGapToX,
       SURVIVAL_BANDS,
+      loadBeta,
     });
   }
 
   poll().then(schedulePoll);
+  loadBeta();
 })();
