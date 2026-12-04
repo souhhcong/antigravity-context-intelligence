@@ -11,6 +11,7 @@ import { bootApp, flush } from './helpers/dom.mjs';
 import {
   BETA_FLAGS,
   BETA_HOOK_FLAGS,
+  analyzeTranscriptSteps,
   betaConfigPath,
   describeSystemMessage,
   loadBetaConfig,
@@ -20,9 +21,11 @@ import {
 import {
   HEAVY_CONTEXT_TOKENS,
   NUDGE_PREFIX,
+  PASS_THROUGH,
   QUOTA_PRESSURE_REMAINING,
   RETRY_WINDOW_MS,
   RUNAWAY_OUTPUT_TOKENS,
+  compactionCycle,
   evaluatePreInvocation,
   evaluatePreToolUse,
   loadHookState,
@@ -155,9 +158,13 @@ test('with no flag for the event on, the hook answers {} without reading any tra
   });
   assert.equal(res.status, 0);
   assert.deepEqual(JSON.parse(res.stdout), {});
+  // PreToolUse always answers with a decision: `allow` defers to the next hook
+  // and the user's own permission policy.
+  assert.deepEqual(PASS_THROUGH, { decision: 'allow' });
+  assert.deepEqual(runHook({ conversationId: CONV, transcriptPath: missing, hookEventName: 'PreToolUse', toolCall: { name: 'view_file', args: {} } }, { env: offEnv }), PASS_THROUGH);
   const junk = spawnSync(process.execPath, [HOOK_SCRIPT, 'PreToolUse'], { input: '<<<', env: offEnv, encoding: 'utf8' });
   assert.equal(junk.status, 0);
-  assert.deepEqual(JSON.parse(junk.stdout), {});
+  assert.deepEqual(JSON.parse(junk.stdout), PASS_THROUGH);
 });
 
 test('hooks.json registers PreInvocation and a read_file|view_file PreToolUse on the hook script', () => {
@@ -213,7 +220,7 @@ test('each PreInvocation nudge fires only when its own flag is on', () => {
 
   const cases = [
     ['compactionNudge', ready, [], /Context is at 260K of 1M, past the planned compaction point \(250K\).*\/compact/],
-    ['runawayOutputAlert', snapFor(), steps, /last tool step added ~25K tokens \(run_command: .*head, tail or grep.*StartLine\/EndLine/],
+    ['runawayOutputAlert', snapFor(), steps, /last tool step added ~25K tokens from a run_command call\. .*head, tail or grep.*StartLine\/EndLine/],
     ['heavyContextSubagentNudge', heavy, [], /Context is 160K and growing ~8K per turn.*`research` subagent/],
     ['quotaPressureNudge', lowQuota, [], /Gemini Models quota is low \(5h window 10% left\)/],
   ];
@@ -310,7 +317,9 @@ test('PreInvocation end to end: a runaway tool output injects one prefixed syste
   const out = JSON.parse(res.stdout);
   assert.equal(out.injectSteps.length, 1);
   const text = out.injectSteps[0].systemMessage.systemMessage;
-  assert.ok(text.startsWith(`${NUDGE_PREFIX} The last tool step added ~37.5K tokens`), text);
+  assert.ok(text.startsWith(`${NUDGE_PREFIX} The last tool step added ~37.5K tokens from a run_command call.`), text);
+  // Workspace-controlled arguments never reach the injected instruction.
+  assert.ok(!text.includes('huge.log'), text);
   // The monitor names its own injection instead of a generic harness message.
   assert.equal(describeSystemMessage(`<SYSTEM_MESSAGE>${text}</SYSTEM_MESSAGE>`), 'Context Intelligence nudge');
   assert.equal(loadHookState(CONV, { env }).fired.runawayOutputAlert > 0, true);
@@ -338,11 +347,11 @@ test('duplicate read guard blocks a covered live read once, then lets the retry 
   assert.equal(first.output.decision, 'deny');
   assert.match(first.output.reason, /^\[Context Intelligence\] a\.js lines 10-40 is already in your context from turn 2 \(~2K tokens\)/);
   assert.match(first.output.reason, /make the same call again and it will go through/);
-  assert.equal(first.state.blocked.sig, '/r/a.js#10-40');
+  assert.deepEqual(Object.keys(first.state.retries), ['/r/a.js#10-40']);
 
   const retry = evaluatePreToolUse({ cfg, toolCall: view('/r/a.js', { StartLine: 10, EndLine: 40 }), snapshot, state: first.state, nowMs: NOW + 5_000, checkDisk: false });
-  assert.deepEqual(retry.output, {});
-  assert.equal(retry.state.blocked, null);
+  assert.deepEqual(retry.output, PASS_THROUGH);
+  assert.deepEqual(retry.state.retries, {});
 
   // A retry long after the block is a new decision.
   const stale = evaluatePreToolUse({ cfg, toolCall: view('/r/a.js', { StartLine: 10, EndLine: 40 }), snapshot, state: first.state, nowMs: NOW + RETRY_WINDOW_MS + 1, checkDisk: false });
@@ -355,14 +364,14 @@ test('duplicate read guard allows reads that are not already live and unchanged'
   const allow = (toolCall, opts = {}) =>
     evaluatePreToolUse({ cfg, toolCall, snapshot: opts.snapshot || snapshot, state: {}, nowMs: NOW, checkDisk: opts.checkDisk ?? false }).output;
 
-  assert.deepEqual(allow(view('/r/a.js')), {}, 'whole file is wider than the live range');
-  assert.deepEqual(allow(view('/r/a.js', { StartLine: 40, EndLine: 80 })), {}, 'range runs past the live one');
-  assert.deepEqual(allow(view('/r/b.js', { StartLine: 1, EndLine: 10 })), {}, 'different file');
-  assert.deepEqual(allow({ name: 'run_command', args: { CommandLine: 'cat /r/a.js' } }), {}, 'not a read tool');
-  assert.deepEqual(allow(view('/r/a.js', { StartLine: 1, EndLine: 10 }), { snapshot: { liveReads: [], turns: [] } }), {}, 'edited or re-read since');
+  assert.deepEqual(allow(view('/r/a.js')), PASS_THROUGH, 'whole file is wider than the live range');
+  assert.deepEqual(allow(view('/r/a.js', { StartLine: 40, EndLine: 80 })), PASS_THROUGH, 'range runs past the live one');
+  assert.deepEqual(allow(view('/r/b.js', { StartLine: 1, EndLine: 10 })), PASS_THROUGH, 'different file');
+  assert.deepEqual(allow({ name: 'run_command', args: { CommandLine: 'cat /r/a.js' } }), PASS_THROUGH, 'not a read tool');
+  assert.deepEqual(allow(view('/r/a.js', { StartLine: 1, EndLine: 10 }), { snapshot: { liveReads: [], turns: [] } }), PASS_THROUGH, 'edited or re-read since');
   assert.deepEqual(
     evaluatePreToolUse({ cfg: ALL_OFF, toolCall: view('/r/a.js', { StartLine: 1, EndLine: 10 }), snapshot, state: {}, nowMs: NOW, checkDisk: false }).output,
-    {},
+    PASS_THROUGH,
     'flag off',
   );
 
@@ -373,7 +382,7 @@ test('duplicate read guard allows reads that are not already live and unchanged'
   const onDisk = readSnap(file);
   const readAt = Date.parse('2026-12-03T15:00:10Z') / 1000;
   utimesSync(file, readAt + 60, readAt + 60);
-  assert.deepEqual(allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: onDisk, checkDisk: true }), {});
+  assert.deepEqual(allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: onDisk, checkDisk: true }), PASS_THROUGH);
   utimesSync(file, readAt - 60, readAt - 60);
   assert.equal(allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: onDisk, checkDisk: true }).decision, 'deny');
 });
@@ -403,10 +412,63 @@ test('PreToolUse end to end: re-reading a live range is denied once, the retry p
   const first = run();
   assert.equal(first.decision, 'deny');
   assert.match(first.reason, /a\.js lines 5-20 is already in your context from turn 2/);
-  assert.deepEqual(run(), {}, 'retry goes through');
+  assert.deepEqual(run(), PASS_THROUGH, 'retry goes through');
 
   // Other read tools and other events are untouched.
-  assert.deepEqual(runHook({ ...payload, toolCall: { name: 'list_dir', args: {} } }, { env }), {});
+  assert.deepEqual(runHook({ ...payload, toolCall: { name: 'list_dir', args: {} } }, { env }), PASS_THROUGH);
+});
+
+test('duplicate read guard keeps a retry allowance per file range', () => {
+  const cfg = only('duplicateReadGuard');
+  const snapshot = {
+    liveReads: [
+      { key: '/r/a.js', path: '/r/a.js', range: null, label: 'a.js', tokens: 900, turn: 2 },
+      { key: '/r/b.js', path: '/r/b.js', range: null, label: 'b.js', tokens: 900, turn: 2 },
+    ],
+    turns: [{ turn: 2, createdAt: '2026-12-03T15:00:10Z' }],
+  };
+  let state = {};
+  const step = (path, at) => {
+    const r = evaluatePreToolUse({ cfg, toolCall: view(path), snapshot, state, nowMs: NOW + at, checkDisk: false });
+    state = r.state;
+    return r.output.decision;
+  };
+  // A batch of two duplicates, then the same batch retried in the same order.
+  assert.deepEqual([step('/r/a.js', 0), step('/r/b.js', 1), step('/r/a.js', 2), step('/r/b.js', 3)], ['deny', 'deny', 'allow', 'allow']);
+  // Expired allowances are dropped rather than kept forever.
+  step('/r/a.js', 4);
+  step('/r/b.js', RETRY_WINDOW_MS + 10);
+  assert.deepEqual(Object.keys(state.retries), ['/r/b.js#all']);
+});
+
+test('compaction cycles count /compact checkpoints and inferred context drops once each', () => {
+  const p = (i, input, model = 'gemini-4-hydrogen-high') => ({
+    step_index: i,
+    type: 'PLANNER_RESPONSE',
+    created_at: `2026-12-03T15:00:${String(i).padStart(2, '0')}Z`,
+    model,
+    input_tokens: input,
+    cache_read_tokens: 0,
+    output_tokens: 10,
+  });
+  const user = { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' };
+  const cycles = (steps) => compactionCycle(analyzeTranscriptSteps(steps));
+  assert.equal(cycles([user, p(1, 100_000), p(2, 120_000)]), 0);
+  // Context dropped with no checkpoint step: the parser infers a compaction.
+  assert.equal(cycles([user, p(1, 200_000), p(2, 40_000)]), 1);
+  const checkpoint = { step_index: 3, type: 'CHECKPOINT', status: 'DONE', output_tokens: 3_000, content: 'summary' };
+  // A /compact checkpoint the model has not answered yet counts already...
+  assert.equal(cycles([user, p(1, 200_000), p(2, 220_000), checkpoint]), 1);
+  // ...and its reconciliation turn does not count it twice.
+  assert.equal(cycles([user, p(1, 200_000), p(2, 220_000), checkpoint, p(4, 30_000)]), 1);
+  assert.equal(compactionCycle({ turns: [] }), 0);
+
+  // Fired advisories reset after an inferred compaction too.
+  const cfg = only('heavyContextSubagentNudge');
+  const heavy = { ...snapFor({ ctx: HEAVY_CONTEXT_TOKENS + 10_000, perTurn: 9_000 }) };
+  const first = evaluatePreInvocation({ cfg, snapshot: heavy, state: {}, nowMs: NOW });
+  const dropped = { ...heavy, turns: [{ turn: 1, contextTokens: 300_000 }, { turn: 2, contextTokens: 160_000, compacted: true }] };
+  assert.equal(evaluatePreInvocation({ cfg, snapshot: dropped, state: first.state, nowMs: NOW }).messages.length, 1);
 });
 
 // ---------------------------------------------------------------------------

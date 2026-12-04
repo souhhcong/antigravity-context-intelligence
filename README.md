@@ -99,7 +99,7 @@ Alongside the side-pane UI, the plugin bundles an on-demand `context-intelligenc
 node skills/context-intelligence/scripts/inspect.mjs --conversation "<conversation-id>" --app-data-dir "<app-data-dir>"
 ```
 
-- **Benchmarking (`bench/run-bench.mjs`):** Compare existing transcripts at 0 extra quota with `node bench/run-bench.mjs score --control <id> --treatment <id>`, or preview/run budgeted A/B scenarios with `node bench/run-bench.mjs run --dry-run`. Pick which Beta features the treatment arm turns on with `--beta <flag,...|all|none>` (default `selfInspectionSkill`); the control arm runs with all of them off.
+- **Benchmarking (`bench/run-bench.mjs`):** Compare existing transcripts at 0 extra quota with `node bench/run-bench.mjs score --control <id> --treatment <id>`, or preview/run budgeted A/B scenarios with `node bench/run-bench.mjs run --dry-run`. Each treatment run stages this checkout in its workspace's `.agents/plugins/` folder and the control runs without it; the harness refuses to start while the plugin is installed and enabled in your profile (it would load in both arms), checks that the plugin's hooks ran only in the treatment, and counts the quota of failed runs toward `--max-usd`. Pick which Beta features the treatment arm turns on with `--beta <flag,...|all|none>` (default `selfInspectionSkill`); the control arm runs with all of them off.
 
 ## Beta Features (opt-in)
 

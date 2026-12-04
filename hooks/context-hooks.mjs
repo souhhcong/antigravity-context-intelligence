@@ -4,7 +4,7 @@
 // With none of an event's features on, the hook answers `{}` before reading
 // any transcript, so the plugin costs no injected tokens and next to no time.
 import { spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -12,7 +12,6 @@ import {
   BETA_HOOK_FLAGS,
   ID_RE,
   analyzeTranscriptSteps,
-  describeToolCall,
   findAppDataDirs,
   findTranscriptFile,
   loadBetaConfig,
@@ -39,6 +38,14 @@ export const QUOTA_PRESSURE_REMAINING = 0.2;
 export const RETRY_WINDOW_MS = 10 * 60_000;
 
 const READ_TOOLS = new Set(['read_file', 'view_file']);
+/**
+ * PreToolUse answer when the guard has no objection: `allow` hands the call to
+ * the next hook and the user's normal permission policy (`auto_approve` is the
+ * decision that would skip prompts, and this hook never uses it).
+ */
+export const PASS_THROUGH = Object.freeze({ decision: 'allow' });
+// Tool names are harness identifiers; anything else is not echoed back.
+const TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
 // Time the hook may spend learning from other sessions' transcripts, so its
 // compaction plan tracks the side pane's without stalling the agent loop.
 const SIBLING_BUDGET_MS = 100;
@@ -63,14 +70,18 @@ function writeJsonAtomic(path, data) {
   renameSync(tmp, path);
 }
 
+function emptyState() {
+  return { cycle: 0, fired: {}, retries: {} };
+}
+
 export function loadHookState(conversationId, opts = {}) {
   try {
     const s = JSON.parse(readFileSync(stateFile(conversationId, opts), 'utf-8'));
-    if (s && typeof s === 'object') return { cycle: 0, fired: {}, blocked: null, ...s };
+    if (s && typeof s === 'object') return { ...emptyState(), ...s };
   } catch {
     // No state yet.
   }
-  return { cycle: 0, fired: {}, blocked: null };
+  return emptyState();
 }
 
 export function saveHookState(conversationId, state, opts = {}) {
@@ -186,14 +197,23 @@ export function pendingToolOutputs(steps = []) {
     const tc = calls[idx];
     idx += 1;
     const len = typeof s?.content === 'string' ? s.content.length : 0;
-    const desc = tc ? describeToolCall(tc) : { label: s?.type || 'tool', tool: '' };
-    out.push({ name: tc?.name || '', label: desc.label, tokens: Math.ceil(len / 3.2) });
+    out.push({ name: typeof tc?.name === 'string' ? tc.name : '', tokens: Math.ceil(len / 3.2) });
   }
   return out;
 }
 
-function compactionCycle(snapshot) {
-  return (snapshot?.turns || []).filter((t) => t?.isCheckpoint).length;
+/**
+ * How many compactions this conversation has been through. A reconciled
+ * compaction (a `/compact` checkpoint or a context drop the parser inferred)
+ * is a `compacted` turn; a checkpoint the model has not answered yet is a
+ * trailing `isCheckpoint` entry that becomes that turn, so it counts once.
+ */
+export function compactionCycle(snapshot) {
+  const turns = snapshot?.turns || [];
+  let n = 0;
+  for (const t of turns) if (t?.compacted && !t.isCheckpoint) n += 1;
+  if (turns.length && turns[turns.length - 1]?.isCheckpoint) n += 1;
+  return n;
 }
 
 /**
@@ -201,7 +221,7 @@ function compactionCycle(snapshot) {
  * which already fired this compaction cycle. Returns `{ messages, state }`.
  */
 export function evaluatePreInvocation({ cfg, snapshot, steps = [], state, nowMs = Date.now() }) {
-  const next = { cycle: 0, fired: {}, blocked: null, ...state };
+  const next = { ...emptyState(), ...state };
   const cycle = compactionCycle(snapshot);
   if (next.cycle !== cycle) {
     next.cycle = cycle;
@@ -236,9 +256,12 @@ export function evaluatePreInvocation({ cfg, snapshot, steps = [], state, nowMs 
       .filter((o) => o.tokens >= RUNAWAY_OUTPUT_TOKENS)
       .sort((a, b) => b.tokens - a.tokens)[0];
     if (big) {
+      // Only the token count and the tool's identifier: file names and
+      // arguments come from the workspace and must not read as instructions.
+      const tool = TOOL_NAME_RE.test(big.name) ? `a ${big.name} call` : 'one tool call';
       fire(
         'runawayOutputAlert',
-        `The last tool step added ~${fmtTok(big.tokens)} tokens (${big.name ? `${big.name}: ` : ''}${big.label}). Prefer filtered or paged output: pipe commands through head, tail or grep, and pass StartLine/EndLine to view_file instead of reading or printing whole outputs.`,
+        `The last tool step added ~${fmtTok(big.tokens)} tokens from ${tool}. Prefer filtered or paged output: pipe commands through head, tail or grep, and pass StartLine/EndLine to view_file instead of reading or printing whole outputs.`,
       );
     }
   }
@@ -308,26 +331,35 @@ function changedOnDisk(path, sinceMs) {
  * agent can never get stuck. Returns `{ output, state }`.
  */
 export function evaluatePreToolUse({ cfg, toolCall, snapshot, state, nowMs = Date.now(), checkDisk = true }) {
-  const next = { cycle: 0, fired: {}, blocked: null, ...state };
-  if (!cfg.duplicateReadGuard || !READ_TOOLS.has(toolCall?.name)) return { output: {}, state: next };
+  const next = { ...emptyState(), ...state };
+  // One retry allowance per file range, so blocking A then B never cancels A's.
+  const retries = {};
+  for (const [k, at] of Object.entries(next.retries || {})) {
+    if (nowMs - (Number(at) || 0) < RETRY_WINDOW_MS) retries[k] = at;
+  }
+  next.retries = retries;
+  delete next.blocked;
+  const pass = { output: PASS_THROUGH, state: next };
+  if (!cfg.duplicateReadGuard || !READ_TOOLS.has(toolCall?.name)) return pass;
   const args = toolCall.args || {};
   const rawPath = readPathArg(args);
   const key = normalizeFilePath(rawPath);
-  if (!key) return { output: {}, state: next };
+  if (!key) return pass;
   const range = readLineRange(args);
   const sig = readSignature(key, range);
 
-  if (next.blocked?.sig === sig && nowMs - (Number(next.blocked.atMs) || 0) < RETRY_WINDOW_MS) {
-    next.blocked = null;
-    return { output: {}, state: next };
+  if (sig in retries) {
+    const { [sig]: _used, ...rest } = retries;
+    next.retries = rest;
+    return pass;
   }
 
   const live = (snapshot?.liveReads || []).filter((r) => r.key === key && rangeCovers(r.range, range));
   const hit = live[live.length - 1];
-  if (!hit) return { output: {}, state: next };
-  if (checkDisk && changedOnDisk(hit.path || key, turnMs(snapshot, hit.turn))) return { output: {}, state: next };
+  if (!hit) return pass;
+  if (checkDisk && changedOnDisk(hit.path || key, turnMs(snapshot, hit.turn))) return pass;
 
-  next.blocked = { sig, atMs: nowMs };
+  next.retries = { ...retries, [sig]: nowMs };
   const reason =
     `${NUDGE_PREFIX} ${basename(key)}${rangeText(range)} is already in your context from turn ${hit.turn}` +
     ` (~${fmtTok(hit.tokens)} tokens) and has not changed since. Use that copy instead of reading it again.` +
@@ -342,9 +374,19 @@ function eventFlags(event) {
   return BETA_HOOK_FLAGS[event] || [];
 }
 
+/** What to print when the hook has nothing to say for this event. */
+export function noOpinion(event) {
+  return event === 'PreToolUse' ? PASS_THROUGH : {};
+}
+
 /** The hook's stdout object for one payload. */
-export function runHook(payload, { event, env = process.env, home = homedir(), nowMs = Date.now() } = {}) {
-  const name = event || payload?.hookEventName || '';
+export function runHook(payload, opts = {}) {
+  const name = opts.event || payload?.hookEventName || '';
+  const out = runHookInner(payload, { ...opts, event: name });
+  return out && Object.keys(out).length ? out : noOpinion(name);
+}
+
+function runHookInner(payload, { event: name, env = process.env, home = homedir(), nowMs = Date.now() } = {}) {
   const cfg = loadBetaConfig({ env, home });
   // Zero-cost path: nothing this event serves is on.
   if (!eventFlags(name).some((f) => cfg[f])) return {};
@@ -407,14 +449,22 @@ export async function main(argv = process.argv.slice(2), { env = process.env } =
     await refreshUsageInto(argv[1]);
     return;
   }
-  let out = {};
+  // The bench harness checks which arms actually loaded the plugin.
+  if (env.AGY_CTX_BENCH_PROBE) {
+    try {
+      appendFileSync(env.AGY_CTX_BENCH_PROBE, `${argv[0] || 'hook'}\n`);
+    } catch {
+      // Probe only.
+    }
+  }
+  let out;
   try {
     const raw = readStdin();
     const payload = raw.trim() ? JSON.parse(raw) : {};
     out = runHook(payload, { event: argv[0] || payload?.hookEventName, env });
   } catch {
     // A hook must never break the agent loop: any failure means "no opinion".
-    out = {};
+    out = noOpinion(argv[0]);
   }
   process.stdout.write(`${JSON.stringify(out)}\n`);
 }

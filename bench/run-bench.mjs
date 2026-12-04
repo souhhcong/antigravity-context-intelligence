@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -8,6 +8,10 @@ import { buildContextReport, fmtPct, fmtTok, fmtUsd, resolveSnapshot } from '../
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_SCENARIOS_PATH = join(__dirname, 'scenarios.json');
+// The checkout this script lives in: the plugin the treatment arm runs.
+const DEFAULT_PLUGIN_SOURCE = dirname(__dirname);
+// What a plugin install contains (see plugin.json, hooks.json, skills/, sidecars/).
+const PLUGIN_ENTRIES = ['plugin.json', 'hooks.json', 'hooks', 'skills', 'sidecars', 'assets', 'LICENSE'];
 const READ_TOOLS = new Set(['read_file', 'view_file']);
 
 function splitCsv(raw) {
@@ -45,6 +49,7 @@ export function parseBenchArgs(argv = []) {
           effort: '',
           maxUsd: 1.0,
           pluginName: 'context-monitor',
+          pluginSource: DEFAULT_PLUGIN_SOURCE,
           agyBin: 'agy',
           appDataDirs: [],
           worktreeBase: process.cwd(),
@@ -101,6 +106,8 @@ export function parseBenchArgs(argv = []) {
       opts.maxUsd = v;
     } else if (command === 'run' && flag === '--plugin-name') {
       opts.pluginName = takeValue().trim();
+    } else if (command === 'run' && flag === '--plugin-source') {
+      opts.pluginSource = resolve(takeValue().trim());
     } else if (command === 'run' && flag === '--agy-bin') {
       opts.agyBin = takeValue().trim();
     } else if (command === 'run' && flag === '--worktree-base') {
@@ -145,7 +152,8 @@ export function benchUsageText() {
     '  --max-usd <amount>         Stop before starting new runs once USD reaches cap (default: 1.00)',
     '  --model <name>             Pin model for all runs',
     '  --effort <level>           Pin reasoning effort (low|medium|high|xhigh|max)',
-    '  --plugin-name <name>       Plugin key in settings.json (default: context-monitor)',
+    '  --plugin-name <name>       Plugin directory name staged in the treatment workspace (default: context-monitor)',
+    '  --plugin-source <dir>      Plugin checkout the treatment arm runs (default: this repository)',
     '  --agy-bin <path>           Path to agy CLI or mock script (default: agy)',
     '  --app-data-dir <dir>       App data dir for resolving transcripts',
     `  --beta <flags|all|none>    Beta flags on in the treatment arm (default: selfInspectionSkill; one of ${BETA_FLAGS.join(', ')})`,
@@ -362,6 +370,43 @@ function invokeAgy(agyBin, args, cwd, env = process.env) {
   return spawnSync(cmd, fullArgs, { cwd, encoding: 'utf8', env });
 }
 
+/**
+ * Copies the plugin into `<workDir>/.agents/plugins/<name>/`, the workspace
+ * customization root Antigravity discovers first. Returns the staged path.
+ */
+export function stagePlugin(source, workDir, name) {
+  const dest = join(workDir, '.agents', 'plugins', name);
+  mkdirSync(dest, { recursive: true });
+  for (const entry of PLUGIN_ENTRIES) {
+    const from = join(source, entry);
+    if (!existsSync(from)) continue;
+    cpSync(from, join(dest, entry), { recursive: true, filter: (p) => !/[\\/]node_modules([\\/]|$)/.test(p) });
+  }
+  if (!existsSync(join(dest, 'plugin.json'))) throw new Error(`No plugin.json in --plugin-source ${source}`);
+  return dest;
+}
+
+/**
+ * Both arms would load a copy installed and enabled in the user's profile, so
+ * the control would not be a control. Refuse to run rather than mis-measure.
+ */
+export function assertPluginNotInstalled(opts) {
+  const res = invokeAgy(opts.agyBin, ['plugin', 'list', '--json'], process.cwd());
+  let list;
+  try {
+    list = JSON.parse(res.stdout || '');
+  } catch {
+    throw new Error(`Could not read installed plugins with \`${opts.agyBin} plugin list --json\`: ${(res.stderr || res.stdout || '').trim()}`);
+  }
+  const hit = (Array.isArray(list) ? list : []).find((p) => p?.name === opts.pluginName && p?.enabled !== false);
+  if (hit) {
+    throw new Error(
+      `${opts.pluginName} is installed and enabled in your profile (${hit.path || 'unknown path'}), so it would load in the control arm too. ` +
+        `Run \`agy plugin disable ${opts.pluginName}\` before benchmarking and \`agy plugin enable ${opts.pluginName}\` afterwards.`,
+    );
+  }
+}
+
 /** The beta config an arm runs with: treatment gets `flags` on, control all off. */
 export function betaConfigForArm(enabled, flags = []) {
   const on = {};
@@ -395,6 +440,17 @@ function withIsolatedWorkDir(baseDir, fn) {
   }
 }
 
+/** `{ netCostUsd }` already spent in a conversation, or `{}` when it cannot be read. */
+function spentSoFar(conversationId, appDataDirs) {
+  if (!conversationId) return {};
+  try {
+    const { netCostUsd } = scoreTranscript(conversationId, { appDataDirs });
+    return Number.isFinite(netCostUsd) ? { netCostUsd } : {};
+  } catch {
+    return {};
+  }
+}
+
 export function loadScenarios(scenariosPath = DEFAULT_SCENARIOS_PATH, { suite = 'smoke', tier = '' } = {}) {
   const all = JSON.parse(readFileSync(scenariosPath, 'utf8'));
   return all.filter((s) => {
@@ -419,16 +475,15 @@ export function runBenchmark(opts) {
   for (const scenario of scenarios) {
     for (let trial = 1; trial <= opts.trials; trial++) {
       for (const { arm, enabled } of arms) {
-        const settingsJson = JSON.stringify({ plugins: { [opts.pluginName]: { enabled } } });
         plan.push({
           scenarioId: scenario.id,
           tier: scenario.tier,
           trial,
           arm,
           enabled,
+          stagedPlugin: enabled ? `.agents/plugins/${opts.pluginName}` : null,
           beta: betaConfigForArm(enabled, opts.beta || []),
           turns: scenario.turns.length,
-          settingsJson,
         });
       }
     }
@@ -445,6 +500,8 @@ export function runBenchmark(opts) {
     };
   }
 
+  assertPluginNotInstalled(opts);
+
   const controlRuns = [];
   const treatmentRuns = [];
   let cumulativeUsd = 0;
@@ -457,19 +514,22 @@ export function runBenchmark(opts) {
           stoppedByBudget = true;
           break outer;
         }
-        const settingsJson = JSON.stringify({ plugins: { [opts.pluginName]: { enabled } } });
         // Each arm reads its own beta config, so the user's real one is never touched.
         const betaDir = mkdtempSync(join(tmpdir(), 'agy-bench-beta-'));
         const betaFile = join(betaDir, 'context-monitor-beta.json');
         writeFileSync(betaFile, JSON.stringify(betaConfigForArm(enabled, opts.beta || [])));
-        const armEnv = { ...process.env, AGY_CTX_BETA_CONFIG: betaFile };
+        // The plugin's hooks append to this file whenever they run, which shows
+        // whether the plugin actually loaded in this arm.
+        const probeFile = join(betaDir, 'hook-probe.log');
+        const armEnv = { ...process.env, AGY_CTX_BETA_CONFIG: betaFile, AGY_CTX_BENCH_PROBE: probeFile };
         let runRecord;
         try {
           runRecord = withIsolatedWorkDir(opts.worktreeBase, (workDir) => {
+            if (enabled) stagePlugin(opts.pluginSource, workDir, opts.pluginName);
             let conversationId = '';
             let agyError = '';
             for (let tIdx = 0; tIdx < scenario.turns.length; tIdx++) {
-              const args = ['-p', scenario.turns[tIdx], '--output-format', 'json', '--sandbox', '--settings', settingsJson];
+              const args = ['-p', scenario.turns[tIdx], '--output-format', 'json', '--sandbox'];
               if (opts.model) args.push('--model', opts.model);
               if (opts.effort) args.push('--effort', opts.effort);
               if (tIdx > 0 && conversationId) args.push('--conversation', conversationId);
@@ -482,14 +542,25 @@ export function runBenchmark(opts) {
               if (extracted) conversationId = extracted;
             }
 
-            if (agyError || !conversationId) {
+            const pluginLoaded = existsSync(probeFile);
+            const loadError =
+              enabled && !pluginLoaded
+                ? `${opts.pluginName} did not load in the treatment arm (its hooks never ran)`
+                : !enabled && pluginLoaded
+                  ? `${opts.pluginName} loaded in the control arm (its hooks ran)`
+                  : '';
+            const error = agyError || (!conversationId ? 'Could not extract conversationId from agy output' : '') || loadError;
+            if (error) {
+              // Turns that did run still spent quota: count it toward --max-usd.
               return {
                 scenarioId: scenario.id,
                 tier: scenario.tier,
                 trial,
                 arm,
                 conversationId,
-                error: agyError || 'Could not extract conversationId from agy output',
+                pluginLoaded,
+                ...spentSoFar(conversationId, opts.appDataDirs),
+                error,
               };
             }
 
@@ -506,6 +577,7 @@ export function runBenchmark(opts) {
                 tier: scenario.tier,
                 trial,
                 arm,
+                pluginLoaded,
                 ...(passed !== undefined ? { passed } : {}),
                 ...scored,
               };
@@ -579,7 +651,7 @@ export function main(argv = process.argv.slice(2)) {
       } else {
         const lines = [
           `Dry run (suite=${result.suite}, maxUsd=$${result.maxUsd.toFixed(2)}, runs=${result.totalRuns}, turns=${result.totalTurns}):`,
-          ...result.plan.map((p) => `  - ${p.scenarioId} [tier ${p.tier}] trial=${p.trial} arm=${p.arm} (${p.turns}t) settings=${p.settingsJson}`),
+          ...result.plan.map((p) => `  - ${p.scenarioId} [tier ${p.tier}] trial=${p.trial} arm=${p.arm} (${p.turns}t) plugin=${p.stagedPlugin || 'none'}`),
         ];
         process.stdout.write(`${lines.join('\n')}\n`);
       }

@@ -216,13 +216,21 @@ test('runBenchmark drives mock agy with control/treatment settings, multi-turn r
     );
 
     const mockScript = `
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const args = process.argv.slice(2);
+if (args[0] === 'plugin' && args[1] === 'list') {
+  process.stdout.write(process.env.MOCK_INSTALLED || '[]');
+  process.exit(0);
+}
 const val = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };
 let convId = val('--conversation');
-const settings = JSON.parse(val('--settings') || '{}');
-const enabled = Boolean(settings?.plugins?.['context-monitor']?.enabled);
+// Like Antigravity: a plugin staged in the workspace's .agents/plugins/ loads and its hooks run.
+const staged = join(process.cwd(), '.agents', 'plugins', 'context-monitor');
+const enabled = existsSync(join(staged, 'hooks.json'));
+const hookScript = enabled ? join(staged, 'hooks', 'context-hooks.mjs') : process.env.MOCK_GLOBAL_HOOK || '';
+if (hookScript) spawnSync(process.execPath, [hookScript, 'PreInvocation'], { input: '{}', env: process.env });
 if (!convId) {
   const hex = String(Date.now()).slice(-8).padStart(8, '0');
   const tag = enabled ? '1111' : '0000';
@@ -246,6 +254,10 @@ const lines = [
 ];
 writeFileSync(join(logsDir, 'transcript_full.jsonl'), lines.join('\\n'));
 process.stdout.write(JSON.stringify({ conversationId: convId }) + '\\n');
+if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
+  process.stderr.write('model overloaded');
+  process.exit(1);
+}
 `;
     writeFileSync(mockAgy, mockScript);
 
@@ -310,6 +322,57 @@ process.stdout.write(JSON.stringify({ conversationId: convId }) + '\\n');
     assert.equal(fullPair.counts.treatment, 1);
     assert.equal(fullPair.controlRuns[0].activated, false);
     assert.equal(fullPair.treatmentRuns[0].activated, true);
+    // The treatment ran the checkout staged in its workspace; the control ran without it.
+    assert.equal(fullPair.controlRuns[0].pluginLoaded, false);
+    assert.equal(fullPair.treatmentRuns[0].pluginLoaded, true);
+    for (const call of readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l))) {
+      assert.ok(!call.args.includes('--settings'), 'no undocumented settings keys');
+    }
+
+    const runArgs = (extra = []) =>
+      parseBenchArgs([
+        'run', '--suite', 'smoke', '--scenarios', singleScenarioPath, '--agy-bin', mockAgy,
+        '--app-data-dir', appDataDir, '--worktree-base', workRepo, ...extra,
+      ]);
+    const withEnv = (vars, fn) => {
+      const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+      Object.assign(process.env, vars);
+      try {
+        return fn();
+      } finally {
+        for (const [k, v] of Object.entries(saved)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
+    };
+
+    // An enabled copy in the user's profile would load in both arms: refuse to run.
+    withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-monitor', enabled: true, path: '/home/u/.gemini/config/plugins/context-monitor' }]) }, () => {
+      assert.throws(() => runBenchmark(runArgs()), /installed and enabled in your profile .*agy plugin disable context-monitor/);
+    });
+    withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-monitor', enabled: false }]) }, () => {
+      assert.equal(runBenchmark(runArgs()).counts.treatment, 1);
+    });
+
+    // A plugin that loads in the control arm anyway is reported, not scored.
+    withEnv({ MOCK_GLOBAL_HOOK: join(repoDir, 'hooks', 'context-hooks.mjs') }, () => {
+      const leaked = runBenchmark(runArgs());
+      assert.equal(leaked.counts.controlErrors, 1);
+      assert.match(leaked.controlRuns[0].error, /loaded in the control arm/);
+    });
+
+    // A later turn that fails still spent the earlier turns' quota.
+    const twoTurnPath = join(tempDir, 'two.json');
+    writeFileSync(twoTurnPath, JSON.stringify([{ id: 's1', tier: 'B', suites: ['smoke'], turns: ['a', 'b'], verify: null }]));
+    withEnv({ MOCK_FAIL_RESUME: '1' }, () => {
+      const failed = runBenchmark(runArgs(['--scenarios', twoTurnPath, '--max-usd', '0.10']));
+      assert.match(failed.controlRuns[0].error, /model overloaded/);
+      assert.ok(failed.controlRuns[0].netCostUsd > 0.1, `counted ${failed.controlRuns[0].netCostUsd}`);
+      assert.ok(failed.cumulativeUsd > 0.1);
+      assert.equal(failed.stoppedByBudget, true);
+      assert.equal(failed.counts.treatment + failed.counts.treatmentErrors, 0, 'treatment never started');
+    });
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
