@@ -131,7 +131,8 @@ test('installed extension activates and shows the latest session on this OS', as
   );
   process.env.HOME = home;
   process.env.USERPROFILE = home;
-  delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  // Isolate from /mnt/<drive>/Users/*/.gemini when running inside WSL.
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(home, '.gemini', 'antigravity', 'sidecar_data', 'test');
 
   // 3. Load extension.cjs with `vscode` resolved to the stand-in.
   const { vscode, calls } = makeVscodeStub();
