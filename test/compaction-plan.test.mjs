@@ -209,3 +209,47 @@ test('computeReadAmplification divides context read by output written', () => {
   assert.equal(computeReadAmplification(turns), 100);
   assert.equal(computeReadAmplification(turns.slice(0, 2)), null);
 });
+
+test('dollar weighting prices cheap cached re-reads against costly compaction and recovery', () => {
+  const claude = { input: 4, cachedInput: 0.4, output: 20 };
+  const tokens = planCompaction(PAPER);
+  const dollars = planCompaction(PAPER, { pricing: claude });
+  assert.equal(tokens.params.weighting, 'token');
+  assert.equal(tokens.params.weights, null);
+  assert.equal(dollars.params.weighting, 'dollar');
+  assert.deepEqual([dollars.params.weights.input, dollars.params.weights.output], [10, 50]);
+  // Re-reads are cheap, compactions are not: the dollar optimum sits later.
+  assert.ok(dollars.optimum > tokens.optimum, `${dollars.optimum} vs ${tokens.optimum}`);
+  assert.equal(dollars.floor, tokens.floor, 'the floor is where recovery eats the cycle, whatever the prices');
+
+  // Still the true minimum of the weighted cost, and the band is still ±10%.
+  const p = { ...PAPER, weights: dollars.params.weights };
+  const grid = gridOptimum(p, 150_000, 1_500_000);
+  assert.ok(Math.abs(dollars.optimum - grid.T) <= 1_000, `${dollars.optimum} vs grid ${grid.T}`);
+  const best = cycleCost(dollars.optimum, p);
+  for (const edge of [dollars.lo, dollars.hi]) {
+    assert.ok(Math.abs(cycleCost(edge, p) / best - 1.1) < 0.01, `edge ${edge}`);
+  }
+  // The plan carries g and K so clients can evaluate the same curve.
+  assert.ok(Math.abs(cycleCost(dollars.optimum, dollars.params) - best) < 1e-6);
+
+  // Pricier output and fresh input relative to cached reads push it later still.
+  const steeper = planCompaction(PAPER, { pricing: { input: 4, cachedInput: 0.2, output: 40 } });
+  assert.ok(steeper.optimum > dollars.optimum);
+});
+
+test('missing or partial pricing falls back to token weighting', () => {
+  const base = planCompaction(PAPER);
+  for (const pricing of [null, {}, { input: 4, output: 20 }, { input: 0, cachedInput: 0, output: 0 }]) {
+    const plan = planCompaction(PAPER, { pricing });
+    assert.equal(plan.params.weighting, 'token');
+    assert.deepEqual([plan.optimum, plan.lo, plan.hi], [base.optimum, base.lo, base.hi]);
+  }
+});
+
+test('a 128K window puts the cap below the floor and keeps the band at the cap', () => {
+  const plan = planCompaction({ S: 30_000, D: 1_500, SUMM: 3_000, P: 55 }, { pricing: { input: 1.25, cachedInput: 0.125, output: 10 } });
+  assert.equal(plan.floor, 113_000);
+  const c = clampCompactionPlan(plan, 128_000);
+  assert.deepEqual([c.target, c.lo, c.hi, c.capped, c.floorAboveCap], [108_800, 108_800, 108_800, true, true]);
+});

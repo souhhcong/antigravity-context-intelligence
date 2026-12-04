@@ -1456,6 +1456,37 @@ test('Auto alert is clamped to 85% of the window and reports Compact ready past 
   assert.ok(ready.$('compact-status').classList.contains('reached'));
 });
 
+test('a window below the floor never shows Compact ready, and says why', async () => {
+  // 128K ceiling: the 85% cap (108.8K) is below the 113K floor.
+  const plan = planFixture({ floor: 113_000 });
+  const app = await bootApp({ snapshot: autoSnap(110_000, { plan }), storage: { 'agy-ctx-compact-at': 'auto', 'agy-ctx-limit': '128000' } });
+  const status = app.$('compact-status');
+  assert.equal(status.textContent, 'Window < floor');
+  assert.equal(status.classList.contains('reached'), false);
+  assert.match(status.title, /below the learned floor \(~113\.0K\): compacting costs more than it saves/);
+  assert.equal(app.$('compact-marker').classList.contains('reached'), false);
+  assert.match(app.$('compact-marker').title, /^Safety cap at 108\.8K/);
+  assert.match(app.$('compact-btn').title, /This window is too small/);
+
+  // Below the cap: nothing to say yet, and the countdown is to full, not to compact.
+  const growth = { turnsSinceCompact: 6, models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 100_000, perTurn: 5_000, sampleTurns: 5 }] };
+  const early = await bootApp({ snapshot: autoSnap(100_000, { plan, growth }), storage: { 'agy-ctx-compact-at': 'auto', 'agy-ctx-limit': '128000' } });
+  assert.equal(early.$('compact-status').classList.contains('hidden'), true);
+  assert.equal(early.$('burn-hint').textContent, '~6 turns to full');
+  assert.equal(early.$('burn-hint').classList.contains('soon'), false);
+});
+
+test('the Auto tooltip says it is a heuristic and how it weighs cost', async () => {
+  const tokenPlan = await bootApp({ snapshot: autoSnap(100_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.match(tokenPlan.$('compact-btn').title, /^Heuristic estimate: optimal/);
+  assert.match(tokenPlan.$('compact-btn').title, /Token-weighted: no pricing for this model/);
+
+  const weights = { input: 10, output: 80, estimated: true, rates: { cachedInput: 0.125, input: 1.25, output: 10 } };
+  const priced = planFixture({ params: { ...planFixture().params, weighting: 'dollar', weights, g: 15_000, K: 300_000 } });
+  const dollar = await bootApp({ snapshot: autoSnap(100_000, { plan: priced }), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.match(dollar.$('compact-btn').title, /Dollar-weighted \(estimated prices\): cached re-reads \$0\.125 vs fresh input \$1\.25 \(10×\) and output \$10 \(80×\) per MTok/);
+});
+
 test('inside the band, a cold cache or heavy dead weight makes it a Good window', async () => {
   const cold = await bootApp({
     snapshot: autoSnap(200_000, { lastTurnMs: Date.now() - 2 * 60 * 60_000 }),

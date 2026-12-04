@@ -272,9 +272,12 @@
       out.lo = cap;
     } else if (plan.lo >= cap) {
       const p = plan.params || {};
+      // Dollar-weighted plans carry g and K; older ones are token-weighted.
+      const g = Number.isFinite(p.K) ? p.g || 0 : 0;
+      const K = Number.isFinite(p.K) ? p.K : p.SUMM + p.P * p.S;
       const cost = (T) => {
         const n = (T - p.S) / p.D;
-        return n > p.P ? (n * ((p.S + T) / 2) + T + p.SUMM + p.P * p.S) / (n - p.P) : Infinity;
+        return n > p.P ? (n * ((p.S + T) / 2 + g) + T + K) / (n - p.P) : Infinity;
       };
       const level = cost(cap) * 1.1;
       if (!Number.isFinite(level)) {
@@ -300,12 +303,21 @@
     pr: 'leans earlier: PR driving needs little verbatim history',
   };
 
+  /** Whether the plan weighs tokens equally or by what each kind costs. */
+  function compactionWeightingText(p) {
+    const w = p.weights;
+    if (p.weighting !== 'dollar' || !w) return 'Token-weighted: no pricing for this model, so cached re-reads count as much as fresh input';
+    const r = w.rates || {};
+    const rate = (v) => `$${Number(v || 0).toFixed(Number(v) < 1 ? 3 : 2).replace(/\.?0+$/, '')}`;
+    return `Dollar-weighted${w.estimated ? ' (estimated prices)' : ''}: cached re-reads ${rate(r.cachedInput)} vs fresh input ${rate(r.input)} (${Math.round(w.input)}×) and output ${rate(r.output)} (${Math.round(w.output)}×) per MTok`;
+  }
+
   /** Why the Auto alert sits where it does, from the user's own numbers. */
   function compactionPlanText(plan, raw = state.snapshot?.compactionPlan || plan) {
     if (!plan) return '';
     const p = plan.params || {};
     const lines = [
-      `Optimal ~${fmtTok(raw.optimum)} · near-optimal band ${fmtTok(raw.lo)}–${fmtTok(raw.hi)} · floor ${fmtTok(raw.floor)}`,
+      `Heuristic estimate: optimal ~${fmtTok(raw.optimum)} · near-optimal band ${fmtTok(raw.lo)}–${fmtTok(raw.hi)} · floor ${fmtTok(raw.floor)}`,
     ];
     const basis =
       p.source === 'prior'
@@ -314,11 +326,12 @@
     lines.push(
       `${basis} (base ${fmtTok(p.S)}, +${fmtTok(p.D)}/turn, summary ${fmtTok(p.SUMM)}, ~${Math.round(p.P)}-turn recovery${p.measuredP != null ? `, ${Math.round(p.measuredP)} measured` : ''})`,
     );
+    lines.push(compactionWeightingText(p));
     if (plan.taskProfile && TASK_NOTES[plan.task]) {
       lines.push(`Task: ${plan.taskProfile.label} → ${fmtTok(raw.target)} (${TASK_NOTES[plan.task]})`);
     }
     if (plan.floorAboveCap) {
-      lines.push(`This window is too small: 85% of it (${fmtTok(plan.target)}) is below the floor, so every compaction costs more than it saves`);
+      lines.push(`This window is too small: 85% of it (${fmtTok(plan.target)}) is below the floor (~${fmtTok(raw.floor)}), so every compaction costs more than it saves. Compact only to avoid running out`);
     } else if (plan.capped) {
       lines.push(`Capped at 85% of the window: ${fmtTok(plan.target)} (within 10% of that from ${fmtTok(plan.lo)})`);
     }
@@ -468,9 +481,17 @@
       return;
     }
 
-    const reached = ctx >= target;
-    const reasons = auto && plan && !reached && ctx >= plan.lo && !snap?.compactedPending ? goodWindowReasons(snap, ctx) : [];
-    if (reached) {
+    // When the whole window sits below the floor, Auto's target is only the
+    // safety cap: reaching it is not a cheap moment to compact.
+    const belowFloor = Boolean(auto && plan?.floorAboveCap);
+    const reached = ctx >= target && !belowFloor;
+    const reasons = auto && plan && !reached && !belowFloor && ctx >= plan.lo && !snap?.compactedPending ? goodWindowReasons(snap, ctx) : [];
+    if (belowFloor && ctx >= target) {
+      statusEl.textContent = 'Window < floor';
+      statusEl.title = `At the 85% safety cap (${fmtTok(target)}), but this window is below the learned floor (~${fmtTok(snap?.compactionPlan?.floor ?? plan.floor)}): compacting costs more than it saves. Compact only to avoid running out, or raise the context limit`;
+      statusEl.classList.remove('hidden', 'reached');
+      statusEl.classList.add('window');
+    } else if (reached) {
       statusEl.textContent = 'Compact ready';
       statusEl.classList.remove('hidden');
       statusEl.classList.add('reached');
@@ -493,7 +514,9 @@
     if (limit > 0 && target < limit) {
       const pct = Math.min(100, Math.max(0, (target / limit) * 100));
       marker.style.left = `${pct.toFixed(2)}%`;
-      marker.title = `Compact alert at ${fmtTok(target)} (${Math.round(pct)}%)`;
+      marker.title = belowFloor
+        ? `Safety cap at ${fmtTok(target)} (${Math.round(pct)}%): this window is below the compaction floor`
+        : `Compact alert at ${fmtTok(target)} (${Math.round(pct)}%)`;
       marker.classList.remove('hidden');
       marker.classList.toggle('reached', reached);
       renderCompactLabel(pct, target, auto && plan && plan.hi > plan.lo ? plan : null);
@@ -549,7 +572,9 @@
   /** Turns until the compact alert (or the window limit when the alert is off). */
   function estimateTurnsLeft(snap, limit) {
     if (!snap || snap.compactedPending) return null;
-    const compactTarget = resolveCompactTarget(limit);
+    // A below-floor window's Auto target is only a safety cap: count down to full instead.
+    const belowFloor = state.compactSetting === 'auto' && Boolean(compactionPlanFor(snap, limit)?.floorAboveCap);
+    const compactTarget = belowFloor ? null : resolveCompactTarget(limit, snap);
     const target = compactTarget || limit;
     const est = turnsToTarget(snap.growth, target);
     return est ? { ...est, target, toCompact: Boolean(compactTarget) } : null;
