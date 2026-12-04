@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 8;
+const PARSER_VERSION = 9;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -1201,6 +1201,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
 
     let compacted = false;
     let delta = prevTurnIdx === -1 ? ctx : ctx - prevCtx;
+    let topContributors = null;
 
     if (pendingCheckpoint) {
       compacted = true;
@@ -1223,6 +1224,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
           }
           buckets.summary += extra - dynamicShare;
           const scale = dynamicShare / nonSummaryEst;
+          topContributors = rankContributors(pendingHogs, scale);
           for (const hog of pendingHogs) {
             const tokens = Math.round(hog.estTokens * scale);
             if (tokens >= 50) {
@@ -1271,6 +1273,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
         buckets[k] += additions[k];
       }
       const scale = totalEst > 0 ? delta / totalEst : 1;
+      topContributors = rankContributors(pendingHogs, scale);
       for (const hog of pendingHogs) {
         const tokens = Math.round(hog.estTokens * scale);
         if (tokens >= 50) {
@@ -1497,6 +1500,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       cacheEvent,
       gapMs: turnGapMs,
       missedCacheTokens,
+      ...(topContributors ? { topContributors } : {}),
     });
 
     if (Array.isArray(step.tool_calls)) {
@@ -1653,7 +1657,52 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     ttlObservations,
     survivalEvents,
     compactionCount,
+    growth: computeContextGrowth(turns),
   };
+}
+
+const GROWTH_WINDOW = 8;
+
+/**
+ * Recent context growth for the active model since the last compaction: the
+ * median turn-over-turn change across its last few turns, plus how many real
+ * turns have run since the context was last compacted.
+ */
+export function computeContextGrowth(turns = []) {
+  let start = 0;
+  for (let i = 0; i < turns.length; i++) {
+    // A checkpoint ends the old context; the first real turn after a
+    // compaction is the new baseline.
+    if (turns[i]?.isCheckpoint) start = i + 1;
+    else if (turns[i]?.compacted) start = i;
+  }
+  const live = turns.slice(start).filter((t) => t && !t.isCheckpoint && t.contextTokens > 0);
+  const last = live[live.length - 1];
+  const series = last ? live.filter((t) => (t.modelName || '') === (last.modelName || '')) : [];
+  const deltas = [];
+  for (let i = 1; i < series.length; i++) deltas.push(series[i].contextTokens - series[i - 1].contextTokens);
+  const recent = deltas.slice(-GROWTH_WINDOW).sort((a, b) => a - b);
+  let perTurn = 0;
+  if (recent.length > 0) {
+    const mid = Math.floor(recent.length / 2);
+    perTurn = Math.round(recent.length % 2 ? recent[mid] : (recent[mid - 1] + recent[mid]) / 2);
+  }
+  return {
+    perTurn,
+    sampleTurns: recent.length,
+    turnsSinceCompact: live.length,
+    modelName: last?.modelName || '',
+  };
+}
+
+function rankContributors(hogs, scale) {
+  const ranked = [];
+  for (const h of hogs) {
+    const tokens = Math.round(h.estTokens * scale);
+    if (Number.isFinite(tokens) && tokens >= 50) ranked.push({ label: h.label, category: h.category, tokens });
+  }
+  if (ranked.length === 0) return null;
+  return ranked.sort((a, b) => b.tokens - a.tokens).slice(0, 2);
 }
 
 function setLruCache(map, key, value) {

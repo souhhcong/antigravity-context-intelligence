@@ -210,6 +210,19 @@ html, body {
   margin-bottom: 14px;
 }
 
+.burn-hint {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--cm-fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.burn-hint.soon {
+  color: var(--c-ttl-warn);
+}
+
 .usage-row {
   display: flex;
   align-items: baseline;
@@ -769,6 +782,28 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.turn-detail-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.turn-detail-cause {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  padding-left: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--cm-fg-muted);
+}
+
+.turn-detail.active .turn-detail-cause {
+  color: var(--cm-fg-muted);
 }
 
 .turn-dot {

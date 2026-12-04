@@ -7,6 +7,7 @@ import {
   buildSurvivalSummary,
   classifyTool,
   clearParserCaches,
+  computeContextGrowth,
   describeToolCall,
   estimateTtlProfile,
   extractConversationTitle,
@@ -1164,4 +1165,93 @@ test('parseTranscript measures true PLANNER_RESPONSE gap across slow tool approv
   assert.equal(res.cache.survival.bins[0].total, 0);
   assert.equal(res.cache.survival.bins[5].id, '5-10m');
   assert.equal(res.cache.survival.bins[5].misses, 1);
+});
+
+test('parseTranscript attributes a turn\'s growth to its top 1–2 tool calls', () => {
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 20000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: [
+          { name: 'view_file', args: { AbsolutePath: '"/src/big.mjs"' } },
+          { name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"Run tests"' } },
+          { name: 'grep_search', args: { Query: '"x"' } },
+        ],
+      }),
+      JSON.stringify({ step_index: 2, type: 'TOOL_RESULT', content: 'a'.repeat(12_800) }),
+      JSON.stringify({ step_index: 3, type: 'TOOL_RESULT', content: 'b'.repeat(3_200) }),
+      JSON.stringify({ step_index: 4, type: 'TOOL_RESULT', content: 'c'.repeat(640) }),
+      JSON.stringify({
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 5600,
+        cache_read_tokens: 20000,
+        output_tokens: 100,
+      }),
+    ].join('\n'),
+  );
+  assert.equal(res.turns[0].topContributors, undefined, 'first turn has no tool calls to blame');
+  const top = res.turns[1].topContributors;
+  assert.equal(top.length, 2);
+  assert.deepEqual(top.map((c) => c.label), ['big.mjs', 'Run tests']);
+  assert.deepEqual(top.map((c) => c.category), ['files', 'terminal']);
+  assert.ok(top[0].tokens > top[1].tokens);
+  // Scaled to the real delta (5.6K), so the two together cannot exceed it.
+  assert.ok(top[0].tokens + top[1].tokens <= res.turns[1].deltaTokens);
+  assert.ok(top[0].tokens > 3_000);
+});
+
+test('computeContextGrowth: median recent growth since the last compaction, per active model', () => {
+  const t = (contextTokens, extra = {}) => ({ contextTokens, modelName: 'A', ...extra });
+  assert.deepEqual(computeContextGrowth([]), { perTurn: 0, sampleTurns: 0, turnsSinceCompact: 0, modelName: '' });
+
+  // Deltas 2K, 3K, 1K, 4K → median 2.5K; a single spike barely moves it.
+  assert.deepEqual(computeContextGrowth([t(10_000), t(12_000), t(15_000), t(16_000), t(20_000)]), {
+    perTurn: 2_500,
+    sampleTurns: 4,
+    turnsSinceCompact: 5,
+    modelName: 'A',
+  });
+  assert.equal(computeContextGrowth([t(10_000), t(11_000), t(12_000), t(90_000)]).perTurn, 1_000);
+
+  // Only the last 8 deltas count.
+  const long = [t(0 + 1)];
+  for (let i = 1; i <= 20; i++) long.push(t(long[i - 1].contextTokens + (i <= 12 ? 10_000 : 1_000)));
+  assert.equal(computeContextGrowth(long).perTurn, 1_000);
+  assert.equal(computeContextGrowth(long).sampleTurns, 8);
+
+  // The first turn after a compaction is the new baseline.
+  const afterCompact = computeContextGrowth([t(100_000), t(150_000), t(8_000, { compacted: true }), t(9_000), t(11_000)]);
+  assert.deepEqual(afterCompact, { perTurn: 1_500, sampleTurns: 2, turnsSinceCompact: 3, modelName: 'A' });
+
+  // A pending checkpoint resets everything.
+  assert.deepEqual(computeContextGrowth([t(100_000), t(120_000), { isCheckpoint: true, compacted: true, contextTokens: 9_000, modelName: '' }]), {
+    perTurn: 0,
+    sampleTurns: 0,
+    turnsSinceCompact: 0,
+    modelName: '',
+  });
+
+  // Multi-model sessions measure the active model's own context, not the interleaving.
+  const mixed = [t(50_000, { modelName: 'Orch' }), t(10_000), t(52_000, { modelName: 'Orch' }), t(13_000), t(54_000, { modelName: 'Orch' }), t(16_000)];
+  assert.deepEqual(computeContextGrowth(mixed), { perTurn: 3_000, sampleTurns: 2, turnsSinceCompact: 6, modelName: 'A' });
+
+  // Incomplete (zero-context) turns are ignored; shrinking context gives a negative rate.
+  assert.equal(computeContextGrowth([t(30_000), t(0), t(28_000), t(26_000)]).perTurn, -2_000);
+});
+
+test('parseTranscript reports growth alongside turns', () => {
+  const lines = [JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' })];
+  for (let i = 0; i < 5; i++) {
+    lines.push(JSON.stringify({ step_index: i + 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-high', input_tokens: 1_000, cache_read_tokens: 10_000 + i * 3_000, output_tokens: 50 }));
+  }
+  const res = parseTranscript(lines.join('\n'));
+  assert.deepEqual(res.growth, { perTurn: 3_000, sampleTurns: 4, turnsSinceCompact: 5, modelName: 'Gemini 4 Hydrogen' });
 });

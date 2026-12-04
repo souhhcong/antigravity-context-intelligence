@@ -416,3 +416,73 @@ test('UI sources stay CSP-safe: no inline handlers, javascript: URLs or eval', (
   assert.doesNotMatch(js, /\.on[a-z]+\s*=/, 'property event handlers');
   assert.doesNotMatch(js, /setAttribute\(\s*['"]on/i);
 });
+
+test('Overview shows a turns-to-compact hint only when the estimate is meaningful', async () => {
+  const growth = { perTurn: 20_000, sampleTurns: 4, turnsSinceCompact: 5, modelName: 'Gemini 4 Hydrogen' };
+  const base = (over = {}) => snap({ turns: [turn(1, 100_000), turn(2, 120_000), turn(3, 140_000)], growth, ...over });
+
+  // Compact alert at 200K: (200K - 140K) / 20K = 3 turns → highlighted as soon.
+  const app = await bootApp({ snapshot: base(), storage: { 'agy-ctx-compact-at': '200000' } });
+  const hint = app.$('burn-hint');
+  assert.equal(hint.classList.contains('hidden'), false);
+  assert.equal(hint.textContent, '~3 turns to compact');
+  assert.ok(hint.classList.contains('soon'));
+  assert.equal(hint.title, 'Growing ~20.0K/turn (median of last 4) · compact alert at 200.0K');
+
+  // Alert off → measured against the context limit (1M): far away → hidden (>200 turns)…
+  const off = await bootApp({ snapshot: base({ growth: { ...growth, perTurn: 2_000 } }) });
+  assert.equal(off.$('burn-hint').classList.contains('hidden'), true);
+  // …but shown when within reach.
+  const near = await bootApp({ snapshot: base() });
+  assert.equal(near.$('burn-hint').textContent, '~43 turns to full');
+  assert.equal(near.$('burn-hint').classList.contains('soon'), false);
+
+  // Too soon after a compaction, flat growth, or already past the alert → hidden.
+  for (const [label, over, storage] of [
+    ['few turns', { growth: { ...growth, turnsSinceCompact: 2 } }, {}],
+    ['flat', { growth: { ...growth, perTurn: 0 } }, {}],
+    ['shrinking', { growth: { ...growth, perTurn: -500 } }, {}],
+    ['no growth data', { growth: undefined }, {}],
+    ['past alert', {}, { 'agy-ctx-compact-at': '128000' }],
+  ]) {
+    const a = await bootApp({ snapshot: base(over), storage });
+    assert.equal(a.$('burn-hint').classList.contains('hidden'), true, label);
+  }
+
+  // Changing the compact alert re-renders the hint.
+  near.$('compact-btn').click();
+  near.$('compact-menu').querySelector('[data-compact="pct:85"]').click();
+  assert.equal(near.$('burn-hint').textContent, '~36 turns to compact');
+});
+
+test('hovering a turn with a real spike names its top contributing tool call', async () => {
+  const turns = [
+    turn(1, 10_000),
+    turn(2, 30_000, {
+      deltaTokens: 20_000,
+      topContributors: [
+        { label: 'parser.mjs', category: 'files', tokens: 14_000 },
+        { label: 'Run tests', category: 'terminal', tokens: 4_000 },
+      ],
+    }),
+    turn(3, 30_500, { deltaTokens: 500, topContributors: [{ label: 'tiny.txt', category: 'files', tokens: 400 }] }),
+  ];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  const cause = app.$('turn-detail-cause');
+  assert.equal(cause.classList.contains('hidden'), true);
+
+  pointer(app.$('history-chart'), 'pointermove', 174);
+  assert.equal(app.hooks.state.hoverTurnIdx, 1);
+  assert.equal(cause.classList.contains('hidden'), false);
+  assert.equal(cause.textContent, 'parser.mjs ~14.0K');
+  assert.equal(cause.title, 'Largest additions this turn: parser.mjs (~14.0K), Run tests (~4.0K)');
+
+  // Small deltas are not worth explaining.
+  pointer(app.$('history-chart'), 'pointermove', 312);
+  assert.equal(app.hooks.state.hoverTurnIdx, 2);
+  assert.equal(cause.classList.contains('hidden'), true);
+  assert.equal(cause.textContent, '');
+
+  pointer(app.$('history-chart'), 'pointerleave', 0);
+  assert.equal(cause.classList.contains('hidden'), true);
+});

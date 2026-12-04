@@ -23,6 +23,7 @@
   const MODEL_PALETTE_DARK = ['#4c8bf5', '#f97316', '#a855f7', '#22c55e', '#06b6d4'];
   const MODEL_PALETTE_LIGHT = ['#3b82f6', '#ea580c', '#9333ea', '#16a34a', '#0891b2'];
   const SVG_NS = 'http://www.w3.org/2000/svg';
+  const SPIKE_MIN_TOKENS = 1_000;
 
   const CATEGORIES = [
     { dataKey: 'files', cat: 'files', label: 'Files' },
@@ -361,6 +362,46 @@
       marker.classList.add('hidden');
       marker.classList.remove('reached');
     }
+  }
+
+  /**
+   * Estimated turns until the compact alert (or the window limit when the
+   * alert is off) at the recent growth rate. Null when the estimate would be
+   * noise: too few turns since the last compact, flat/shrinking context, or
+   * more than 200 turns away.
+   */
+  function estimateTurnsLeft(snap, ctx, limit) {
+    const g = snap?.growth;
+    if (!g || snap.compactedPending) return null;
+    if ((g.turnsSinceCompact || 0) < 3 || (g.sampleTurns || 0) < 2) return null;
+    const perTurn = Number(g.perTurn) || 0;
+    if (perTurn <= 0) return null;
+    const compactTarget = resolveCompactTarget(limit);
+    const target = compactTarget || limit;
+    if (!(target > ctx)) return null;
+    const turns = Math.ceil((target - ctx) / perTurn);
+    if (turns > 200) return null;
+    return { turns, perTurn, target, toCompact: Boolean(compactTarget), sampleTurns: g.sampleTurns };
+  }
+
+  function renderBurnHint(snap, ctx, limit) {
+    const el = $('burn-hint');
+    if (!el) return;
+    const est = estimateTurnsLeft(snap, ctx, limit);
+    if (!est) {
+      el.textContent = '';
+      el.title = '';
+      el.classList.add('hidden');
+      el.classList.remove('soon');
+      return;
+    }
+    const n = est.turns;
+    el.textContent = `~${n} turn${n === 1 ? '' : 's'} to ${est.toCompact ? 'compact' : 'full'}`;
+    el.title = `Growing ~${fmtTok(est.perTurn)}/turn (median of last ${est.sampleTurns}) · ${
+      est.toCompact ? 'compact alert' : 'limit'
+    } at ${fmtTok(est.target)}`;
+    el.classList.toggle('soon', n <= 3);
+    el.classList.remove('hidden');
   }
 
   function renderBreakdown(bd, limit, free) {
@@ -829,7 +870,11 @@
     const dotEl = $('turn-detail-dot');
     const titleEl = $('turn-detail-title');
     const secondary = $('turn-detail-secondary');
+    const causeEl = $('turn-detail-cause');
     const turns = snap?.turns || [];
+    causeEl.textContent = '';
+    causeEl.title = '';
+    causeEl.classList.add('hidden');
     if (state.hoverTurnIdx == null || !turns[state.hoverTurnIdx]) {
       dotEl.classList.add('hidden');
       titleEl.textContent = 'Hover a turn for details';
@@ -886,6 +931,14 @@
       eventTag = 'Model switch';
     }
     titleEl.textContent = `Turn ${t.turn}${t.modelName ? ` · ${t.modelName}` : ''}`;
+    const top = Array.isArray(t.topContributors) ? t.topContributors[0] : null;
+    if (top && t.deltaTokens >= SPIKE_MIN_TOKENS && top.tokens > 0) {
+      causeEl.textContent = `${top.label} ~${fmtTok(top.tokens)}`;
+      causeEl.title = `Largest additions this turn: ${t.topContributors
+        .map((c) => `${c.label} (~${fmtTok(c.tokens)})`)
+        .join(', ')}`;
+      causeEl.classList.remove('hidden');
+    }
     secondary.textContent = [
       `${fmtTok(t.contextTokens)} (${pct}%)`,
       deltaPart,
@@ -1842,6 +1895,7 @@
 
     renderBreakdown(bd, limit, free);
     renderCompactControl(ctx, limit);
+    renderBurnHint(snap, ctx, limit);
     renderCacheSection(snap);
     renderHogs(snap);
 
@@ -2164,6 +2218,7 @@
       renderCurveDetail,
       niceAxisMax,
       fmtAxisTok,
+      estimateTurnsLeft,
       mapGapToX,
       SURVIVAL_BANDS,
     });
