@@ -213,6 +213,30 @@ test('an in-place mid-file edit is caught, with or without an append after it', 
   assert.equal(parserCacheStats().fullReads, before);
 });
 
+test('in a file under 1 MiB, a same-length edit that misses every anchor is still caught', (t) => {
+  clearParserCaches();
+  const path = tmpTranscript(t);
+  const lines = sessionLines().map((l) => JSON.stringify(l));
+  const base = Buffer.from(lines.slice(0, 12).join('\n') + '\n');
+  assert.ok(base.length < 1 << 20);
+  writeFileSync(path, base);
+  readTranscriptSteps(path);
+  // Between the 1/8 and 2/8 anchors, clear of the head and tail signatures.
+  let pos = Math.floor((base.length * 3) / 16);
+  while (base[pos] === 0x0a) pos += 1;
+  assert.ok(pos > 256 && pos < base.length - 256);
+  const edited = Buffer.from(base);
+  edited[pos] = edited[pos] === 0x41 ? 0x42 : 0x41;
+  writeFileSync(path, Buffer.concat([edited, Buffer.from(lines[12] + '\n')]));
+  const before = parserCacheStats().fullReads;
+  assert.deepEqual(readTranscriptSteps(path), fullSteps(readFileSync(path, 'utf-8')));
+  assert.equal(parserCacheStats().fullReads, before + 1);
+  // Unchanged prefix + append: still incremental.
+  appendFileSync(path, lines[13] + '\n');
+  readTranscriptSteps(path);
+  assert.equal(parserCacheStats().fullReads, before + 1);
+});
+
 test('closed sibling sessions are summarised once, not re-parsed on every active-session refresh', (t) => {
   clearParserCaches();
   const root = mkdtempSync(join(tmpdir(), 'agy-sib-'));

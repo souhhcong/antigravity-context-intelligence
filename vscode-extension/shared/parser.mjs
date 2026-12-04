@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -1106,7 +1107,8 @@ function transcriptChildIds(c) {
   if (!ids) {
     try {
       if (lineCache.has(c.path)) {
-        ids = findSubagentLinks(readTranscriptSteps(c.path)).map((l) => l.id);
+        // The candidate's own stat, so the ids are cached under the key they were read at.
+        ids = findSubagentLinks(readTranscriptSteps(c.path, c)).map((l) => l.id);
       } else {
         const text = readFileSync(c.path, 'utf-8');
         ids = text.includes('invoke_subagent') ? findSubagentLinks(parseJsonLines(text)).map((l) => l.id) : [];
@@ -1120,12 +1122,22 @@ function transcriptChildIds(c) {
 }
 
 /** Ids of conversations that a recent transcript spawned as a subagent. */
+// Child ids seen in any transcript read so far (insertion-ordered, bounded).
+// A child stays a child after its parent drops out of the recent window, e.g.
+// behind 40+ newer children of its own.
+const knownChildIds = new Set();
+const MAX_KNOWN_CHILD_IDS = 4096;
+
+/** Ids of conversations that a transcript spawned as a subagent. */
 function knownSubagentIds(candidates) {
-  const ids = new Set();
   for (const c of candidates.slice(0, CROSS_SESSION_LIMIT)) {
-    for (const id of transcriptChildIds(c)) ids.add(id);
+    for (const id of transcriptChildIds(c)) {
+      knownChildIds.delete(id);
+      knownChildIds.add(id);
+      if (knownChildIds.size > MAX_KNOWN_CHILD_IDS) knownChildIds.delete(knownChildIds.values().next().value);
+    }
   }
-  return ids;
+  return knownChildIds;
 }
 
 /**
@@ -1484,6 +1496,7 @@ export function clearParserCaches() {
   crossSessionScanCache.clear();
   subagentCache.clear();
   childIdCache.clear();
+  knownChildIds.clear();
   pricingFileCache = { path: '', sig: '', overrides: {} };
   lineCache.clear();
   parserStats.fullReads = 0;
@@ -1971,6 +1984,11 @@ const SIG_BYTES = 256;
 // ANCHOR_BYTES at even fractions of the committed offset.
 const ANCHOR_COUNT = 7;
 const ANCHOR_BYTES = 64;
+// Up to this size the whole committed prefix is re-hashed on every read, so
+// any rewrite is caught (about a millisecond). Past it, head, tail and the
+// anchors are a best-effort guard: a same-length edit that misses all of them
+// goes unnoticed until the file is replaced or shrinks.
+const FULL_CHECK_BYTES = 1 << 20;
 const MAX_LINE_CACHE_ENTRIES = 8;
 const lineCache = new Map();
 const parserStats = { fullReads: 0, incrementalReads: 0, siblingParses: 0 };
@@ -2013,6 +2031,7 @@ export function readTranscriptSteps(path, stat = statSync(path)) {
     const ino = String(fstatSync(fd, { bigint: true }).ino);
     let entry = lineCache.get(path);
     let start = 0;
+    let prefixHasher = null;
     const mtimeMs = Number(stat.mtimeMs);
     if (
       entry &&
@@ -2027,7 +2046,13 @@ export function readTranscriptSteps(path, stat = statSync(path)) {
       const tailLen = Math.min(SIG_BYTES, entry.offset);
       const head = readBytes(fd, 0, headLen);
       const tail = readBytes(fd, entry.offset - tailLen, tailLen);
+      let prefixOk = true;
+      if (entry.prefixHash) {
+        prefixHasher = createHash('sha1').update(readBytes(fd, 0, entry.offset));
+        prefixOk = prefixHasher.copy().digest().equals(entry.prefixHash);
+      }
       if (
+        prefixOk &&
         head.equals(entry.headSig) &&
         tail.equals(entry.tailSig) &&
         entry.anchors.every((a) => readBytes(fd, a.pos, a.sig.length).equals(a.sig))
@@ -2072,6 +2097,12 @@ export function readTranscriptSteps(path, stat = statSync(path)) {
           anchors.push({ pos, sig });
         }
       }
+      let prefixHash = null;
+      if (offset <= FULL_CHECK_BYTES) {
+        // Extend the hash of the verified prefix with the newly committed bytes.
+        const hasher = entry ? prefixHasher : start === 0 ? createHash('sha1') : null;
+        if (hasher) prefixHash = hasher.update(chunk.subarray(0, committedEnd)).digest();
+      }
       lineCache.delete(path);
       if (lineCache.size >= MAX_LINE_CACHE_ENTRIES) lineCache.delete(lineCache.keys().next().value);
       lineCache.set(path, {
@@ -2084,6 +2115,7 @@ export function readTranscriptSteps(path, stat = statSync(path)) {
         headSig,
         tailSig,
         anchors,
+        prefixHash,
       });
     } else {
       lineCache.delete(path);
@@ -3109,7 +3141,8 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
   const activeCompactions = activeEntry.compactionCount;
   setLruCache(ttlObsCache, activePath, activeEntry);
 
-  const nowMs = Date.now();
+  // The caller's clock (readContextSnapshot's nowMs) also ages TTL observations.
+  const nowMs = Number.isFinite(scanOpts.nowMs) ? scanOpts.nowMs : Date.now();
   const scanEntry = getCrossSessionScan(dirs, scanOpts);
 
   const obsByModel = new Map();

@@ -1238,7 +1238,8 @@
     const metaParts = [truncated ? `${sub.count} (first ${sub.shown ?? items.length} shown)` : String(sub.count)];
     if (sub.found > 0) {
       metaParts.push(`${atLeast}${fmtTok(sub.totalTokens)} tok`, `${Math.round((sub.cacheRate || 0) * 100)}% cached`);
-      if (sub.cost > 0) metaParts.push(`${atLeast || (sub.costEstimated ? '≈' : '')}${fmtUsd(sub.cost)}`);
+      // A capped, estimated cost is both a lower bound and an estimate.
+      if (sub.cost > 0) metaParts.push(`${atLeast}${sub.costEstimated ? '≈' : ''}${fmtUsd(sub.cost)}`);
     }
     $('subagents-meta').textContent = metaParts.join(' · ');
     $('subagents-meta').title =

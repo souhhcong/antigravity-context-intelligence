@@ -1574,6 +1574,41 @@ test('listRecentConversations keeps a newer subagent transcript out of Auto sele
   }
 });
 
+test('a parent with more newer subagents than the scan limit still keeps Auto selection', () => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-manykids-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const parent = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const kids = Array.from({ length: 45 }, (_, i) => `${(0xb0000000 + i).toString(16)}-1111-2222-3333-444444444444`);
+    const file = (id) => {
+      const dir = join(appDir, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      return join(dir, 'transcript.jsonl');
+    };
+    const steps = [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'parent' }];
+    for (const id of kids) {
+      steps.push({ step_index: steps.length, type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 0, tool_calls: [{ name: 'invoke_subagent', args: { Role: 'R' } }] });
+      steps.push({ step_index: steps.length, type: 'GENERIC', status: 'DONE', content: `{ "conversationId": "${id}" }` });
+    }
+    writeFileSync(file(parent), steps.map((x) => JSON.stringify(x)).join('\n') + '\n');
+    const t0 = Date.parse('2026-12-03T10:00:00Z');
+    utimesSync(file(parent), new Date(t0), new Date(t0));
+    // The parent is followed while it spawns them...
+    assert.deepEqual(listRecentConversations({ appDataDirs: [appDir], limit: 1 }).map((c) => c.id), [parent]);
+    // ...then all 45 children write after it, pushing it past the 40-transcript scan.
+    kids.forEach((id, i) => {
+      writeFileSync(file(id), JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'child' }) + '\n');
+      const at = new Date(t0 + (i + 1) * 1000);
+      utimesSync(file(id), at, at);
+    });
+    assert.deepEqual(listRecentConversations({ appDataDirs: [appDir], limit: 1 }).map((c) => c.id), [parent]);
+  } finally {
+    clearParserCaches();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('subagent rollups past the cap report how many children the totals cover', () => {
   clearParserCaches();
   const root = mkdtempSync(join(tmpdir(), 'agy-subcap-'));

@@ -1383,6 +1383,12 @@ test('a capped subagent rollup labels its totals as partial', async () => {
   const app = await bootApp({ snapshot: s });
   assert.equal(app.$('subagents-meta').textContent, '25 (first 24 shown) · ≥240.0K tok · 0% cached');
   assert.match(app.$('subagents-meta').title, /lower bounds/);
+
+  // A capped estimate keeps both markers.
+  const priced = orchestratorSnap(6);
+  priced.subagents = { ...s.subagents, cost: 1.2, costEstimated: true };
+  const app2 = await bootApp({ snapshot: priced });
+  assert.match(app2.$('subagents-meta').textContent, / · ≥≈\$1\.2/);
 });
 
 // ---- Optimal compaction (Auto alert) ----------------------------------------
