@@ -55,8 +55,11 @@
 
           <div class="seg-bar-wrap">
             <div id="seg-bar" class="seg-bar" role="img" aria-label="Context token distribution"></div>
-            <div id="compact-band" class="compact-band hidden"></div>
             <div id="compact-marker" class="compact-marker hidden" title="Compact alert threshold"></div>
+          </div>
+          <div id="compact-scale" class="compact-scale hidden" aria-hidden="true">
+            <div id="compact-band" class="compact-band hidden"></div>
+            <span id="compact-scale-label" class="compact-scale-label num"></span>
           </div>
           <div id="burn-hint" class="burn-hint num hidden"></div>
           <button type="button" id="waste-hint" class="waste-hint num hidden" aria-expanded="false" aria-controls="waste-list">
@@ -233,6 +236,7 @@
                 <path id="chart-area" class="chart-area" d=""/>
                 <rect id="chart-compact-band" class="chart-compact-band hidden" x="0" y="0" width="0" height="0"/>
                 <line id="chart-compact-line" class="chart-compact-line hidden" x1="0" y1="0" x2="360" y2="0"/>
+                <text id="chart-compact-label" class="chart-compact-text hidden" x="0" y="0"></text>
                 <g id="chart-segments"></g>
                 <line id="chart-crosshair" class="chart-crosshair hidden" x1="0" y1="12" x2="0" y2="112"/>
                 <g id="chart-dots"></g>

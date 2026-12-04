@@ -458,6 +458,7 @@
     }
 
     if (!target) {
+      renderCompactLabel(null);
       statusEl.textContent = '';
       statusEl.classList.add('hidden');
       statusEl.classList.remove('reached');
@@ -494,10 +495,32 @@
       marker.title = `Compact alert at ${fmtTok(target)} (${Math.round(pct)}%)`;
       marker.classList.remove('hidden');
       marker.classList.toggle('reached', reached);
+      renderCompactLabel(pct, target, auto && plan && plan.hi > plan.lo ? plan : null);
     } else {
       marker.classList.add('hidden');
       marker.classList.remove('reached');
+      renderCompactLabel(null);
     }
+  }
+
+  /**
+   * The words under the usage bar that say what the marker (and band) mean,
+   * anchored at the marker and kept inside the bar's width.
+   */
+  function renderCompactLabel(pct, target, plan = null) {
+    const scale = $('compact-scale');
+    const label = $('compact-scale-label');
+    if (!scale || !label) return;
+    if (pct == null) {
+      scale.classList.add('hidden');
+      return;
+    }
+    label.textContent = plan
+      ? `compact ~${fmtLimit(target)} · best ${fmtLimit(plan.lo)}–${fmtLimit(plan.hi)}`
+      : `compact at ${fmtLimit(target)}`;
+    label.style.left = `${pct.toFixed(2)}%`;
+    label.style.transform = pct < 20 ? 'translateX(-4px)' : pct > 80 ? 'translateX(calc(-100% + 4px))' : 'translateX(-50%)';
+    scale.classList.remove('hidden');
   }
 
   /**
@@ -1626,8 +1649,19 @@
       compactLineEl.setAttribute('y1', String(cy));
       compactLineEl.setAttribute('y2', String(cy));
       compactLineEl.classList.remove('hidden');
+      const lineLabel = $('chart-compact-label');
+      if (lineLabel) {
+        const banded = bandEl && !bandEl.classList.contains('hidden');
+        lineLabel.textContent = `compact ${fmtAxisTok(compactTarget)}${banded ? ' (best window shaded)' : ''}`;
+        // Left end: context usually starts low, so the curve rarely crosses here.
+        lineLabel.setAttribute('x', String(plotLeft + 4));
+        // Above the line, or below it when the line hugs the top of the plot.
+        lineLabel.setAttribute('y', (cy - 3 < padTop + 6 ? cy + 10 : cy - 3).toFixed(2));
+        lineLabel.classList.remove('hidden');
+      }
     } else {
       compactLineEl.classList.add('hidden');
+      $('chart-compact-label')?.classList.add('hidden');
     }
 
     for (const seriesPts of seriesMap.values()) {

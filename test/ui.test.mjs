@@ -1484,3 +1484,29 @@ test('variable LRU caches count as cold only when the TTL row says so', async ()
   const cold = await bootApp({ snapshot: at(20 * 60_000), storage: { 'agy-ctx-compact-at': 'auto' } });
   assert.equal(cold.$('compact-status').textContent, 'Good window');
 });
+
+test('the compact marker and band are labelled on the usage bar and in Turn history', async () => {
+  const app = await bootApp({ snapshot: autoSnap(230_000), storage: { 'agy-ctx-compact-at': 'auto' }, search: historyQuery });
+  const label = app.$('compact-scale-label');
+  assert.equal(app.$('compact-scale').classList.contains('hidden'), false);
+  assert.equal(label.textContent, 'compact ~243K · best 184K–351K');
+  assert.equal(label.style.left, '24.30%');
+
+  const chartLabel = app.$('chart-compact-label');
+  assert.equal(chartLabel.classList.contains('hidden'), false);
+  assert.equal(chartLabel.textContent, 'compact 243K (best window shaded)');
+
+  // A fixed alert names just the threshold; Off removes the label row.
+  const fixed = await bootApp({ snapshot: autoSnap(230_000), storage: { 'agy-ctx-compact-at': '200000' }, search: historyQuery });
+  assert.equal(fixed.$('compact-scale-label').textContent, 'compact at 200K');
+  assert.equal(fixed.$('chart-compact-label').textContent, 'compact 200K');
+  const off = await bootApp({ snapshot: autoSnap(100_000) });
+  assert.equal(off.$('compact-scale').classList.contains('hidden'), true);
+  // The row keeps its own "Compact alert" caption, styled apart from the bar's label.
+  const caption = off.doc.querySelectorAll('.compact-row .compact-label')[0];
+  assert.equal(caption.textContent, 'Compact alert');
+  assert.equal(off.$('compact-btn').textContent, 'Off');
+  assert.equal(off.$('compact-scale-label').className.includes('compact-label'), false);
+  const css = readFileSync(join(repoDir, 'sidecars/context_monitor/styles.css'), 'utf8');
+  assert.equal((css.match(/^\.compact-label \{/gm) || []).length, 1, 'one .compact-label rule');
+});

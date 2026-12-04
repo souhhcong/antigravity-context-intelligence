@@ -478,7 +478,8 @@ button.waste-row:focus-visible {
   position: absolute;
   top: -2px;
   width: 2px;
-  height: 10px;
+  /* Runs past the bar into the label row below, tying the tick to its words. */
+  height: 15px;
   border-radius: 1px;
   background: var(--c-ttl-warn);
   transform: translateX(-50%);
@@ -1352,18 +1353,47 @@ button.waste-row:focus-visible {
 }
 
 /* Learned near-optimal compaction band (Auto compact alert). */
+/* Row under the usage bar: the near-optimal band and a label at the alert. */
+.compact-scale {
+  --c-compact-text: color-mix(in srgb, var(--c-ttl-warn) 60%, var(--cm-fg));
+  position: relative;
+  height: 17px;
+  margin-top: 3px;
+}
+
 .compact-band {
   position: absolute;
-  top: 8px;
-  height: 2px;
+  top: 0;
+  height: 3px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--c-ttl-warn) 55%, transparent);
-  pointer-events: none;
+  background: color-mix(in srgb, var(--c-ttl-warn) 45%, transparent);
+}
+
+.compact-scale-label {
+  position: absolute;
+  top: 4px;
+  font-size: 11px;
+  line-height: 13px;
+  /* Amber pulled toward the text colour: plain amber is ~3:1 on the light background. */
+  color: var(--c-compact-text);
+  white-space: nowrap;
+}
+
+.chart-compact-text {
+  --c-compact-text: color-mix(in srgb, var(--c-ttl-warn) 60%, var(--cm-fg));
+  fill: var(--c-compact-text);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  /* Halo so the words stay readable where the curve crosses them. */
+  paint-order: stroke;
+  stroke: var(--cm-bg);
+  stroke-width: 3px;
+  stroke-linejoin: round;
 }
 
 .chart-compact-band {
   fill: var(--c-ttl-warn);
-  opacity: 0.07;
+  opacity: 0.1;
 }
 
 .compact-status.window {
