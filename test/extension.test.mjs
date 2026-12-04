@@ -251,3 +251,75 @@ test('one poll at pollIntervalMs feeds both the status bar and the webview', asy
   await new Promise((r) => setTimeout(r, 1200));
   assert.equal(posted.filter((m) => m.type === 'snapshot').length, pushes);
 });
+
+test('Auto mode stays on the parent session when a subagent transcript is written later', async (t) => {
+  const PARENT = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const CHILD = 'bbbbbbbb-1111-2222-3333-444444444444';
+  const root = mkdtempSync(join(tmpdir(), 'agy-ext-sub-'));
+  const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, DATA: process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR };
+  const originalLoad = Module._load;
+  let ext;
+  t.after(() => {
+    ext?.deactivate();
+    Module._load = originalLoad;
+    for (const [k, v] of Object.entries({ HOME: savedEnv.HOME, USERPROFILE: savedEnv.USERPROFILE, ANTIGRAVITY_EXECUTABLE_DATA_DIR: savedEnv.DATA })) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const { pkg, vsixPath } = buildVsix();
+  const installDir = join(root, 'ext', `${pkg.publisher}.${pkg.name}-${pkg.version}`);
+  installVsix(vsixPath, installDir);
+
+  const home = join(root, 'home');
+  const logs = (id) => join(home, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs');
+  mkdirSync(logs(PARENT), { recursive: true });
+  mkdirSync(logs(CHILD), { recursive: true });
+  const parentFile = join(logs(PARENT), 'transcript_full.jsonl');
+  const childFile = join(logs(CHILD), 'transcript.jsonl');
+  writeFileSync(
+    parentFile,
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\nBig parent task\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 600000, cache_read_tokens: 0, output_tokens: 300, tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Checker', TypeName: 'browser' } }] },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{\n  "conversationId": "${CHILD}"\n}` },
+    ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+  );
+  writeFileSync(
+    childFile,
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\nCheck it\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 30000, cache_read_tokens: 0, output_tokens: 100 },
+    ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+  );
+  // The child wrote last.
+  const { utimesSync } = await import('node:fs');
+  utimesSync(parentFile, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+
+  const { vscode, calls } = makeVscodeStub();
+  let pickItems = null;
+  vscode.window.showQuickPick = async (items) => {
+    pickItems = items;
+    return undefined;
+  };
+  Module._load = function load(request, ...rest) {
+    return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
+  };
+  ext = require(join(installDir, pkg.main));
+  ext.activate({ extensionPath: installDir, extensionUri: { fsPath: installDir }, subscriptions: [] });
+
+  await waitFor(() => calls.statusBar.text.includes('%'), 'status bar update');
+  assert.equal(calls.statusBar.text, '$(pulse) 60% · 600.0K/1M', 'Auto follows the parent, not the newer child');
+  assert.match(calls.statusBar.tooltip.value, /Big parent task/);
+
+  // The child can still be pinned explicitly from the session picker.
+  await calls.commands.get('antigravityContextMonitor.selectSession')();
+  const child = pickItems.find((it) => it.id === CHILD);
+  assert.ok(child, 'child listed in the picker');
+  assert.match(child.description, /^subagent · /);
+});
