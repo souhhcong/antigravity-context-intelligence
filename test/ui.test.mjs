@@ -1243,6 +1243,38 @@ test('cache drops tooltip breaks prefix mutations down by cause', async () => {
   );
 });
 
+test('uncertain cache misses are labelled as uncertain and follow a manual TTL override', async () => {
+  const turns = [
+    turn(1, 10_000),
+    turn(2, 20_000, { deltaTokens: 10_000 }),
+    turn(3, 21_000, { cacheEvent: 'cache_evicted', missUnattributed: true, missTtlMs: 600_000, missTtlSource: 'learned', gapMs: 400_000, cacheRate: 0, missedCacheTokens: 20_000, cacheBreak: { kind: 'user', label: 'New user message', detail: 'x', others: [], missedTokens: 20_000 } }),
+  ];
+  const s = snap({ turns });
+  s.cache.busts = { ttlExpired: 0, likelyTtlExpired: 0, evicted: 1, unknown: 1, prefixMutated: 0, wastedTokens: 40_000, causes: {} };
+  const app = await bootApp({ snapshot: s, search: historyQuery });
+  assert.equal(app.$('kv-drops').textContent, '2× · 40.0K');
+  assert.equal(
+    app.$('kv-drops').title,
+    '1 evicted before the TTL (uncertain: no visible cause), 1 cause unknown (no timestamps) · 40.0K tokens re-prefilled',
+  );
+  pointer(app.$('history-chart'), 'pointermove', 319);
+  assert.match(app.$('turn-detail-secondary').textContent, /Cache evicted\? \(6m 40s < learned TTL ~10m, no visible cause\)$/);
+  assert.equal(app.$('chart-dots').children[2].getAttribute('data-bust'), 'cache_evicted');
+  assert.equal(app.$('turn-detail-secondary').title, '', 'no cause tooltip on an unattributed miss');
+
+  // Nothing learned yet: the 5m default is not called learned.
+  const prior = await bootApp({ snapshot: snap({ turns: [turns[0], turns[1], { ...turns[2], missTtlMs: 300_000, missTtlSource: 'prior', gapMs: 60_000 }] }), search: historyQuery });
+  pointer(prior.$('history-chart'), 'pointermove', 319);
+  assert.match(prior.$('turn-detail-secondary').textContent, /Cache evicted\? \(1m < default TTL ~5m, no visible cause\)$/);
+
+  // A 5m manual TTL makes the same 6m 40s miss an expiry.
+  const manual = await bootApp({ snapshot: s, search: historyQuery, storage: { 'agy-ctx-ttl': '300000' } });
+  assert.match(manual.$('kv-drops').title, /^1 TTL expired, 1 cause unknown/);
+  pointer(manual.$('history-chart'), 'pointermove', 319);
+  assert.match(manual.$('turn-detail-secondary').textContent, /TTL expired \(6m 40s ≥ manual TTL ~5m\)$/);
+  assert.equal(manual.$('chart-dots').children[2].getAttribute('data-bust'), 'ttl_expired');
+});
+
 function costSummary(extra = {}) {
   return {
     currency: 'USD',

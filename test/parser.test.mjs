@@ -756,7 +756,7 @@ test('parseTranscript computes prefix retention, Cache-Bust Autopsy tags, and fi
         cache_read_tokens: 20000,
         output_tokens: 150,
       }),
-      // 15s later -> prefix mutated (<30s drop), should NOT pollute TTL observations
+      // 18s later, no visible prefix change -> cache_evicted (well below the TTL), should NOT pollute TTL observations
       JSON.stringify({ step_index: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-03T10:02:25Z', content: 'retry' }),
       JSON.stringify({
         step_index: 5,
@@ -767,7 +767,7 @@ test('parseTranscript computes prefix retention, Cache-Bust Autopsy tags, and fi
         cache_read_tokens: 0,
         output_tokens: 100,
       }),
-      // 8 minutes later -> ttl_expired (>=30s drop), adds cold TTL observation
+      // 8 minutes later -> ttl_expired (past the TTL), adds cold TTL observation
       JSON.stringify({ step_index: 6, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-03T10:10:28Z', content: 'back' }),
       JSON.stringify({
         step_index: 7,
@@ -807,14 +807,16 @@ test('parseTranscript computes prefix retention, Cache-Bust Autopsy tags, and fi
 
   assert.equal(res.turns[0].cacheEvent, null);
   assert.equal(res.turns[1].cacheEvent, null);
-  assert.equal(res.turns[2].cacheEvent, 'prefix_mutated');
+  assert.equal(res.turns[2].cacheEvent, 'cache_evicted');
+  assert.equal(res.turns[2].missUnattributed, true);
   assert.equal(res.turns[3].cacheEvent, 'ttl_expired');
   assert.equal(res.turns[3].gapMs, 485_000);
   assert.equal(res.turns[4].cacheEvent, 'model_switch');
   assert.equal(res.turns[5].cacheEvent, 'compacted');
 
   assert.equal(res.cache.totalCacheRead, 20000);
-  assert.equal(res.cache.busts.prefixMutated, 1);
+  assert.equal(res.cache.busts.prefixMutated, 0);
+  assert.equal(res.cache.busts.evicted, 1);
   assert.equal(res.cache.busts.ttlExpired, 1);
   assert.equal(res.cache.busts.wastedTokens, 80000 + 80000);
 
