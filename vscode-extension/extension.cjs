@@ -79,6 +79,29 @@ function fmtClock(ms) {
 }
 
 /** Describe the learned (or default) cache TTL profile in a few words. */
+const MISS_FIELDS = { ttl_expired: 'ttlExpired', likely_ttl_expired: 'likelyTtlExpired', cache_evicted: 'evicted', cache_miss: 'unknown' };
+
+/**
+ * With the panel's manual TTL override, re-classify unattributed cache misses
+ * against it, as the panel does (mirrors applyManualTtl in app.js).
+ */
+function applyManualTtl(snap, ttlSetting) {
+  const manualMs = ttlSetting && ttlSetting !== 'auto' ? Number(ttlSetting) : 0;
+  if (!(manualMs > 0) || !Array.isArray(snap?.turns)) return snap;
+  const busts = snap.cache?.busts || {};
+  const counts = { ttlExpired: busts.ttlExpired || 0, likelyTtlExpired: busts.likelyTtlExpired || 0, evicted: busts.evicted || 0, unknown: busts.unknown || 0 };
+  const turns = snap.turns.map((t) => {
+    if (!t?.missUnattributed) return t;
+    const gap = t.gapMs;
+    const cacheEvent =
+      gap == null || !Number.isFinite(gap) ? 'cache_miss' : gap >= manualMs ? 'ttl_expired' : gap >= manualMs * 0.8 ? 'likely_ttl_expired' : 'cache_evicted';
+    if (MISS_FIELDS[t.cacheEvent]) counts[MISS_FIELDS[t.cacheEvent]] = Math.max(0, counts[MISS_FIELDS[t.cacheEvent]] - 1);
+    counts[MISS_FIELDS[cacheEvent]] += 1;
+    return { ...t, cacheEvent, missTtlMs: manualMs, missTtlSource: 'manual' };
+  });
+  return { ...snap, turns, cache: { ...(snap.cache || {}), busts: { ...busts, ...counts } } };
+}
+
 // Status bar wording per cache-drop event; uncertain causes say so.
 const DROP_REASONS = {
   ttl_expired: 'TTL expired',
@@ -151,7 +174,8 @@ const CACHE_ICONS = { warm: '$(database)', expiring: '$(watch)', cold: '$(databa
 
 // Settings the webview keeps in its own storage; it mirrors them here so the
 // status bar uses the same window limit and compact alert as the panel.
-const UI_SETTING_KEYS = { limit: 'agy-ctx-limit', compactAt: 'agy-ctx-compact-at' };
+const UI_SETTING_KEYS = { limit: 'agy-ctx-limit', compactAt: 'agy-ctx-compact-at', ttl: 'agy-ctx-ttl' };
+const TTL_SETTINGS = new Set(['auto', '300000', '600000', '900000', '1800000', '3600000']);
 
 function sanitizeUiSetting(key, value) {
   const v = String(value ?? '');
@@ -159,6 +183,7 @@ function sanitizeUiSetting(key, value) {
     const n = Number(v);
     return v === 'auto' || (Number.isFinite(n) && n > 0 && n <= 10_000_000) ? v : null;
   }
+  if (key === UI_SETTING_KEYS.ttl) return TTL_SETTINGS.has(v) ? v : null;
   if (key === UI_SETTING_KEYS.compactAt) {
     if (v === 'off' || v === 'auto') return v;
     const pct = /^pct:(\d{1,3})$/.exec(v);
@@ -233,9 +258,10 @@ function resolveCompactTarget(compactSetting, limit, snap = null) {
  * turns from it — or from full when the alert is off).
  */
 function buildStatusBarView(
-  snap,
+  rawSnap,
   { title = '', pinned = false, nowMs = Date.now(), config = {}, uiSettings = {} } = {},
 ) {
+  const snap = applyManualTtl(rawSnap, uiSettings[UI_SETTING_KEYS.ttl]);
   const warnAtPercent = Number.isFinite(config.warnAtPercent) ? config.warnAtPercent : DEFAULT_WARN_AT_PERCENT;
   const warnings = config.statusBarWarnings !== false;
   if (!snap || !snap.hasData) {

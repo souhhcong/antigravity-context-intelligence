@@ -816,16 +816,21 @@ export function classifyCacheMisses(turns = [], busts = {}, ttlForKey = () => nu
     const k = normalizeModelKey(model);
     if (!memo.has(k)) {
       const v = ttlForKey(k);
-      memo.set(k, typeof v === 'number' ? v : Number(v?.ttlMs) || DEFAULT_TTL_MS);
+      // Where the TTL came from: 'manual' (a number), 'learned', or 'prior' (nothing learned yet).
+      if (typeof v === 'number') memo.set(k, { ms: v, source: 'manual' });
+      else if (Number(v?.ttlMs) > 0) memo.set(k, { ms: Number(v.ttlMs), source: v.source === 'prior' ? 'prior' : 'learned' });
+      else memo.set(k, { ms: DEFAULT_TTL_MS, source: 'prior' });
     }
     return memo.get(k);
   };
   const out = turns.map((t) => {
     if (!t?.missUnattributed) return t;
-    const missTtlMs = ttlFor(t.model);
+    const { ms: missTtlMs, source: missTtlSource } = ttlFor(t.model);
     const cacheEvent = classifyUnattributedMiss(t.gapMs, missTtlMs);
     counts[field[cacheEvent]] += 1;
-    return cacheEvent === t.cacheEvent && missTtlMs === t.missTtlMs ? t : { ...t, cacheEvent, missTtlMs };
+    return cacheEvent === t.cacheEvent && missTtlMs === t.missTtlMs && missTtlSource === t.missTtlSource
+      ? t
+      : { ...t, cacheEvent, missTtlMs, missTtlSource };
   });
   return { turns: out, busts: { ...busts, ...counts } };
 }
@@ -2521,6 +2526,14 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
         turnEffort !== prevSame.effort,
     );
     let selfEviction = false;
+    // What visibly changed the prefix since this model's previous turn (computed once, on demand).
+    let visibleBreak = null;
+    const findBreak = () =>
+      (visibleBreak ??= attributeCacheBreak({
+        between,
+        prevToolCalls: prevSameStep && Array.isArray(prevSameStep.tool_calls) ? prevSameStep.tool_calls : prevToolCalls,
+        prevStepIndex: prevSameStep && Number.isFinite(prevSameStep.step_index) ? prevSameStep.step_index : null,
+      }));
 
     if (
       !compacted &&
@@ -2545,7 +2558,9 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
           missedTokens: Math.max(0, prevSame.ctx - cacheRead),
           observedAtMs: turnMs,
         });
-      } else if (retention >= 0.5 || retention < 0.1) {
+      } else if ((retention >= 0.5 || retention < 0.1) && !(retention < 0.1 && PREFIX_BREAK_KINDS.has(findBreak().kind))) {
+        // A miss with a visible prefix change says nothing about how long the
+        // cache lives: keep it out of TTL learning and the survival curve.
         const warm = retention >= 0.5;
         selfEviction = Boolean(!warm && prevRunMs >= 45_000 && idleMs !== null && idleMs <= 5_000);
         survivalEvents.push({
@@ -2588,14 +2603,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     let missUnattributed = false;
     let missedCacheTokens = 0;
     let cacheBreak = null;
-    const explainBreak = (missedTokens) => ({
-      ...attributeCacheBreak({
-        between,
-        prevToolCalls: prevSameStep && Array.isArray(prevSameStep.tool_calls) ? prevSameStep.tool_calls : prevToolCalls,
-        prevStepIndex: prevSameStep && Number.isFinite(prevSameStep.step_index) ? prevSameStep.step_index : null,
-      }),
-      missedTokens,
-    });
+    const explainBreak = (missedTokens) => ({ ...findBreak(), missedTokens });
     if (compacted) {
       cacheEvent = 'compacted';
     } else if (prevTurnIdx >= 0 && (turnModelKey !== prevModelKey || phase !== prevPhase)) {
@@ -2613,8 +2621,8 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       busts.wastedTokens += missedCacheTokens;
       // Look for a visible prefix change whatever the gap: a skill load or a
       // rewind after a minute is still a mutation, not an expiry.
-      cacheBreak = explainBreak(missedCacheTokens);
-      if (PREFIX_BREAK_KINDS.has(cacheBreak.kind)) {
+      if (PREFIX_BREAK_KINDS.has(findBreak().kind)) {
+        cacheBreak = explainBreak(missedCacheTokens);
         cacheEvent = 'prefix_mutated';
         busts.prefixMutated += 1;
         breakCauses[cacheBreak.kind] = (breakCauses[cacheBreak.kind] || 0) + 1;

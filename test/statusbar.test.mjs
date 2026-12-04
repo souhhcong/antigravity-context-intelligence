@@ -335,19 +335,32 @@ test('the extension\'s turnsToTarget matches the parser\'s estimateTurnsToTarget
   }
 });
 
-test('the webview bridge mirrors only the limit and compact alert to the extension', () => {
+test('the webview bridge mirrors only the limit, compact alert and TTL override to the extension', () => {
   const src = ext.buildBridgeScript();
-  assert.match(src, /const MIRRORED = \["agy-ctx-limit","agy-ctx-compact-at"\];/);
+  assert.match(src, /const MIRRORED = \["agy-ctx-limit","agy-ctx-compact-at","agy-ctx-ttl"\];/);
   // Run the bridge against a fake webview: existing state is mirrored on load,
   // later writes as they happen, other keys never.
   const posted = [];
   const fakeWindow = { addEventListener() {} };
   const run = new Function('window', 'acquireVsCodeApi', 'URL', src); // test-only: executes the generated bridge
-  run(fakeWindow, () => ({ getState: () => ({ 'agy-ctx-limit': '400000', 'agy-ctx-ttl': '600000' }), setState() {}, postMessage: (m) => posted.push(m) }), URL);
-  assert.deepEqual(posted, [{ type: 'uiSetting', key: 'agy-ctx-limit', value: '400000' }]);
+  run(fakeWindow, () => ({ getState: () => ({ 'agy-ctx-limit': '400000', 'agy-ctx-ttl': '600000', 'agy-ctx-other': 'x' }), setState() {}, postMessage: (m) => posted.push(m) }), URL);
+  assert.deepEqual(posted, [
+    { type: 'uiSetting', key: 'agy-ctx-limit', value: '400000' },
+    { type: 'uiSetting', key: 'agy-ctx-ttl', value: '600000' },
+  ]);
   fakeWindow.sidecar.storage.setItem('agy-ctx-compact-at', 'pct:80');
-  fakeWindow.sidecar.storage.setItem('agy-ctx-ttl', 'auto');
-  assert.deepEqual(posted.slice(1), [{ type: 'uiSetting', key: 'agy-ctx-compact-at', value: 'pct:80' }]);
+  fakeWindow.sidecar.storage.setItem('agy-ctx-other', 'y');
+  assert.deepEqual(posted.slice(2), [{ type: 'uiSetting', key: 'agy-ctx-compact-at', value: 'pct:80' }]);
+});
+
+test('the status bar follows the panel\'s manual TTL override', () => {
+  const s = snap({
+    turns: [{ turn: 4, model: 'gemini-4-hydrogen-high', cacheEvent: 'cache_evicted', missUnattributed: true, missTtlMs: 600_000, missTtlSource: 'learned', gapMs: 400_000 }],
+    cache: { busts: { ttlExpired: 0, evicted: 1, prefixMutated: 0, wastedTokens: 30_000 } },
+  });
+  assert.match(view(s).tooltip, /last: turn 4, evicted before the TTL \(cause uncertain\) after 6m 40s/);
+  const manual = view(s, {}, { uiSettings: { 'agy-ctx-ttl': '300000' } }).tooltip;
+  assert.match(manual, /Cache drops: \*\*1×\*\* · 30\.0K re-prefilled · last: turn 4, TTL expired after 6m 40s/);
 });
 
 // ---- Chart export bridge ----------------------------------------------------

@@ -233,10 +233,26 @@ test('a 60s miss in a session whose 90s gaps hit the cache is an eviction, not a
   );
   assert.equal(res.turns[3].gapMs, 60_000);
   assert.equal(res.turns[3].cacheEvent, 'cache_evicted');
-  assert.equal(res.turns[3].cacheBreak.kind, 'unknown');
+  assert.equal(res.turns[3].cacheBreak, undefined, 'no cause to explain on an unattributed miss');
   assert.equal(res.cache.busts.evicted, 1);
   assert.equal(res.cache.busts.ttlExpired, 0);
   assert.ok(res.cost.lost > 0, 'the re-prefill still costs money');
+});
+
+test('a visible prefix mutation is kept out of TTL learning and the survival curve', () => {
+  const steps = [
+    planner(0, 0, 50_000),
+    planner(1, 60, 52_000, { tool_calls: [view('/u/.gemini/skills/review/SKILL.md')] }),
+    result(2, 400),
+    planner(3, 150, 54_000, { input_tokens: 54_000, cache_read_tokens: 0 }),
+  ];
+  const res = parseTranscript(jsonl(steps));
+  assert.equal(res.turns[2].cacheEvent, 'prefix_mutated');
+  // Only the warm 60s gap is a TTL sample; the 90s skill-load miss is not a cold one.
+  assert.equal(res.cache.ttl.sampleCount, 1);
+  assert.equal(res.cache.ttl.coldCount, 0);
+  assert.equal(res.cache.survival.misses, 0);
+  assert.equal(res.cache.survival.hits, 1);
 });
 
 test('unattributed misses are classified against the effective TTL, including a manual override', () => {
@@ -253,9 +269,13 @@ test('unattributed misses are classified against the effective TTL, including a 
   const learned = classifyCacheMisses(turns, { prefixMutated: 1, wastedTokens: 9 }, () => ({ ttlMs: 300_000 }));
   assert.equal(learned.turns[1].cacheEvent, 'cache_evicted');
   assert.equal(learned.turns[1].missTtlMs, 300_000);
+  assert.equal(learned.turns[1].missTtlSource, 'learned');
+  const prior = classifyCacheMisses(turns, {}, () => ({ ttlMs: 300_000, source: 'prior' }));
+  assert.equal(prior.turns[1].missTtlSource, 'prior', 'an unlearned default is not called learned');
   // With a 1m manual TTL, the same 90s miss is past the TTL.
   const manual = classifyCacheMisses(turns, { prefixMutated: 1, wastedTokens: 9 }, () => 60_000);
   assert.equal(manual.turns[1].cacheEvent, 'ttl_expired');
+  assert.equal(manual.turns[1].missTtlSource, 'manual');
   assert.equal(manual.turns[2], turns[2], 'mutations are left alone');
   assert.deepEqual(manual.busts, { prefixMutated: 1, wastedTokens: 9, ttlExpired: 1, likelyTtlExpired: 0, evicted: 0, unknown: 0 });
   assert.equal(turns[1].cacheEvent, 'cache_evicted', 'input not mutated');

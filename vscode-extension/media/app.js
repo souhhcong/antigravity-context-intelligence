@@ -679,7 +679,7 @@
       // Move the turn between counts rather than recount (turns may be a window).
       if (MISS_FIELDS[t.cacheEvent]) counts[MISS_FIELDS[t.cacheEvent]] = Math.max(0, counts[MISS_FIELDS[t.cacheEvent]] - 1);
       counts[MISS_FIELDS[cacheEvent]] += 1;
-      return { ...t, cacheEvent, missTtlMs: manualMs, missTtlManual: true };
+      return { ...t, cacheEvent, missTtlMs: manualMs, missTtlSource: 'manual' };
     });
     const cache = snap.cache ? { ...snap.cache, busts: { ...busts, ...counts } } : snap.cache;
     return { ...snap, turns, cache };
@@ -688,7 +688,8 @@
   /** Hover tag for a cache drop, saying how sure the cause is. */
   function cacheDropTag(t) {
     const gap = t.gapMs != null ? fmtDurationShort(t.gapMs) : '';
-    const ttl = t.missTtlMs ? `${t.missTtlManual ? 'manual' : 'learned'} TTL ~${fmtDurationShort(t.missTtlMs)}` : '';
+    const ttlWord = { manual: 'manual TTL', learned: 'learned TTL' }[t.missTtlSource] || 'default TTL';
+    const ttl = t.missTtlMs ? `${ttlWord} ~${fmtDurationShort(t.missTtlMs)}` : '';
     switch (t.cacheEvent) {
       case 'ttl_expired':
         return gap ? `TTL expired (${gap}${ttl ? ` ≥ ${ttl}` : ''})` : 'TTL expired';
@@ -1515,7 +1516,7 @@
       ]
         .filter(Boolean)
         .join(' · ');
-      if (t.cacheBreak) secondary.title = cacheBreakTitle(t.cacheBreak);
+      if (t.cacheBreak && (t.cacheEvent === 'prefix_mutated' || !t.cacheEvent)) secondary.title = cacheBreakTitle(t.cacheBreak);
     }
     box.classList.add('active');
   }
