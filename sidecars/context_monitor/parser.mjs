@@ -612,6 +612,10 @@ export function clearParserCaches() {
   snapshotCache.clear();
   ttlObsCache.clear();
   crossSessionScanCache.clear();
+  lineCache.clear();
+  parserStats.fullReads = 0;
+  parserStats.incrementalReads = 0;
+  parserStats.siblingParses = 0;
 }
 
 /**
@@ -804,6 +808,14 @@ export function describeToolCall(tc) {
   return { label: tool, detail: tool, tool };
 }
 
+// Far above any real context window, low enough that sums over a session stay finite.
+const MAX_STEP_TOKENS = 1e12;
+
+/** A transcript token count as a finite, non-negative number (0 when absent or junk). */
+function tokenCount(v) {
+  return Number.isFinite(v) ? Math.min(MAX_STEP_TOKENS, Math.max(0, v)) : 0;
+}
+
 function allocateProportionally(total, weights, fallbackKey, keys = DYNAMIC_KEYS) {
   const out = {};
   let sumWeights = 0;
@@ -841,18 +853,134 @@ function allocateProportionally(total, weights, fallbackKey, keys = DYNAMIC_KEYS
  * Parse a transcript JSONL string into context breakdown, cache metrics, top hogs, and turn history.
  */
 export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
-  const steps = [];
-  for (const line of String(text ?? '').split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const obj = JSON.parse(trimmed);
-      if (obj && typeof obj === 'object') steps.push(obj);
-    } catch {
-      // Ignore a torn trailing line while a write is in flight.
+  return analyzeTranscriptSteps(parseJsonLines(String(text ?? '')), fileSizeBytes, fallbackMtimeMs);
+}
+
+function parseJsonLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  try {
+    const obj = JSON.parse(trimmed);
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch {
+    // Ignore a torn trailing line while a write is in flight.
+    return null;
+  }
+}
+
+function parseJsonLines(text, into = []) {
+  for (const line of text.split('\n')) {
+    const obj = parseJsonLine(line);
+    if (obj) into.push(obj);
+  }
+  return into;
+}
+
+const NEWLINE = 0x0a;
+const SIG_BYTES = 256;
+const MAX_LINE_CACHE_ENTRIES = 8;
+const lineCache = new Map();
+const parserStats = { fullReads: 0, incrementalReads: 0, siblingParses: 0 };
+
+/**
+ * Counters for how transcripts were read since the last `clearParserCaches()`
+ * (full re-parses, incremental appends, sibling-session parses).
+ */
+export function parserCacheStats() {
+  return { ...parserStats, lineCacheEntries: lineCache.size };
+}
+
+function readBytes(fd, position, length) {
+  const buf = Buffer.allocUnsafe(Math.max(0, length));
+  let got = 0;
+  while (got < length) {
+    const n = readSync(fd, buf, got, length - got, position + got);
+    if (n <= 0) break;
+    got += n;
+  }
+  return got === length ? buf : buf.subarray(0, got);
+}
+
+/**
+ * Read a transcript's parsed JSONL steps, re-parsing only bytes appended since
+ * the last call. Only complete (newline-terminated) lines are committed; a
+ * trailing partial line is parsed on each read but never cached. Falls back to
+ * a full parse when the file shrank, was replaced (inode), its head or the
+ * bytes just before the committed offset changed (rewrite), or the parser
+ * version changed. The returned array is equivalent to
+ * `parseJsonLines(readFileSync(path, 'utf-8'))`.
+ */
+export function readTranscriptSteps(path, stat = statSync(path)) {
+  const size = Math.max(0, Number(stat.size) || 0);
+  const ino = stat.ino;
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    let entry = lineCache.get(path);
+    let start = 0;
+    if (
+      entry &&
+      entry.version === PARSER_VERSION &&
+      entry.ino === ino &&
+      size >= entry.offset &&
+      entry.offset > 0
+    ) {
+      const headLen = Math.min(SIG_BYTES, entry.offset);
+      const tailLen = Math.min(SIG_BYTES, entry.offset);
+      const head = readBytes(fd, 0, headLen);
+      const tail = readBytes(fd, entry.offset - tailLen, tailLen);
+      if (head.equals(entry.headSig) && tail.equals(entry.tailSig)) {
+        start = entry.offset;
+      } else {
+        entry = null;
+      }
+    } else {
+      entry = null;
+    }
+
+    const chunk = readBytes(fd, start, size - start);
+    const lastNl = chunk.lastIndexOf(NEWLINE);
+    const committedEnd = lastNl >= 0 ? lastNl + 1 : 0;
+    const steps = entry ? entry.steps : [];
+    if (committedEnd > 0) parseJsonLines(chunk.subarray(0, committedEnd).toString('utf-8'), steps);
+    const offset = start + committedEnd;
+
+    if (entry) parserStats.incrementalReads += 1;
+    else parserStats.fullReads += 1;
+
+    if (offset > 0) {
+      const headSig = entry && entry.headSig.length >= Math.min(SIG_BYTES, offset)
+        ? entry.headSig
+        : Buffer.from(start === 0 ? chunk.subarray(0, Math.min(SIG_BYTES, offset)) : readBytes(fd, 0, Math.min(SIG_BYTES, offset)));
+      const tailLen = Math.min(SIG_BYTES, offset);
+      const tailSig =
+        committedEnd >= tailLen
+          ? Buffer.from(chunk.subarray(committedEnd - tailLen, committedEnd))
+          : readBytes(fd, offset - tailLen, tailLen);
+      lineCache.delete(path);
+      if (lineCache.size >= MAX_LINE_CACHE_ENTRIES) lineCache.delete(lineCache.keys().next().value);
+      lineCache.set(path, { version: PARSER_VERSION, ino, offset, steps, headSig, tailSig });
+    } else {
+      lineCache.delete(path);
+    }
+
+    const tailStep = committedEnd < chunk.length ? parseJsonLine(chunk.subarray(committedEnd).toString('utf-8')) : null;
+    return tailStep ? [...steps, tailStep] : steps.slice();
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
     }
   }
+}
 
+/**
+ * Analyze already-parsed transcript steps (see `readTranscriptSteps`) into a snapshot.
+ */
+export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs = 0) {
   const buckets = {
     files: 0,
     skills: 0,
@@ -904,15 +1032,15 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     if (step.type === 'CHECKPOINT') {
       const done =
         step.status === 'DONE' ||
-        (typeof step.output_tokens === 'number' && step.output_tokens > 0) ||
+        (Number.isFinite(step.output_tokens) && step.output_tokens > 0) ||
         (typeof step.content === 'string' && step.content.length > 0);
       if (!done) continue;
       inExecutionPhase = false;
       compactionCount += 1;
       lastByModelPhase.clear();
       const summaryTokens =
-        typeof step.output_tokens === 'number' && step.output_tokens > 0
-          ? Math.max(0, step.output_tokens)
+        Number.isFinite(step.output_tokens) && step.output_tokens > 0
+          ? tokenCount(step.output_tokens)
           : Math.ceil((typeof step.content === 'string' ? step.content.length : 0) / 3.8);
       for (const k of DYNAMIC_KEYS) {
         buckets[k] = 0;
@@ -936,7 +1064,7 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
         });
       }
       pendingCheckpoint = {
-        stepIndex: typeof step.step_index === 'number' ? step.step_index : i,
+        stepIndex: Number.isFinite(step.step_index) ? step.step_index : i,
         createdAt: step.created_at || null,
         summaryTokens,
         preCompactCtx: pendingCheckpoint ? pendingCheckpoint.preCompactCtx : prevCtx,
@@ -946,14 +1074,14 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
     }
     if (
       step.type !== 'PLANNER_RESPONSE' ||
-      (typeof step.input_tokens !== 'number' && typeof step.cache_read_tokens !== 'number')
+      (!Number.isFinite(step.input_tokens) && !Number.isFinite(step.cache_read_tokens))
     ) {
       continue;
     }
 
-    const newInput = typeof step.input_tokens === 'number' ? Math.max(0, step.input_tokens) : 0;
-    const cacheRead = typeof step.cache_read_tokens === 'number' ? Math.max(0, step.cache_read_tokens) : 0;
-    const output = typeof step.output_tokens === 'number' ? Math.max(0, step.output_tokens) : 0;
+    const newInput = tokenCount(step.input_tokens);
+    const cacheRead = tokenCount(step.cache_read_tokens);
+    const output = tokenCount(step.output_tokens);
     const ctx = newInput + cacheRead;
     const turnNumber = turns.length + 1;
 
@@ -1354,7 +1482,7 @@ export function parseTranscript(text, fileSizeBytes = 0, fallbackMtimeMs = 0) {
 
     turns.push({
       turn: turnNumber,
-      stepIndex: typeof step.step_index === 'number' ? step.step_index : i,
+      stepIndex: Number.isFinite(step.step_index) ? step.step_index : i,
       createdAt: step.created_at || null,
       model: turnModel,
       modelName: turnModelName,
@@ -1621,6 +1749,7 @@ function getCrossSessionCacheLearning(
       } else {
         try {
           const text = readFileSync(file.path, 'utf-8');
+          parserStats.siblingParses += 1;
           const parsed = parseTranscript(text, file.size, file.mtimeMs);
           obsEntry = {
             key: fileKey,
@@ -1714,8 +1843,7 @@ export function readContextSnapshot(conversationId, { etag = '', appDataDirs } =
     };
   }
 
-  const text = readFileSync(path, 'utf-8');
-  const snapshot = parseTranscript(text, stat.size, stat.mtimeMs);
+  const snapshot = analyzeTranscriptSteps(readTranscriptSteps(path, stat), stat.size, stat.mtimeMs);
   setLruCache(snapshotCache, path, { key, snapshot });
 
   return {
