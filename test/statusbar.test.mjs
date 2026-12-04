@@ -237,15 +237,7 @@ test('activated extension applies the new settings and reacts to config changes'
   assert.equal(calls.statusBar.tooltip.supportThemeIcons, true);
   assert.match(calls.statusBar.tooltip.value, /Cache TTL: default ~5m \(learning, 0 gaps\) · warm · ~4:\d\d left/);
 
-  // Raise the threshold and opt in to the cache indicator.
-  config.warnAtPercent = 95;
-  config.showCacheIndicator = true;
-  for (const fn of calls.configListeners) fn({ affectsConfiguration: (s) => s === 'antigravityContextMonitor' });
-  await waitFor(() => calls.statusBar.text.includes('$(database)'), 'cache indicator');
-  assert.match(calls.statusBar.text, /^\$\(pulse\) 87% · 870\.0K\/1M · \$\(database\) 4:\d\d$/);
-  assert.equal(calls.statusBar.backgroundColor, undefined);
-
-  // The panel mirrors its compact alert: junk is ignored, valid values apply and persist.
+  // The panel mirrors its compact alert (default is Auto): opt off to verify warnAtPercent alone, then test junk & custom threshold.
   const view = calls.views.get('antigravityContextMonitor.view');
   let onMessage = null;
   view.resolveWebviewView({
@@ -254,9 +246,22 @@ test('activated extension applies the new settings and reacts to config changes'
     onDidDispose: () => ({ dispose() {} }),
     onDidChangeVisibility: () => ({ dispose() {} }),
   });
+
+  // Compact alert defaults to Auto, so at 870K/1M (past the ~257K auto target) it warns even at warnAtPercent: 95.
+  assert.match(calls.statusBar.tooltip.value, /Compact alert: .*Auto .* — \*\*reached\*\*/);
+
+  // Raise the threshold, turn compact alert Off, and opt in to the cache indicator.
+  config.warnAtPercent = 95;
+  config.showCacheIndicator = true;
+  await onMessage({ type: 'uiSetting', key: 'agy-ctx-compact-at', value: 'off' });
+  for (const fn of calls.configListeners) fn({ affectsConfiguration: (s) => s === 'antigravityContextMonitor' });
+  await waitFor(() => calls.statusBar.text.includes('$(database)'), 'cache indicator');
+  assert.match(calls.statusBar.text, /^\$\(pulse\) 87% · 870\.0K\/1M · \$\(database\) 4:\d\d$/);
+  assert.equal(calls.statusBar.backgroundColor, undefined);
+
   await onMessage({ type: 'uiSetting', key: 'agy-ctx-compact-at', value: 'javascript:alert(1)' });
   await onMessage({ type: 'uiSetting', key: 'agy-ctx-evil', value: '1' });
-  assert.deepEqual(globalState.get('uiSettings'), undefined);
+  assert.deepEqual(globalState.get('uiSettings'), { 'agy-ctx-compact-at': 'off' });
   await onMessage({ type: 'uiSetting', key: 'agy-ctx-compact-at', value: '512000' });
   assert.deepEqual(globalState.get('uiSettings'), { 'agy-ctx-compact-at': '512000' });
   assert.equal(calls.statusBar.backgroundColor?.id, 'statusBarItem.warningBackground', '870K is past the 512K alert');

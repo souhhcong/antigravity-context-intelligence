@@ -127,11 +127,11 @@
     if (paramVal && COMPACT_PRESETS.has(paramVal)) return paramVal;
     const saved = storageGet(COMPACT_STORAGE_KEY);
     if (saved && COMPACT_PRESETS.has(saved)) return saved;
-    return 'off';
+    return 'auto';
   }
 
   function saveCompactSetting(val) {
-    state.compactSetting = COMPACT_PRESETS.has(val) ? val : 'off';
+    state.compactSetting = COMPACT_PRESETS.has(val) ? val : 'auto';
     storageSet(COMPACT_STORAGE_KEY, state.compactSetting);
   }
 
@@ -1187,6 +1187,87 @@
     return `${m.modelName}: ${fmtUsd(m.cost)} over ${m.turns} turn${m.turns === 1 ? '' : 's'} (${rate(p.input)} in / ${rate(p.cachedInput)} cached / ${rate(p.output)} out per MTok${p.estimated ? ', estimated' : p.source === 'override' ? ', override' : ''})`;
   }
 
+  function fmtQuotaPct(share) {
+    if (!(share > 0)) return '';
+    const pct = share * 100;
+    if (pct < 0.5) return '<1%';
+    if (pct < 10) return `${pct.toFixed(1).replace(/\.0$/, '')}%`;
+    return `${Math.round(pct)}%`;
+  }
+
+  function fmtResetIn(resetTimeMs, nowMs = Date.now()) {
+    if (!Number.isFinite(resetTimeMs)) return '';
+    const diff = resetTimeMs - nowMs;
+    if (diff <= 0) return 'now';
+    const mins = Math.round(diff / 60_000);
+    if (mins < 1) return '<1m';
+    if (mins < 60) return `${mins}m`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) {
+      const remM = mins % 60;
+      return remM > 0 ? `${hours}h ${remM}m` : `${hours}h`;
+    }
+    const days = Math.floor(hours / 24);
+    const remH = hours % 24;
+    return remH > 0 ? `${days}d ${remH}h` : `${days}d`;
+  }
+
+  function quotaTooltipLines(quota) {
+    if (!quota) return [];
+    const lines = [];
+    const h5 = quota.fiveHour;
+    const wk = quota.weekly;
+    const hasCal = h5?.source === 'calibrated' || wk?.source === 'calibrated';
+    const hasCached = h5?.source === 'cached' || wk?.source === 'cached';
+    const hasOvr = h5?.source === 'override' || wk?.source === 'override';
+    const sourceLabel = hasOvr
+      ? 'manual limit override'
+      : hasCal
+        ? 'auto-calibrated from agy usage'
+        : hasCached
+          ? 'saved calibration'
+          : 'agy usage';
+    lines.push(`${quota.groupName || 'Account'} quota (${sourceLabel}):`);
+
+    const sParts = [];
+    if (h5?.sessionShare > 0) {
+      const tilde = h5.source === 'override' ? '' : '~';
+      sParts.push(`${tilde}${fmtQuotaPct(h5.sessionShare)} of 5h limit`);
+    }
+    if (wk?.sessionShare > 0) {
+      const tilde = wk.source === 'override' ? '' : '~';
+      sParts.push(`${tilde}${fmtQuotaPct(wk.sessionShare)} of weekly limit`);
+    }
+    if (sParts.length) lines.push(`  This session: ${sParts.join(' · ')}`);
+
+    const fmtWin = (label, w) => {
+      if (!w) return '';
+      const bits = [];
+      if (w.remainingFraction != null) {
+        const usedPct = Math.round((w.usedFraction || 0) * 100);
+        const remPct = Math.round(w.remainingFraction * 100);
+        bits.push(`${usedPct}% used (${remPct}% left)`);
+      }
+      if (w.resetTimeMs != null) {
+        const left = fmtResetIn(w.resetTimeMs);
+        if (left) bits.push(`resets in ${left}`);
+      }
+      if (w.windowSpend > 0) {
+        bits.push(`${fmtUsd(w.windowSpend)} rolling spend`);
+      }
+      if (w.budgetUsd > 0) {
+        const tilde = w.source === 'override' ? '' : '~';
+        bits.push(`${tilde}${fmtUsd(w.budgetUsd)} cap`);
+      }
+      return bits.length ? `  ${label}: ${bits.join(' · ')}` : '';
+    };
+    const h5Line = fmtWin('5h window', h5);
+    const wkLine = fmtWin('Weekly window', wk);
+    if (h5Line) lines.push(h5Line);
+    if (wkLine) lines.push(wkLine);
+    return lines;
+  }
+
   function renderCost(snap) {
     const cost = snap?.cost;
     const costRow = $('kv-cost-row');
@@ -1200,11 +1281,37 @@
       delegRow.classList.add('hidden');
       return;
     }
-    const approx = cost.estimated ? '≈' : '';
+    const approx = cost.estimated ? '~' : '';
     const overrideHint = 'Prices: built-in table; override in ~/.gemini/context-monitor-pricing.json';
     costRow.classList.remove('hidden');
-    $('kv-cost').textContent = `${approx}${fmtUsd(cost.total)}`;
-    $('kv-cost').title = [...models.map(pricingLine), cost.estimated ? 'Some rates are estimates. ' + overrideHint : overrideHint].join('\n');
+    const costEl = $('kv-cost');
+    costEl.textContent = '';
+    costEl.append(document.createTextNode(`${approx}${fmtUsd(cost.total)}`));
+    const quota = cost.quota;
+    if (quota) {
+      const qParts = [];
+      if (quota.fiveHour?.sessionShare > 0) {
+        const tilde = quota.fiveHour.source === 'override' ? '' : '~';
+        qParts.push(`${tilde}${fmtQuotaPct(quota.fiveHour.sessionShare)} 5h`);
+      }
+      if (quota.weekly?.sessionShare > 0) {
+        const tilde = quota.weekly.source === 'override' ? '' : '~';
+        qParts.push(`${tilde}${fmtQuotaPct(quota.weekly.sessionShare)} wk`);
+      }
+      if (qParts.length) {
+        const qSpan = document.createElement('span');
+        qSpan.className = 'cost-quota';
+        qSpan.textContent = ` (${qParts.join(' · ')})`;
+        costEl.append(qSpan);
+      }
+    }
+    const qLines = quotaTooltipLines(quota);
+    costEl.title = [
+      ...models.map(pricingLine),
+      ...qLines,
+      cost.estimated ? 'Some rates are estimates. ' + overrideHint : overrideHint,
+    ].join('\n');
+    costRow.title = costEl.title;
 
     if (cost.saved > 0 || cost.lost > 0) {
       savedRow.classList.remove('hidden');
@@ -1215,8 +1322,10 @@
       savedEl.title =
         `Cache hits billed at the cached rate instead of full input: ${fmtUsd(cost.saved)} saved` +
         (cost.lost > 0 ? `. Cache drops (TTL expired, prefix mutated) re-billed at full rate: ${fmtUsd(cost.lost)}` : '');
+      savedRow.title = savedEl.title;
     } else {
       savedRow.classList.add('hidden');
+      savedRow.title = '';
     }
 
     const d = cost.delegation;
@@ -1225,12 +1334,16 @@
       const who = d.executors.length === 1 ? d.executors[0] : 'Executors';
       const el = $('kv-delegation');
       el.textContent = d.saved >= 0 ? `${approx}${fmtUsd(d.saved)} saved` : `${approx}${fmtUsd(-d.saved)} extra`;
-      el.title =
+      const delegTitle =
+        `Delegation runs routine execution turns on a cheaper model.\n` +
         `${who} ran ${d.executorTurns} turn${d.executorTurns === 1 ? '' : 's'} for ${fmtUsd(d.executorCost)}; ` +
         `on ${d.orchestrator} the same tokens would cost ${fmtUsd(d.executorAtOrchestratorCost)}. ` +
         `${d.orchestrator} itself: ${fmtUsd(d.orchestratorCost)}`;
+      el.title = delegTitle;
+      delegRow.title = delegTitle;
     } else {
       delegRow.classList.add('hidden');
+      delegRow.title = '';
     }
   }
 
@@ -1250,7 +1363,7 @@
     if (sub.found > 0) {
       metaParts.push(`${atLeast}${fmtTok(sub.totalTokens)} tok`, `${Math.round((sub.cacheRate || 0) * 100)}% cached`);
       // A capped, estimated cost is both a lower bound and an estimate.
-      if (sub.cost > 0) metaParts.push(`${atLeast}${sub.costEstimated ? '≈' : ''}${fmtUsd(sub.cost)}`);
+      if (sub.cost > 0) metaParts.push(`${atLeast}${sub.costEstimated ? '~' : ''}${fmtUsd(sub.cost)}`);
     }
     $('subagents-meta').textContent = metaParts.join(' · ');
     $('subagents-meta').title =
@@ -1296,7 +1409,7 @@
         ? [
             `${it.turns} turn${it.turns === 1 ? '' : 's'}`,
             `${Math.round((it.cacheRate || 0) * 100)}% cached`,
-            it.cost > 0 ? `${it.costEstimated ? '≈' : ''}${fmtUsd(it.cost)}` : '',
+            it.cost > 0 ? `${it.costEstimated ? '~' : ''}${fmtUsd(it.cost)}` : '',
             it.turn != null ? `spawned T${it.turn}` : '',
             it.heavyStart ? `starts at ${fmtTok(it.startContext)}` : '',
             it.longRun ? 'long run' : '',
@@ -1381,8 +1494,9 @@
       state.chartModelFilter = undefined;
     }
     if (state.chartModelFilter === undefined) {
-      if (colorMap.has('Orchestrator')) {
-        state.chartModelFilter = 'Orchestrator';
+      const orchKey = [...colorMap.keys()].find((k) => k === 'Orchestrator' || k.startsWith('Orchestrator ('));
+      if (orchKey) {
+        state.chartModelFilter = orchKey;
       } else if (snap?.plannerModelName && snap?.executorModelName && colorMap.has(snap.plannerModelName)) {
         state.chartModelFilter = snap.plannerModelName;
       } else {

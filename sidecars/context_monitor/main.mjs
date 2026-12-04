@@ -61,8 +61,10 @@ app.api(
     if (!conv || !parserMod.ID_RE.test(conv)) {
       return { conversationId: null, hasData: false, etag: 'none' };
     }
+    const etag = typeof data?.etag === 'string' ? data.etag : '';
+    parserMod.refreshAccountUsage?.({ force: etag === '' });
     return parserMod.readContextSnapshot(conv, {
-      etag: typeof data?.etag === 'string' ? data.etag : '',
+      etag,
     });
   },
   'GET',

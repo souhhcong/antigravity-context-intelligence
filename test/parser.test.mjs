@@ -40,7 +40,7 @@ function sumBreakdown(bd) {
 }
 
 test('formatModelName formats common model identifiers cleanly', () => {
-  assert.equal(formatModelName('gemini-4-neon-high'), 'Orchestrator');
+  assert.equal(formatModelName('gemini-4-neon-high'), 'Gemini 4 Neon');
   assert.equal(formatModelName('gemini-4-hydrogen-high'), 'Gemini 4 Hydrogen');
   assert.equal(formatModelName('gemini-2.5-pro'), 'Gemini 2.5 Pro');
   assert.equal(formatModelName('claude-sonnet-4-5'), 'Claude Sonnet 4.5');
@@ -51,15 +51,19 @@ test('formatModelName formats common model identifiers cleanly', () => {
 test('formatHeaderModelName handles single-model and orchestrator pairs', () => {
   assert.equal(
     formatHeaderModelName('gemini-4-neon-high', 'gemini-4-hydrogen-high'),
-    'Orchestrator · Gemini 4 Hydrogen',
+    'Orchestrator (Gemini 4 Neon) · Gemini 4 Hydrogen',
+  );
+  assert.equal(
+    formatHeaderModelName('gemini-4-carbon-high', 'gemini-4-hydrogen-high'),
+    'Orchestrator (Gemini 4 Carbon) · Gemini 4 Hydrogen',
   );
   assert.equal(
     formatHeaderModelName('gemini-4-neon-high', 'claude-sonnet-4-5'),
-    'Orchestrator · Claude Sonnet 4.5',
+    'Orchestrator (Gemini 4 Neon) · Claude Sonnet 4.5',
   );
   assert.equal(
     formatHeaderModelName('gemini-4-neon-high', 'gemini-4-neon-high'),
-    'Orchestrator',
+    'Gemini 4 Neon',
   );
 });
 
@@ -126,7 +130,7 @@ test('parseTranscript handles single turn with torn trailing line', () => {
   );
   assert.equal(res.hasData, true);
   assert.equal(res.turnCount, 1);
-  assert.equal(res.modelName, 'Orchestrator');
+  assert.equal(res.modelName, 'Gemini 4 Neon');
   assert.equal(res.currentContext, 18500);
   assert.equal(res.cache.lastTurnAt, '2026-12-03T15:04:10Z');
   assert.equal(res.cache.lastTurnMs, Date.parse('2026-12-03T15:04:10Z'));
@@ -183,8 +187,8 @@ test('parseTranscript pairs tool calls into 9 categories, ranks topHogs, and pre
   );
 
   assert.equal(res.turnCount, 3);
-  assert.equal(res.modelName, 'Orchestrator · Gemini 4 Hydrogen');
-  assert.equal(res.turns[0].modelName, 'Orchestrator');
+  assert.equal(res.modelName, 'Orchestrator (Gemini 4 Neon) · Gemini 4 Hydrogen');
+  assert.equal(res.turns[0].modelName, 'Orchestrator (Gemini 4 Neon)');
   assert.equal(res.turns[1].modelName, 'Gemini 4 Hydrogen');
   assert.equal(res.turns[2].compacted, true);
   assert.equal(res.currentContext, 25000);
@@ -514,7 +518,7 @@ test('parseTranscript tracks per-model cache.models in planner->executor order a
 
   const before = parseTranscript(preCheckpoint.join('\n'), 2000);
   assert.equal(before.cache.models.length, 2);
-  assert.equal(before.cache.models[0].modelName, 'Orchestrator');
+  assert.equal(before.cache.models[0].modelName, 'Orchestrator (Gemini 4 Neon)');
   assert.equal(before.cache.models[0].cachedPrefix, 50000);
   assert.equal(before.cache.models[0].newInput, 10000);
   assert.equal(before.cache.models[0].lastTurnMs, Date.parse('2026-12-03T18:00:00Z'));
@@ -572,7 +576,7 @@ test('parseTranscript tracks per-model cache.models in planner->executor order a
     4000,
   );
   assert.equal(afterOneModel.cache.models.length, 2);
-  assert.equal(afterOneModel.cache.models[0].modelName, 'Orchestrator');
+  assert.equal(afterOneModel.cache.models[0].modelName, 'Orchestrator (Gemini 4 Neon)');
   assert.equal(afterOneModel.cache.models[0].compacted, false);
   assert.equal(afterOneModel.cache.models[0].newInput, 22000);
   assert.equal(afterOneModel.cache.models[0].lastTurnMs, Date.parse('2026-12-03T18:04:00Z'));

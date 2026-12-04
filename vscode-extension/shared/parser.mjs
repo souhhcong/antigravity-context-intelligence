@@ -1,11 +1,12 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 15;
+const PARSER_VERSION = 17;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -1552,6 +1553,9 @@ export function clearParserCaches() {
   childIdCache.clear();
   knownChildIds.clear();
   pricingFileCache = { path: '', sig: '', overrides: {} };
+  quotaFileCache = { path: '', sig: '', overrides: {} };
+  quotaCalibrationCache.clear();
+  accountUsageState = { data: null, fetchedAtMs: 0, lastAttemptMs: 0, lastErrorMs: 0, inFlight: null };
   lineCache.clear();
   parserStats.fullReads = 0;
   parserStats.incrementalReads = 0;
@@ -1565,7 +1569,6 @@ export function formatModelName(rawModel) {
   if (!rawModel || typeof rawModel !== 'string') return '';
   const stripped = rawModel.trim().replace(/-(xhigh|high|medium|low|xlow|minimal|max)$/i, '');
   if (!stripped) return '';
-  if (/(?:^|[-_])neon(?:$|[-_])/i.test(stripped)) return 'Orchestrator';
   const rawParts = stripped.split(/[-_]+/).filter(Boolean);
   const merged = [];
   for (const part of rawParts) {
@@ -1592,18 +1595,7 @@ export function formatHeaderModelName(plannerModel, executorModel, fallbackModel
   const pName = formatModelName(plannerModel);
   const eName = formatModelName(executorModel);
   if (pName && eName && pName !== eName) {
-    const pWords = pName.split(/\s+/);
-    const eWords = eName.split(/\s+/);
-    let prefixLen = 0;
-    while (
-      prefixLen < pWords.length &&
-      prefixLen < eWords.length - 1 &&
-      pWords[prefixLen].toLowerCase() === eWords[prefixLen].toLowerCase()
-    ) {
-      prefixLen += 1;
-    }
-    const shortExec = eWords.slice(prefixLen).join(' ');
-    return `${pName} · ${shortExec}`;
+    return `Orchestrator (${pName}) · ${eName}`;
   }
   return formatModelName(fallbackModel || plannerModel || executorModel);
 }
@@ -1770,11 +1762,11 @@ export function computeCostSummary(turns = [], { overrides = {}, plannerModelNam
   const lost = models.reduce((a, m) => a + m.lost, 0);
 
   let delegation = null;
-  const orchName = byModel.has(ORCHESTRATOR_NAME)
-    ? ORCHESTRATOR_NAME
-    : usedPlanExecute && plannerModelName && byModel.has(plannerModelName) && byModel.size > 1
+  const orchName =
+    [...byModel.keys()].find((k) => typeof k === 'string' && (k === ORCHESTRATOR_NAME || k.startsWith(`${ORCHESTRATOR_NAME} (`))) ||
+    (usedPlanExecute && plannerModelName && byModel.has(plannerModelName) && byModel.size > 1
       ? plannerModelName
-      : '';
+      : '');
   if (orchName) {
     const orch = byModel.get(orchName);
     let executorCost = 0;
@@ -1838,6 +1830,377 @@ export function loadPricingOverrides({ env = process.env, home = homedir() } = {
   }
   pricingFileCache = { path, sig, overrides };
   return overrides;
+}
+
+export const QUOTA_GROUP_NAMES = {
+  gemini: 'Gemini Models',
+  '3p': 'Claude and GPT models',
+};
+
+const FIVE_HOUR_MS = 5 * 3_600_000;
+const WEEKLY_MS = 7 * 86_400_000;
+const USAGE_TTL_MS = 180_000;
+const USAGE_FORCE_MIN_MS = 15_000;
+const USAGE_ERROR_BACKOFF_MS = 60_000;
+
+let quotaFileCache = { path: '', sig: '', overrides: {} };
+const quotaCalibrationCache = new Map();
+let accountUsageState = { data: null, fetchedAtMs: 0, lastAttemptMs: 0, lastErrorMs: 0, inFlight: null };
+
+/** Map a raw or formatted model name onto its Antigravity quota bucket group. */
+export function quotaGroupForModel(rawModel) {
+  return /claude|opus|sonnet|haiku|gpt|o1|o3|o4|codex/i.test(String(rawModel || '')) ? '3p' : 'gemini';
+}
+
+function normalizeQuotaGroupKey(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s === '*') return '*';
+  if (/^gemini\b|gemini-/i.test(s)) return 'gemini';
+  if (/^3p\b|3p-|claude|gpt/i.test(s)) return '3p';
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+function positiveUsd(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Normalize manual 5h / weekly quota dollar budgets (either `{ quota: ... }`
+ * from pricing.json, `{ gemini: { fiveHour, weekly }, '3p': ... }`, or flat
+ * `{ fiveHour, weekly }` applying to all groups).
+ */
+export function normalizeQuotaOverrides(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const src = raw.quota && typeof raw.quota === 'object' && !Array.isArray(raw.quota) ? raw.quota : raw;
+  const pickPair = (obj) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    const fiveHour = positiveUsd(obj.fiveHour ?? obj['5h'] ?? obj.fiveHourUsd);
+    const weekly = positiveUsd(obj.weekly ?? obj['7d'] ?? obj.weeklyUsd);
+    if (fiveHour == null && weekly == null) return null;
+    return {
+      ...(fiveHour != null ? { fiveHour } : {}),
+      ...(weekly != null ? { weekly } : {}),
+    };
+  };
+  const flat = pickPair(src);
+  if (flat) {
+    out['*'] = flat;
+    return out;
+  }
+  for (const [k, v] of Object.entries(src)) {
+    const key = normalizeQuotaGroupKey(k);
+    const pair = pickPair(v);
+    if (key && pair) out[key] = pair;
+  }
+  return out;
+}
+
+/** Quota overrides from `$AGY_CTX_PRICING_FILE`, else `~/.gemini/context-monitor-pricing.json`. */
+export function loadQuotaOverrides({ env = process.env, home = homedir() } = {}) {
+  const path = env.AGY_CTX_PRICING_FILE || join(home, '.gemini', 'context-monitor-pricing.json');
+  let sig = '';
+  try {
+    const st = statSync(path);
+    sig = `${st.mtimeMs}:${st.size}:${st.ctimeMs}`;
+  } catch {
+    return {};
+  }
+  if (quotaFileCache.path === path && quotaFileCache.sig === sig) return quotaFileCache.overrides;
+  let overrides = {};
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf-8'));
+    overrides = parsed?.quota ? normalizeQuotaOverrides(parsed.quota) : {};
+  } catch {
+    overrides = {};
+  }
+  quotaFileCache = { path, sig, overrides };
+  return overrides;
+}
+
+/** Parse `agy usage --json` stdout into normalized 5h and weekly buckets per model group. */
+export function parseAgyUsageOutput(text, nowMs = Date.now()) {
+  let parsed;
+  try {
+    parsed = typeof text === 'string' ? JSON.parse(text) : text;
+  } catch {
+    return null;
+  }
+  const rawGroups = parsed?.command?.data?.groups;
+  if (!Array.isArray(rawGroups) || rawGroups.length === 0) return null;
+
+  const groups = {};
+  for (const g of rawGroups) {
+    if (!g || typeof g !== 'object') continue;
+    const buckets = Array.isArray(g.buckets) ? g.buckets : [];
+    const ids = buckets.map((b) => String(b?.id || ''));
+    let key = '';
+    if (ids.some((id) => id.startsWith('gemini-')) || /gemini/i.test(g.name || '')) key = 'gemini';
+    else if (ids.some((id) => id.startsWith('3p-')) || /claude|gpt/i.test(g.name || '')) key = '3p';
+    else key = normalizeQuotaGroupKey(g.name);
+    if (!key) continue;
+
+    const entry = { name: String(g.name || QUOTA_GROUP_NAMES[key] || key) };
+    for (const b of buckets) {
+      const winKey = b?.window === '5h' ? 'fiveHour' : b?.window === 'weekly' ? 'weekly' : '';
+      if (!winKey) continue;
+      const rem = Number(b.remaining_fraction);
+      if (!Number.isFinite(rem)) continue;
+      const remainingFraction = Math.max(0, Math.min(1, rem));
+      const usedFraction = Math.max(0, Math.min(1, 1 - remainingFraction));
+      const rawReset = Date.parse(b.reset_time);
+      const resetTimeMs = Number.isFinite(rawReset) && rawReset > 86_400_000 ? rawReset : null;
+      const durationMs = winKey === 'fiveHour' ? FIVE_HOUR_MS : WEEKLY_MS;
+      const windowStartMs = resetTimeMs != null ? resetTimeMs - durationMs : null;
+      entry[winKey] = {
+        remainingFraction,
+        usedFraction,
+        resetTimeMs,
+        windowStartMs,
+        description: String(b.description || ''),
+      };
+    }
+    if (entry.fiveHour || entry.weekly) groups[key] = entry;
+  }
+  return Object.keys(groups).length ? { fetchedAtMs: nowMs, groups } : null;
+}
+
+function findAgyBinary({ env = process.env, home = homedir(), platform = process.platform } = {}) {
+  if (env.AGY_BIN) return env.AGY_BIN;
+  const exe = platform === 'win32' ? 'agy.exe' : 'agy';
+  const candidates = [
+    join(home, '.local', 'bin', exe),
+    join(home, '.antigravity', 'bin', exe),
+    '/opt/homebrew/bin/agy',
+    '/usr/local/bin/agy',
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return exe;
+}
+
+/** Most recently fetched (or injected) `agy usage --json` snapshot, or null. */
+export function getCachedAccountUsage() {
+  return accountUsageState.data;
+}
+
+/** Store a parsed `agy usage --json` snapshot directly in the module cache. */
+export function setCachedAccountUsage(usage, nowMs = usage?.fetchedAtMs || Date.now()) {
+  accountUsageState.data = usage || null;
+  accountUsageState.fetchedAtMs = usage ? nowMs : 0;
+  accountUsageState.lastAttemptMs = usage ? nowMs : 0;
+  accountUsageState.lastErrorMs = 0;
+  return accountUsageState.data;
+}
+
+/**
+ * Trigger an asynchronous `agy usage --json` refresh if stale. Never throws
+ * and is safe to call fire-and-forget from polling loops or request handlers.
+ */
+export function refreshAccountUsage({ force = false, agyBin, nowMs = Date.now(), signal, env = process.env, home = homedir() } = {}) {
+  if (env.AGY_CTX_DISABLE_USAGE === '1') return Promise.resolve(null);
+  if (accountUsageState.inFlight) return accountUsageState.inFlight;
+  if (!force && accountUsageState.data && nowMs - accountUsageState.fetchedAtMs < USAGE_TTL_MS) {
+    return Promise.resolve(accountUsageState.data);
+  }
+  if (!force && accountUsageState.lastErrorMs && nowMs - accountUsageState.lastErrorMs < USAGE_ERROR_BACKOFF_MS) {
+    return Promise.resolve(accountUsageState.data);
+  }
+  if (force && accountUsageState.lastAttemptMs && nowMs - accountUsageState.lastAttemptMs < USAGE_FORCE_MIN_MS) {
+    return Promise.resolve(accountUsageState.data);
+  }
+  const bin = agyBin || findAgyBinary({ env, home });
+  accountUsageState.lastAttemptMs = nowMs;
+  accountUsageState.inFlight = new Promise((resolve) => {
+    execFile(bin, ['usage', '--json'], { timeout: 15_000, maxBuffer: 1024 * 1024, signal }, (err, stdout) => {
+      try {
+        if (!err && stdout) {
+          const parsed = parseAgyUsageOutput(stdout, Date.now());
+          if (parsed) {
+            accountUsageState.data = parsed;
+            accountUsageState.fetchedAtMs = parsed.fetchedAtMs;
+            accountUsageState.lastErrorMs = 0;
+            resolve(parsed);
+            return;
+          }
+        }
+        accountUsageState.lastErrorMs = Date.now();
+        resolve(accountUsageState.data);
+      } finally {
+        accountUsageState.inFlight = null;
+      }
+    });
+  });
+  return accountUsageState.inFlight;
+}
+
+function quotaCalibrationPath(dirs, env = process.env) {
+  if (env.AGY_CTX_QUOTA_FILE) return env.AGY_CTX_QUOTA_FILE;
+  if (dirs?.[0]) return join(dirs[0], 'sidecar_data', 'context_monitor', 'quota-calibration.json');
+  return '';
+}
+
+function loadQuotaCalibration(filePath) {
+  if (!filePath) return null;
+  if (quotaCalibrationCache.has(filePath)) return quotaCalibrationCache.get(filePath);
+  let data = null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
+  } catch {
+    data = null;
+  }
+  quotaCalibrationCache.set(filePath, data);
+  return data;
+}
+
+function saveQuotaCalibration(filePath, data) {
+  if (!filePath || !data) return;
+  quotaCalibrationCache.set(filePath, data);
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, JSON.stringify(data, null, 2));
+  } catch {
+    // Ignore persistence failures on read-only or restricted filesystems.
+  }
+}
+
+function quotaOverridesSignature(overrides) {
+  const keys = Object.keys(overrides || {});
+  if (!keys.length) return '';
+  return hashString(JSON.stringify(keys.sort().map((k) => [k, overrides[k]])));
+}
+
+/**
+ * Express a session's estimated dollar spend as fractions of its rolling 5-hour
+ * and weekly quota limits by pairing `agy usage --json` remaining fractions
+ * with cross-session transcript spend over each active window.
+ */
+export function computeQuotaSummary({
+  cost,
+  turnUsages = [],
+  prices = {},
+  accountUsage = null,
+  quotaOverrides = {},
+  calibration = null,
+  nowMs = Date.now(),
+  learningPending = 0,
+} = {}) {
+  if (!cost || !(cost.total > 0) || !Array.isArray(cost.models) || !cost.models.length) {
+    return { quota: null, nextCalibration: null };
+  }
+
+  const spendByGroup = new Map();
+  for (const m of cost.models) {
+    const grp = quotaGroupForModel(m.model || m.modelName);
+    spendByGroup.set(grp, (spendByGroup.get(grp) || 0) + (m.cost || 0));
+  }
+  let group = '';
+  let sessionCost = 0;
+  for (const [grp, amt] of spendByGroup.entries()) {
+    if (amt >= sessionCost) {
+      group = grp;
+      sessionCost = amt;
+    }
+  }
+  if (!group || !(sessionCost > 0)) return { quota: null, nextCalibration: null };
+
+  const pricingSig = pricingSignature(prices);
+  const priceFor = new Map();
+  const getPrice = (rawModel) => {
+    if (!priceFor.has(rawModel)) priceFor.set(rawModel, resolveModelPricing(rawModel, prices));
+    return priceFor.get(rawModel);
+  };
+
+  let dirty = false;
+  const nextCalibration = calibration && typeof calibration === 'object' ? structuredClone(calibration) : {};
+  const calcWindow = (winKey, durationMs) => {
+    const bucket = accountUsage?.groups?.[group]?.[winKey] || null;
+    const windowStartMs = bucket?.windowStartMs ?? nowMs - durationMs;
+    const fetchedAtMs = accountUsage?.fetchedAtMs ?? null;
+    let windowSpend = 0;
+    let windowTurns = 0;
+    let calSpend = 0;
+    let calTurns = 0;
+    for (const t of turnUsages) {
+      if (!t || !Number.isFinite(t.ms)) continue;
+      if (quotaGroupForModel(t.model) !== group) continue;
+      if (t.ms < windowStartMs || t.ms > nowMs + 60_000) continue;
+      const p = getPrice(t.model);
+      if (!p) continue;
+      const c = ((t.newIn || 0) * p.input + (t.cacheRead || 0) * p.cachedInput + (t.out || 0) * p.output) / 1e6;
+      windowSpend += c;
+      windowTurns += 1;
+      if (fetchedAtMs == null || t.ms <= fetchedAtMs + 60_000) {
+        calSpend += c;
+        calTurns += 1;
+      }
+    }
+
+    const overrideBudget = positiveUsd(quotaOverrides?.[group]?.[winKey] ?? quotaOverrides?.['*']?.[winKey]);
+    let budgetUsd = null;
+    let source = 'uncalibrated';
+    if (overrideBudget != null) {
+      budgetUsd = overrideBudget;
+      source = 'override';
+    } else if (bucket && bucket.usedFraction >= 0.02 && calSpend >= 0.5 && calTurns >= 3) {
+      const implied = calSpend / bucket.usedFraction;
+      if (implied >= 5) {
+        budgetUsd = Number(implied.toFixed(2));
+        source = 'calibrated';
+        if (learningPending === 0) {
+          if (!nextCalibration[group]) nextCalibration[group] = {};
+          const prev = nextCalibration[group][winKey];
+          if (!prev || prev.budgetUsd !== budgetUsd || prev.pricingSig !== pricingSig) {
+            nextCalibration[group][winKey] = { budgetUsd, pricingSig, updatedAtMs: fetchedAtMs || nowMs };
+            dirty = true;
+          }
+        }
+      }
+    }
+    if (budgetUsd == null) {
+      const saved = calibration?.[group]?.[winKey];
+      if (saved && saved.pricingSig === pricingSig && saved.budgetUsd >= 5) {
+        budgetUsd = saved.budgetUsd;
+        source = 'cached';
+      }
+    }
+
+    const sessionShare = budgetUsd > 0 ? sessionCost / budgetUsd : null;
+    return {
+      budgetUsd,
+      sessionShare,
+      source,
+      windowSpend: Number(windowSpend.toFixed(2)),
+      windowTurns,
+      remainingFraction: bucket?.remainingFraction ?? null,
+      usedFraction: bucket?.usedFraction ?? null,
+      resetTimeMs: bucket?.resetTimeMs ?? null,
+      windowStartMs,
+    };
+  };
+
+  const fiveHour = calcWindow('fiveHour', FIVE_HOUR_MS);
+  const weekly = calcWindow('weekly', WEEKLY_MS);
+  if (!accountUsage && fiveHour.budgetUsd == null && weekly.budgetUsd == null) {
+    return { quota: null, nextCalibration: null };
+  }
+
+  return {
+    quota: {
+      group,
+      groupName: accountUsage?.groups?.[group]?.name || QUOTA_GROUP_NAMES[group] || group,
+      sessionCost,
+      totalSessionCost: cost.total,
+      fetchedAtMs: accountUsage?.fetchedAtMs ?? null,
+      fiveHour,
+      weekly,
+    },
+    nextCalibration: dirty ? nextCalibration : null,
+  };
 }
 
 /**
@@ -2901,8 +3264,22 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
 
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
   const currentContext = lastTurn ? lastTurn.contextTokens : 0;
-  const plannerModelName = formatModelName(plannerModel);
-  const executorModelName = usedPlanExecute ? formatModelName(executorModel) : '';
+  const rawPlannerName = formatModelName(plannerModel);
+  const rawExecutorName = usedPlanExecute ? formatModelName(executorModel) : '';
+  const isOrchestrated = Boolean(usedPlanExecute && rawPlannerName && rawExecutorName && rawPlannerName !== rawExecutorName);
+  const plannerModelName = isOrchestrated ? `Orchestrator (${rawPlannerName})` : rawPlannerName;
+  const executorModelName = rawExecutorName;
+  if (isOrchestrated) {
+    for (const t of turns) {
+      if (t.modelName === rawPlannerName) t.modelName = plannerModelName;
+    }
+    const orchEntry = modelCaches.get(rawPlannerName);
+    if (orchEntry) {
+      modelCaches.delete(rawPlannerName);
+      orchEntry.modelName = plannerModelName;
+      modelCaches.set(plannerModelName, orchEntry);
+    }
+  }
   const modelName = usedPlanExecute
     ? formatHeaderModelName(plannerModel, executorModel, rawModel)
     : formatModelName(rawModel);
@@ -3125,8 +3502,21 @@ function setLruCache(map, key, value) {
   map.set(key, value);
 }
 
-/** The per-transcript facts cross-session learning keeps (TTL, survival, compaction). */
+/** The per-transcript facts cross-session learning keeps (TTL, survival, compaction, quota spend). */
 function learningEntry(key, snap, id = '') {
+  const turnUsage = [];
+  for (const t of snap?.turns || []) {
+    if (!t || t.isCheckpoint || !t.model || !t.createdAt) continue;
+    const ms = Date.parse(t.createdAt);
+    if (!Number.isFinite(ms)) continue;
+    turnUsage.push({
+      ms,
+      model: t.model,
+      newIn: t.newInputTokens || 0,
+      cacheRead: t.cacheReadTokens || 0,
+      out: t.outputTokens || 0,
+    });
+  }
   return {
     key,
     id,
@@ -3135,6 +3525,7 @@ function learningEntry(key, snap, id = '') {
     compactionCount: snap?.compactionCount || 0,
     compactionLearning: snap?.compactionLearning || null,
     childIds: (snap?.subagentLinks || []).map((l) => l.id),
+    turnUsage,
   };
 }
 
@@ -3299,6 +3690,7 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
 
   return {
     compactionParams: learnCompactionParams(learnings),
+    turnUsages: [...(activeEntry.turnUsage || []), ...siblings.flatMap((e) => e.turnUsage || [])],
     profileForKey: (modelKey) => estimateTtlProfile(obsByModel.get(modelKey) || [], { nowMs }),
     survivalForKey: (modelKey) =>
       buildSurvivalSummary(survByModel.get(modelKey) || [], { excludedCompactions: totalCompactions }),
@@ -3307,7 +3699,7 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
 
 function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs, { planPricing = null, scanOpts = {} } = {}) {
   const { ttlObservations, survivalEvents, compactionCount, compactionLearning, ...publicSnap } = snapshot;
-  const { profileForKey, survivalForKey, compactionParams } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot, scanOpts);
+  const { profileForKey, survivalForKey, compactionParams, turnUsages } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot, scanOpts);
   const ownPlan = publicSnap.compactionPlan || {};
   const compactionPlan = {
     ...planCompaction(compactionParams, { task: ownPlan.taskProfile?.kind || 'mixed', pricing: planPricing }),
@@ -3336,6 +3728,7 @@ function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs, { planPricing 
     ...publicSnap,
     turns: classified.turns,
     compactionPlan,
+    turnUsages,
     cache: {
       ...publicSnap.cache,
       busts: classified.busts,
@@ -3488,7 +3881,7 @@ function pricingSignature(pricing) {
  */
 export function readContextSnapshot(
   conversationId,
-  { etag = '', appDataDirs, pricing, nowMs = Date.now(), siblingBudgetMs = Infinity } = {},
+  { etag = '', appDataDirs, pricing, nowMs = Date.now(), siblingBudgetMs = Infinity, accountUsage, quotaOverrides } = {},
 ) {
   // The sibling budget counts from the start of the call, so time spent
   // parsing the active transcript uses it up first.
@@ -3499,6 +3892,8 @@ export function readContextSnapshot(
     return { conversationId, etag: 'empty', hasData: false };
   }
   const prices = pricing === undefined ? loadPricingOverrides() : normalizePricingOverrides(pricing);
+  const usage = accountUsage !== undefined ? accountUsage : getCachedAccountUsage();
+  const qOverrides = quotaOverrides !== undefined ? normalizeQuotaOverrides(quotaOverrides) : loadQuotaOverrides();
 
   const { path, stat } = found;
   const key = `v${PARSER_VERSION}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
@@ -3518,9 +3913,12 @@ export function readContextSnapshot(
   // always makes progress.
   const warm = (parsedActive) =>
     budgeted ? warmSiblingLearning(dirs, path, { deadline, minParses: parsedActive ? 0 : 1, scanOpts }) : 0;
+  const qSig = quotaOverridesSignature(qOverrides);
+  const usageSig = [usage?.fetchedAtMs ? `u${usage.fetchedAtMs}` : '', qSig ? `q${qSig}` : ''].filter(Boolean).join('|');
   const fullEtag = (snap, pending) => {
     const extra = [
       pricingSignature(prices),
+      usageSig,
       snap?.subagentLinks?.length ? subagentSignature(snap.subagentLinks, dirs) : '',
       // Other sessions' learning (TTL, compactions) changes this one's numbers.
       `s${siblingRevision(dirs, path, scanOpts)}`,
@@ -3550,17 +3948,30 @@ export function readContextSnapshot(
     ? computeCostSummary(snapshot.turns, { overrides: prices, plannerModelName: snapshot.plannerModelName, usedPlanExecute: Boolean(snapshot.executorModelName) })
     : snapshot.cost;
   // The compaction plan is priced at the model that costs the most.
-  const { subagentLinks, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs, {
+  const { subagentLinks, turnUsages, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs, {
     planPricing: cost?.models?.[0]?.pricing || null,
     scanOpts: { nowMs, parseMissing: !budgeted },
   });
+  const calPath = quotaCalibrationPath(dirs);
+  const { quota, nextCalibration } = computeQuotaSummary({
+    cost,
+    turnUsages,
+    prices,
+    accountUsage: usage,
+    quotaOverrides: qOverrides,
+    calibration: loadQuotaCalibration(calPath),
+    nowMs,
+    learningPending: pending,
+  });
+  if (nextCalibration) saveQuotaCalibration(calPath, nextCalibration);
+  const costWithQuota = cost && quota ? { ...cost, quota } : cost;
   const subagents = summarizeSubagents(subagentLinks, { appDataDirs: dirs, pricing: prices });
   return {
     conversationId,
     etag: nextEtag,
     learningPending: pending,
     ...rest,
-    cost,
+    cost: costWithQuota,
     subagents,
   };
 }

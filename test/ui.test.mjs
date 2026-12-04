@@ -1302,16 +1302,19 @@ function costSummary(extra = {}) {
 test('the cache section shows estimated cost, cache savings and the delegation split', async () => {
   const app = await bootApp({ snapshot: snap({ cost: costSummary() }) });
   assert.equal(app.$('kv-cost-row').classList.contains('hidden'), false);
-  assert.equal(app.$('kv-cost').textContent, '≈$32.5');
+  assert.equal(app.$('kv-cost').textContent, '~$32.5');
   assert.match(app.$('kv-cost').title, /^Orchestrator: \$22\.2 over 40 turns \(\$4 in \/ \$0\.4 cached \/ \$20 out per MTok, estimated\)/);
   assert.match(app.$('kv-cost').title, /Gemini 4 Hydrogen: \$10\.3 over 172 turns \(\$1\.25 in \/ \$0\.125 cached \/ \$10 out per MTok, override\)/);
   assert.match(app.$('kv-cost').title, /context-monitor-pricing\.json/);
-  assert.equal(app.$('kv-cache-saved').textContent, '≈$111 saved · $4.56 lost');
-  assert.equal(app.$('kv-delegation').textContent, '≈$20.9 saved');
+  assert.equal(app.$('kv-cost-row').title, app.$('kv-cost').title);
+  assert.equal(app.$('kv-cache-saved').textContent, '~$111 saved · $4.56 lost');
+  assert.equal(app.$('kv-cache-saved-row').title, app.$('kv-cache-saved').title);
+  assert.equal(app.$('kv-delegation').textContent, '~$20.9 saved');
   assert.equal(
     app.$('kv-delegation').title,
-    'Gemini 4 Hydrogen ran 172 turns for $10.3; on Orchestrator the same tokens would cost $31.2. Orchestrator itself: $22.2',
+    'Delegation runs routine execution turns on a cheaper model.\nGemini 4 Hydrogen ran 172 turns for $10.3; on Orchestrator the same tokens would cost $31.2. Orchestrator itself: $22.2',
   );
+  assert.equal(app.$('kv-delegation-row').title, app.$('kv-delegation').title);
 
   // Exact prices, no cache activity, no hand-off.
   app.setSnapshot(
@@ -1353,14 +1356,14 @@ test('subagents roll up in a collapsed section that lists each child and opens i
   const sec = app.$('sec-subagents');
   assert.equal(sec.classList.contains('hidden'), false);
   assert.ok(sec.classList.contains('collapsed'), 'collapsed by default');
-  assert.equal(app.$('subagents-meta').textContent, '2 · 3.3M tok · 88% cached · ≈$1.34');
+  assert.equal(app.$('subagents-meta').textContent, '2 · 3.3M tok · 88% cached · ~$1.34');
 
   const rows = app.$('subagents-list').querySelectorAll('.waste-row');
   const cell = (row, cls) => row.querySelector(`.${cls}`).textContent;
   assert.deepEqual(
     rows.map((r) => [cell(r, 'waste-name'), cell(r, 'waste-tag'), cell(r, 'waste-tok'), cell(r, 'waste-where')]),
     [
-      ['Smoke Tester', 'browser · Gemini 4 Hydrogen', '3.3M', '56 turns · 88% cached · ≈$1.34 · spawned T2'],
+      ['Smoke Tester', 'browser · Gemini 4 Hydrogen', '3.3M', '56 turns · 88% cached · ~$1.34 · spawned T2'],
       ['research', 'research', '—', 'Transcript not found'],
     ],
   );
@@ -1388,7 +1391,7 @@ test('a capped subagent rollup labels its totals as partial', async () => {
   const priced = orchestratorSnap(6);
   priced.subagents = { ...s.subagents, cost: 1.2, costEstimated: true };
   const app2 = await bootApp({ snapshot: priced });
-  assert.match(app2.$('subagents-meta').textContent, / · ≥≈\$1\.2/);
+  assert.match(app2.$('subagents-meta').textContent, / · ≥~\$1\.2/);
 });
 
 // ---- Optimal compaction (Auto alert) ----------------------------------------
@@ -1577,7 +1580,7 @@ test('the compact marker and band are labelled on the usage bar and in Turn hist
   const fixed = await bootApp({ snapshot: autoSnap(230_000), storage: { 'agy-ctx-compact-at': '200000' }, search: historyQuery });
   assert.equal(fixed.$('compact-scale-label').textContent, 'compact at 200K');
   assert.equal(fixed.$('chart-compact-label').textContent, 'compact 200K');
-  const off = await bootApp({ snapshot: autoSnap(100_000) });
+  const off = await bootApp({ snapshot: autoSnap(100_000), storage: { 'agy-ctx-compact-at': 'off' } });
   assert.equal(off.$('compact-scale').classList.contains('hidden'), true);
   // The row keeps its own "Compact alert" caption, styled apart from the bar's label.
   const caption = off.doc.querySelectorAll('.compact-row .compact-label')[0];
@@ -1586,6 +1589,21 @@ test('the compact marker and band are labelled on the usage bar and in Turn hist
   assert.equal(off.$('compact-scale-label').className.includes('compact-label'), false);
   const css = readFileSync(join(repoDir, 'sidecars/context_monitor/styles.css'), 'utf8');
   assert.equal((css.match(/^\.compact-label \{/gm) || []).length, 1, 'one .compact-label rule');
+
+  // Fresh sessions default Compact alert to Auto.
+  const fresh = await bootApp({ snapshot: autoSnap(100_000) });
+  assert.equal(fresh.hooks.state.compactSetting, 'auto');
+  assert.match(fresh.$('compact-btn').textContent, /^Auto · 243/);
+});
+
+test('chart legend isolates Orchestrator (<model>) sessions by default', async () => {
+  const s = orchestratorSnap(6);
+  for (const t of s.turns) {
+    if (t.modelName === 'Orchestrator') t.modelName = 'Orchestrator (Gemini 4 Neon)';
+  }
+  s.plannerModelName = 'Orchestrator (Gemini 4 Neon)';
+  const app = await bootApp({ snapshot: s, search: historyQuery });
+  assert.equal(app.hooks.state.chartModelFilter, 'Orchestrator (Gemini 4 Neon)');
 });
 
 test('a host that pushes snapshots replaces the page poll loop', async () => {
@@ -1650,4 +1668,47 @@ test('the headline and breakdown explain what they measure', async () => {
   const pending = await bootApp({ snapshot: snap({ turns: [turn(1, 40_000), turn(2, 9_000, { isCheckpoint: true })] }) });
   assert.equal(pending.$('used-tokens').title, 'Estimated after compaction (exact on next turn)');
   assert.equal(pending.$('used-pct').title, 'Estimated after compaction (exact on next turn)');
+});
+
+test('Est. cost shows inline 5h/weekly quota percentages and rolling window details in tooltip', async () => {
+  const now = Date.now();
+  const app = await bootApp({
+    snapshot: snap({
+      cost: costSummary({
+        total: 9.21,
+        quota: {
+          group: 'gemini',
+          groupName: 'Gemini Models',
+          sessionCost: 9.21,
+          totalSessionCost: 9.21,
+          fetchedAtMs: now,
+          fiveHour: {
+            budgetUsd: 42,
+            sessionShare: 0.219,
+            source: 'calibrated',
+            windowSpend: 21.77,
+            windowTurns: 287,
+            remainingFraction: 0.49,
+            usedFraction: 0.51,
+            resetTimeMs: now + 2 * 3_600_000 + 41 * 60_000,
+          },
+          weekly: {
+            budgetUsd: 154,
+            sessionShare: 0.0598,
+            source: 'calibrated',
+            windowSpend: 103.6,
+            windowTurns: 1050,
+            remainingFraction: 0.325,
+            usedFraction: 0.675,
+            resetTimeMs: now + (5 * 24 + 23) * 3_600_000,
+          },
+        },
+      }),
+    }),
+  });
+  assert.equal(app.$('kv-cost').textContent, '~$9.21 (~22% 5h · ~6% wk)');
+  assert.match(app.$('kv-cost').title, /Gemini Models quota \(auto-calibrated from agy usage\):/);
+  assert.match(app.$('kv-cost').title, /This session: ~22% of 5h limit · ~6% of weekly limit/);
+  assert.match(app.$('kv-cost').title, /5h window: 51% used \(49% left\) · resets in 2h 4\dm · \$21\.8 rolling spend · ~\$42\.0 cap/);
+  assert.match(app.$('kv-cost').title, /Weekly window: 68% used \(33% left\) · resets in 5d 2[23]h · \$104 rolling spend · ~\$154 cap/);
 });

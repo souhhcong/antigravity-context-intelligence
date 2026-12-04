@@ -243,7 +243,7 @@ function clampCompactionPlan(plan, limit) {
 
 /** The panel's compact alert threshold in tokens, or null when off. */
 function resolveCompactTarget(compactSetting, limit, snap = null) {
-  const s = String(compactSetting || 'off');
+  const s = String(compactSetting || 'auto');
   if (s === 'off') return null;
   if (s === 'auto') return clampCompactionPlan(snap?.compactionPlan, limit)?.target ?? null;
   if (s.startsWith('pct:')) {
@@ -277,7 +277,8 @@ function buildStatusBarView(
   const cache = snap.cache || {};
   const cachePct = Math.round((cache.cacheRate || 0) * 100);
   const warmth = cacheWarmth(snap, nowMs);
-  const autoPlan = uiSettings[UI_SETTING_KEYS.compactAt] === 'auto' ? clampCompactionPlan(snap.compactionPlan, limit) : null;
+  const compactSetting = uiSettings[UI_SETTING_KEYS.compactAt] || 'auto';
+  const autoPlan = compactSetting === 'auto' ? clampCompactionPlan(snap.compactionPlan, limit) : null;
   // A window below the compaction floor makes Auto's target a safety cap, not a
   // cheap moment to compact (matches the panel's "Window < floor").
   const belowFloor = Boolean(autoPlan?.floorAboveCap);
@@ -524,6 +525,7 @@ function buildWebviewHtml(context, webview) {
 }
 
 let pollTimer = null;
+let usageAbort = null;
 
 // Per poll, how long the extension host may spend reading other recent
 // transcripts: first to spot subagents (so Auto stays on the parent), then for
@@ -533,6 +535,8 @@ const SIBLING_BUDGET_MS = 25;
 const EMPTY_SNAPSHOT = Object.freeze({ conversationId: '', etag: 'empty', hasData: false });
 
 function activate(context) {
+  usageAbort?.abort();
+  usageAbort = typeof AbortController === 'function' ? new AbortController() : null;
   const parserUrl = pathToFileURL(path.join(context.extensionPath, 'shared', 'parser.mjs')).href;
   const parserReady = import(parserUrl);
 
@@ -627,6 +631,7 @@ function activate(context) {
     };
     try {
       const parser = await parserReady;
+      parser.refreshAccountUsage?.({ force, signal: usageAbort?.signal });
       // One budget per poll, shared by subagent detection and sibling learning.
       const startMs = performance.now();
       const session = resolveActiveSession(parser, SIBLING_BUDGET_MS);
@@ -809,6 +814,8 @@ function deactivate() {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+  usageAbort?.abort();
+  usageAbort = null;
 }
 
 module.exports = {

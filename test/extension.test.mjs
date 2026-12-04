@@ -99,18 +99,19 @@ async function waitFor(check, what, timeoutMs = 5000) {
 
 test('installed extension activates and shows the latest session on this OS', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'agy-ext-'));
-  const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, DATA: process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR };
+  const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, DATA: process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, USAGE: process.env.AGY_CTX_DISABLE_USAGE };
   const originalLoad = Module._load;
   let ext;
   t.after(() => {
     ext?.deactivate();
     Module._load = originalLoad;
-    for (const [k, v] of Object.entries({ HOME: savedEnv.HOME, USERPROFILE: savedEnv.USERPROFILE, ANTIGRAVITY_EXECUTABLE_DATA_DIR: savedEnv.DATA })) {
+    for (const [k, v] of Object.entries({ HOME: savedEnv.HOME, USERPROFILE: savedEnv.USERPROFILE, ANTIGRAVITY_EXECUTABLE_DATA_DIR: savedEnv.DATA, AGY_CTX_DISABLE_USAGE: savedEnv.USAGE })) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
     rmSync(root, { recursive: true, force: true });
   });
+  process.env.AGY_CTX_DISABLE_USAGE = '1';
 
   // 1. Install the real package somewhere awkward.
   const { pkg, vsixPath } = buildVsix();
@@ -185,18 +186,19 @@ test('installed extension activates and shows the latest session on this OS', as
 
 test('one poll at pollIntervalMs feeds both the status bar and the webview', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'agy-ext-poll-'));
-  const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, DATA: process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR };
+  const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, DATA: process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, USAGE: process.env.AGY_CTX_DISABLE_USAGE };
   const originalLoad = Module._load;
   let ext;
   t.after(() => {
     ext?.deactivate();
     Module._load = originalLoad;
-    for (const [k, v] of Object.entries({ HOME: savedEnv.HOME, USERPROFILE: savedEnv.USERPROFILE, ANTIGRAVITY_EXECUTABLE_DATA_DIR: savedEnv.DATA })) {
+    for (const [k, v] of Object.entries({ HOME: savedEnv.HOME, USERPROFILE: savedEnv.USERPROFILE, ANTIGRAVITY_EXECUTABLE_DATA_DIR: savedEnv.DATA, AGY_CTX_DISABLE_USAGE: savedEnv.USAGE })) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
     rmSync(root, { recursive: true, force: true });
   });
+  process.env.AGY_CTX_DISABLE_USAGE = '1';
 
   const { pkg, vsixPath } = buildVsix();
   const installDir = join(root, 'ext', `${pkg.publisher}.${pkg.name}-${pkg.version}`);
@@ -257,18 +259,19 @@ test('Auto mode stays on the parent session when a subagent transcript is writte
   const PARENT = 'aaaaaaaa-1111-2222-3333-444444444444';
   const CHILD = 'bbbbbbbb-1111-2222-3333-444444444444';
   const root = mkdtempSync(join(tmpdir(), 'agy-ext-sub-'));
-  const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, DATA: process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR };
+  const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, DATA: process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, USAGE: process.env.AGY_CTX_DISABLE_USAGE };
   const originalLoad = Module._load;
   let ext;
   t.after(() => {
     ext?.deactivate();
     Module._load = originalLoad;
-    for (const [k, v] of Object.entries({ HOME: savedEnv.HOME, USERPROFILE: savedEnv.USERPROFILE, ANTIGRAVITY_EXECUTABLE_DATA_DIR: savedEnv.DATA })) {
+    for (const [k, v] of Object.entries({ HOME: savedEnv.HOME, USERPROFILE: savedEnv.USERPROFILE, ANTIGRAVITY_EXECUTABLE_DATA_DIR: savedEnv.DATA, AGY_CTX_DISABLE_USAGE: savedEnv.USAGE })) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
     rmSync(root, { recursive: true, force: true });
   });
+  process.env.AGY_CTX_DISABLE_USAGE = '1';
 
   const { pkg, vsixPath } = buildVsix();
   const installDir = join(root, 'ext', `${pkg.publisher}.${pkg.name}-${pkg.version}`);
@@ -317,7 +320,7 @@ test('Auto mode stays on the parent session when a subagent transcript is writte
   ext.activate({ extensionPath: installDir, extensionUri: { fsPath: installDir }, subscriptions: [] });
 
   await waitFor(() => calls.statusBar.text.includes('%'), 'status bar update');
-  assert.equal(calls.statusBar.text, '$(pulse) 60% · 600.0K/1M', 'Auto follows the parent, not the newer child');
+  assert.equal(calls.statusBar.text, '$(warning) 60% · 600.0K/1M', 'Auto follows the parent, not the newer child');
   assert.match(calls.statusBar.tooltip.value, /Big parent task/);
 
   // The child can still be pinned explicitly from the session picker.
