@@ -182,9 +182,12 @@ function clampCompactionPlan(plan, limit) {
     out.lo = cap;
   } else if (plan.lo >= cap) {
     const p = plan.params || {};
+    // Dollar-weighted plans carry g and K; older ones are token-weighted.
+    const g = Number.isFinite(p.K) ? p.g || 0 : 0;
+    const K = Number.isFinite(p.K) ? p.K : p.SUMM + p.P * p.S;
     const cost = (T) => {
       const n = (T - p.S) / p.D;
-      return n > p.P ? (n * ((p.S + T) / 2) + T + p.SUMM + p.P * p.S) / (n - p.P) : Infinity;
+      return n > p.P ? (n * ((p.S + T) / 2 + g) + T + K) / (n - p.P) : Infinity;
     };
     const level = cost(cap) * 1.1;
     if (!Number.isFinite(level)) {
@@ -239,7 +242,11 @@ function buildStatusBarView(
   const cache = snap.cache || {};
   const cachePct = Math.round((cache.cacheRate || 0) * 100);
   const warmth = cacheWarmth(snap, nowMs);
-  const compactReached = compactTarget != null && ctx >= compactTarget;
+  const autoPlan = uiSettings[UI_SETTING_KEYS.compactAt] === 'auto' ? clampCompactionPlan(snap.compactionPlan, limit) : null;
+  // A window below the compaction floor makes Auto's target a safety cap, not a
+  // cheap moment to compact (matches the panel's "Window < floor").
+  const belowFloor = Boolean(autoPlan?.floorAboveCap);
+  const compactReached = compactTarget != null && ctx >= compactTarget && !belowFloor;
   const turnsLeft = snap.compactedPending ? null : turnsToTarget(snap.growth, compactTarget || limit);
   const warning =
     warnings && (pct >= warnAtPercent || compactReached || (turnsLeft != null && turnsLeft.turns <= 3));
@@ -261,9 +268,16 @@ function buildStatusBarView(
   if (warning) ctxLine = `$(warning) ${ctxLine}`;
   lines.push(ctxLine);
   if (compactTarget != null) {
-    const plan = uiSettings[UI_SETTING_KEYS.compactAt] === 'auto' ? clampCompactionPlan(snap.compactionPlan, limit) : null;
-    const band = plan && plan.hi > plan.lo ? ` (Auto · band ${fmtTok(plan.lo)}–${fmtTok(plan.hi)})` : '';
-    lines.push(`Compact alert: ${fmtTok(compactTarget)}${band}${compactReached ? ' — **reached**' : ''}`);
+    const plan = autoPlan;
+    const basis = plan ? `${plan.params?.source === 'learned' ? 'learned' : 'estimated'}, ${plan.params?.weighting === 'dollar' ? 'dollar' : 'token'}-weighted` : '';
+    if (belowFloor) {
+      lines.push(
+        `Compact alert: ${fmtTok(compactTarget)} (Auto · safety cap: window below the ~${fmtTok(snap.compactionPlan?.floor ?? plan.floor)} floor, compacting costs more than it saves)${ctx >= compactTarget ? ' — **at cap**' : ''}`,
+      );
+    } else {
+      const band = plan && plan.hi > plan.lo ? ` (Auto · band ${fmtTok(plan.lo)}–${fmtTok(plan.hi)} · ${basis})` : plan ? ` (Auto · ${basis})` : '';
+      lines.push(`Compact alert: ${fmtTok(compactTarget)}${band}${compactReached ? ' — **reached**' : ''}`);
+    }
   }
   lines.push(`Cache: **${cachePct}%** · Turns: **${snap.turnCount || 0}**`);
   const ttlParts = [describeTtl(cache.ttl)];

@@ -305,6 +305,16 @@ function createCompactionRoiTracker() {
 // recovery. Its minimum is closed-form; the curve is a bathtub with a steep
 // left wall, so when unsure we lean late. S, D, SUMM and P are learned from the
 // user's own transcripts; the curve's shape is what carries over.
+//
+// That form counts every token alike. Billed in dollars, steady-state re-reads
+// are cache reads (10-20x cheaper than fresh input), while a compaction pays
+// output for the summary and fresh input to rewrite the base, and every turn
+// pays fresh input for its growth D. With prices known, costs are counted in
+// cached-read units (a = input / cached, b = output / cached):
+//   f(T) = (n·((S+T)/2 + g) + T + K) / (n − P)
+//   token: g = 0,   K = SUMM + P·S
+//   dollar: g = a·D, K = b·SUMM + a·S + P·S
+// still minimized in closed form (see planCompaction).
 
 /** Turns after a compaction counted as rediscovery when measuring P. */
 export const RECOVERY_WINDOW = 25;
@@ -508,11 +518,39 @@ export function learnCompactionParams(learnings = []) {
   };
 }
 
-/** Amortized context tokens per productive turn for threshold T (Infinity at or below the floor). */
-export function cycleCost(T, { S, D, SUMM, P }) {
+/**
+ * Cost weights relative to a cached-read token from a model's $/MTok pricing,
+ * or null when pricing is unknown (the planner then weighs tokens equally).
+ */
+export function compactionCostWeights(pricing) {
+  const r = Number(pricing?.cachedInput);
+  const i = Number(pricing?.input);
+  const o = Number(pricing?.output);
+  if (!(r > 0 && i > 0 && o > 0)) return null;
+  return {
+    input: Number((i / r).toFixed(3)),
+    output: Number((o / r).toFixed(3)),
+    estimated: Boolean(pricing.estimated),
+    rates: { cachedInput: r, input: i, output: o },
+  };
+}
+
+/** Per-turn growth cost g and per-compaction overhead K of the cycle-cost model. */
+function cycleCostTerms({ S, D, SUMM, P, weights }) {
+  if (!weights) return { g: 0, K: SUMM + P * S };
+  return { g: weights.input * D, K: weights.output * SUMM + weights.input * S + P * S };
+}
+
+/**
+ * Amortized cost per productive turn for threshold T (Infinity at or below the
+ * floor): context tokens, or cached-read-token units when `weights` is set.
+ */
+export function cycleCost(T, params) {
+  const { S, D, P } = params;
   const n = (T - S) / D;
   if (!(n > P)) return Infinity;
-  return (n * ((S + T) / 2) + T + SUMM + P * S) / (n - P);
+  const { g, K } = Number.isFinite(params.K) ? { g: params.g || 0, K: params.K } : cycleCostTerms(params);
+  return (n * ((S + T) / 2 + g) + T + K) / (n - P);
 }
 
 function solveBand(params, from, to, level) {
@@ -536,17 +574,25 @@ function solveBand(params, from, to, level) {
  * clamped to any window: the UI clamps with `clampCompactionPlan` against the
  * limit actually in use.
  */
-export function planCompaction(rawParams, { task = 'mixed', repeatDistances = null } = {}) {
+export function planCompaction(rawParams, { task = 'mixed', repeatDistances = null, pricing = null } = {}) {
   const num = (v, fallback, min) => (Number.isFinite(v) && v >= min ? v : fallback);
+  const weights = compactionCostWeights(pricing);
   const params = {
     ...rawParams,
     S: num(rawParams?.S, PRIOR_PARAMS.S, 0),
     D: num(rawParams?.D, PRIOR_PARAMS.D, 1),
     SUMM: num(rawParams?.SUMM, PRIOR_PARAMS.SUMM, 0),
     P: num(rawParams?.P, PRIOR_PARAMS.P, 0),
+    weights,
   };
-  const { S, D, SUMM, P } = params;
-  const u = Math.sqrt(P * P + 2 * P + (2 * (2 * P + 1) * S + 2 * SUMM) / D);
+  const { S, D, P } = params;
+  const { g, K } = cycleCostTerms(params);
+  params.g = g;
+  params.K = K;
+  // With m = n − P, f = (D/2)·m + const + C/m, minimized at m = √(2C/D).
+  // (Token weighting reduces to √(P² + 2P + (2(2P+1)S + 2·SUMM)/D).)
+  const C = (D / 2) * P * P + (S + g + D) * P + S + K;
+  const u = Math.sqrt((2 * C) / D);
   const floor = S + D * P;
   const optimum = S + D * (P + u);
   const best = cycleCost(optimum, params);
@@ -575,6 +621,10 @@ export function planCompaction(rawParams, { task = 'mixed', repeatDistances = nu
       D: params.D,
       SUMM: params.SUMM,
       P: params.P,
+      g: Number(g.toFixed(3)),
+      K: Number(K.toFixed(3)),
+      weighting: weights ? 'dollar' : 'token',
+      weights,
       measuredP: params.measuredP ?? null,
       source: params.source || 'prior',
       compactions: params.compactions || 0,
@@ -611,10 +661,7 @@ export function clampCompactionPlan(plan, limit) {
     out.lo = cap;
   } else if (plan.lo >= cap) {
     const p = plan.params || {};
-    const cost = (T) => {
-      const n = (T - p.S) / p.D;
-      return n > p.P ? (n * ((p.S + T) / 2) + T + p.SUMM + p.P * p.S) / (n - p.P) : Infinity;
-    };
+    const cost = (T) => cycleCost(T, p);
     const level = cost(cap) * NEAR_OPTIMAL;
     if (!Number.isFinite(level)) {
       // No params, or the cap sits between the rounded floor and the true one.
@@ -2697,6 +2744,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
   const taskProfile = classifyTaskMix(taskMix);
   const readAmplification = computeReadAmplification(turns);
   const compactionPlan = planCompaction(learnCompactionParams([compactionLearning]), {
+    pricing: cost.models[0]?.pricing || null,
     task: taskProfile.kind,
     repeatDistances,
   });
@@ -2949,12 +2997,12 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
   };
 }
 
-function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs) {
+function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs, planPricing = null) {
   const { ttlObservations, survivalEvents, compactionCount, compactionLearning, ...publicSnap } = snapshot;
   const { profileForKey, survivalForKey, compactionParams } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot);
   const ownPlan = publicSnap.compactionPlan || {};
   const compactionPlan = {
-    ...planCompaction(compactionParams, { task: ownPlan.taskProfile?.kind || 'mixed' }),
+    ...planCompaction(compactionParams, { task: ownPlan.taskProfile?.kind || 'mixed', pricing: planPricing }),
     taskProfile: ownPlan.taskProfile,
     readAmplification: ownPlan.readAmplification ?? null,
   };
@@ -3146,15 +3194,17 @@ export function readContextSnapshot(conversationId, { etag = '', appDataDirs, pr
     return { conversationId, unchanged: true, etag: nextEtag };
   }
 
-  const { subagentLinks, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs);
+  const cost = Object.keys(prices).length
+    ? computeCostSummary(snapshot.turns, { overrides: prices, plannerModelName: snapshot.plannerModelName, usedPlanExecute: Boolean(snapshot.executorModelName) })
+    : snapshot.cost;
+  // The compaction plan is priced at the model that costs the most.
+  const { subagentLinks, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs, cost?.models?.[0]?.pricing || null);
   const subagents = summarizeSubagents(subagentLinks, { appDataDirs: dirs, pricing: prices });
   return {
     conversationId,
     etag: nextEtag,
     ...rest,
-    cost: Object.keys(prices).length
-      ? computeCostSummary(rest.turns, { overrides: prices, plannerModelName: rest.plannerModelName, usedPlanExecute: Boolean(rest.executorModelName) })
-      : rest.cost,
+    cost,
     subagents,
   };
 }
