@@ -1399,7 +1399,17 @@ test('Auto alert is clamped to 85% of the window and reports Compact ready past 
   const small = autoSnap(150_000, { modelContextLimit: 200_000 });
   const app = await bootApp({ snapshot: small, storage: { 'agy-ctx-compact-at': 'auto' } });
   assert.equal(app.hooks.state.compactSetting, 'auto');
-  assert.match(app.$('compact-btn').title, /Capped at 85% of the window: 170/);
+  assert.match(app.$('compact-btn').title, /Capped at 85% of the window: 170\.0K \(within 10% of that from 1[0-6]\d\.0K\)/);
+  // The explanatory band is the unclamped one; the bar's band sits below the cap and is never empty.
+  assert.match(app.$('compact-btn').title, /near-optimal band 184\.0K–351\.0K/);
+  const band = app.$('compact-band');
+  assert.equal(band.classList.contains('hidden'), false);
+  assert.ok(parseFloat(band.style.width) > 0);
+
+  // Raising the window limit lifts the cap: the plan is not frozen at the model's default.
+  const wide = await bootApp({ snapshot: small, storage: { 'agy-ctx-compact-at': 'auto', 'agy-ctx-limit': '1000000' } });
+  assert.match(wide.$('compact-btn').textContent, /^Auto · 243/);
+  assert.doesNotMatch(wide.$('compact-btn').title, /Capped/);
 
   const ready = await bootApp({ snapshot: autoSnap(250_000), storage: { 'agy-ctx-compact-at': 'auto' } });
   assert.equal(ready.$('compact-status').textContent, 'Compact ready');
@@ -1435,8 +1445,12 @@ test('a manual alert below the learned floor warns that it compacts too early', 
   const app = await bootApp({ snapshot: floorAt(60_000), storage: { 'agy-ctx-compact-at': '128000' } });
   assert.match(app.$('compact-btn').title, /^Below the learned floor \(~140\.0K\)/);
   assert.equal(app.$('compact-band').classList.contains('hidden'), true);
+  // Visible, not just a tooltip.
+  assert.equal(app.$('compact-status').textContent, 'Too early');
+  assert.equal(app.$('compact-status').classList.contains('hidden'), false);
   const above = await bootApp({ snapshot: floorAt(60_000), storage: { 'agy-ctx-compact-at': '150000' } });
   assert.equal(above.$('compact-btn').title, 'Set compact alert threshold');
+  assert.equal(above.$('compact-status').classList.contains('hidden'), true);
 });
 
 test('subagents that start heavy or run long are flagged', async () => {
@@ -1450,4 +1464,23 @@ test('subagents that start heavy or run long are flagged', async () => {
   assert.equal(row.querySelector('.waste-dot').dataset.reason, 'subagent-heavy');
   assert.match(row.querySelector('.waste-where').textContent, /starts at 180\.0K · long run$/);
   assert.match(row.title, /inherited a large context/);
+});
+
+test('Good window appears while idle as the cache goes cold, without a new transcript', async () => {
+  const app = await bootApp({ snapshot: autoSnap(200_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.equal(app.$('compact-status').classList.contains('hidden'), true);
+  app.hooks.state.snapshot.cache.lastTurnMs = Date.now() - 2 * 60 * 60_000;
+  app.tick();
+  assert.equal(app.$('compact-status').textContent, 'Good window');
+});
+
+test('variable LRU caches count as cold only when the TTL row says so', async () => {
+  const ttl = { regime: 'variable', source: 'learned', ttlMs: 10 * 60_000, sharpness: 2, sampleCount: 50 };
+  const at = (agoMs) => autoSnap(200_000, { lastTurnMs: Date.now() - agoMs, ttl });
+  // 12 minutes: ~41% warm, "expiring" in the TTL row, so not cold yet.
+  const expiring = await bootApp({ snapshot: at(12 * 60_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.equal(expiring.$('compact-status').classList.contains('hidden'), true);
+  // 20 minutes: ~20% warm → cold.
+  const cold = await bootApp({ snapshot: at(20 * 60_000), storage: { 'agy-ctx-compact-at': 'auto' } });
+  assert.equal(cold.$('compact-status').textContent, 'Good window');
 });

@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 12;
+const PARSER_VERSION = 13;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -418,24 +418,35 @@ export function buildCompactionLearning(turns = [], { model = '', repeatDistance
     const c = compIdx[j];
     const info = turns[c].compaction;
     const next = j + 1 < compIdx.length ? compIdx[j + 1] : Infinity;
+    // Measure before/after on the same model as D: in Orchestrator sessions the
+    // first turn after a checkpoint may belong to another model.
+    let prev = null;
+    for (const i of series) if (i < c) prev = i;
     const first = series.find((i) => i >= c && i < next);
+    const before = prev != null ? turns[prev].contextTokens : info.beforeTokens;
+    const after = first != null ? turns[first].contextTokens : info.afterTokens;
+    // A drop of under 40% is a smaller context, not a compaction worth learning from.
+    if (!(after < before * 0.6)) continue;
     let last = null;
     for (const i of series) if (i > (first ?? c) && i < next && i - c <= RECOVERY_WINDOW) last = i;
+    // Recovery is the growth above steady state over the window after the
+    // compaction; kept raw so a pooled D can price it when this session has none.
+    let recovery = null;
     let pRedisc = null;
-    if (D > 0 && first != null && last != null && last - first >= STEADY_WARMUP_TURNS) {
-      const span = last - first;
-      const excess = turns[last].contextTokens - turns[first].contextTokens - span * D;
-      pRedisc = Math.max(0, excess / D);
-      info.recoveryTurns = Math.round(pRedisc);
-      info.recoveryWindow = span;
+    if (first != null && last != null && last - first >= STEADY_WARMUP_TURNS) {
+      recovery = { span: last - first, growth: turns[last].contextTokens - turns[first].contextTokens };
+      if (D > 0) {
+        pRedisc = Math.max(0, (recovery.growth - recovery.span * D) / D);
+        info.recoveryTurns = Math.round(pRedisc);
+        info.recoveryWindow = recovery.span;
+      }
     }
-    // A drop of under 40% is a smaller context, not a compaction worth learning from.
-    if (!(info.afterTokens < info.beforeTokens * 0.6)) continue;
     compactions.push({
-      before: info.beforeTokens,
-      after: info.afterTokens,
+      before,
+      after,
       summary: info.summaryTokens ?? null,
       pRedisc,
+      recovery,
     });
   }
 
@@ -458,10 +469,21 @@ export function learnCompactionParams(learnings = []) {
   const growth = list.flatMap((l) => l.growthSamples || []);
   const afters = comps.map((c) => c.after).filter((v) => v > 0);
   const summaries = comps.map((c) => c.summary).filter((v) => v > 0);
-  const ps = comps.map((c) => c.pRedisc).filter(Number.isFinite);
+  const pooledD = growth.length >= 5 ? Math.max(50, median(growth)) : null;
+  // Sessions too short (or compacting too often) to measure their own steady
+  // growth still contribute recovery, priced at the pooled D.
+  const ps = comps
+    .map((c) =>
+      Number.isFinite(c.pRedisc)
+        ? c.pRedisc
+        : pooledD && c.recovery?.span > 0
+          ? Math.max(0, (c.recovery.growth - c.recovery.span * pooledD) / pooledD)
+          : null,
+    )
+    .filter(Number.isFinite);
 
   const S = afters.length ? median(afters) : PRIOR_PARAMS.S;
-  const D = growth.length >= 5 ? Math.max(50, median(growth)) : PRIOR_PARAMS.D;
+  const D = pooledD ?? PRIOR_PARAMS.D;
   const SUMM = summaries.length ? median(summaries) : PRIOR_PARAMS.SUMM;
   // Recovery cost is linear in P and long-tailed (most compactions are cheap,
   // a few are expensive), so the expected cost needs the mean, not the median.
@@ -510,10 +532,11 @@ function solveBand(params, from, to, level) {
 /**
  * Optimal compaction threshold for cycle-cost parameters: the closed-form
  * optimum, the floor where recovery eats the whole cycle, the band within 10%
- * of optimal, and a target nudged inside the band by the task profile and
- * clamped to 85% of the model's window.
+ * of optimal, and a target nudged inside the band by the task profile. Not
+ * clamped to any window: the UI clamps with `clampCompactionPlan` against the
+ * limit actually in use.
  */
-export function planCompaction(rawParams, { limit = 0, task = 'mixed', repeatDistances = null } = {}) {
+export function planCompaction(rawParams, { task = 'mixed', repeatDistances = null } = {}) {
   const num = (v, fallback, min) => (Number.isFinite(v) && v >= min ? v : fallback);
   const params = {
     ...rawParams,
@@ -537,22 +560,16 @@ export function planCompaction(rawParams, { limit = 0, task = 'mixed', repeatDis
   if (task === 'building' || task === 'understanding') target = optimum + 0.4 * (hi - optimum);
   else if (task === 'pr') target = optimum - 0.4 * (optimum - lo);
 
-  const cap = limit > 0 ? limit * MAX_TARGET_SHARE : Infinity;
-  const clamped = target > cap;
   const round = (v) => Math.round(v / 1000) * 1000;
   const out = {
-    target: round(Math.min(target, cap)),
+    target: round(target),
     optimum: round(optimum),
     floor: round(floor),
-    lo: round(Math.min(lo, cap)),
-    hi: round(Math.min(hi, cap)),
-    clamped,
-    floorAboveCap: floor > cap,
+    lo: round(lo),
+    hi: round(hi),
     task,
-    // Relative cost of compacting at the target vs. the optimum (null below the floor).
-    costRatio: Number.isFinite(cycleCost(Math.min(target, cap), params) / best)
-      ? Number((cycleCost(Math.min(target, cap), params) / best).toFixed(3))
-      : null,
+    // Relative cost of compacting at the target vs. the optimum.
+    costRatio: Number((cycleCost(target, params) / best).toFixed(3)),
     params: {
       S: params.S,
       D: params.D,
@@ -573,6 +590,45 @@ export function planCompaction(rawParams, { limit = 0, task = 'mixed', repeatDis
       medianDistance: Math.round(median(dists)),
       samples: dists.length,
     };
+  }
+  return out;
+}
+
+/**
+ * A plan fitted to the window in use: target and band clamped to 85% of
+ * `limit`. When the whole band lies above that cap, the cap is the cheapest
+ * reachable point and the band becomes the stretch below it costing within
+ * 10% of it. Mirrored in app.js and extension.cjs (keep in sync).
+ */
+export function clampCompactionPlan(plan, limit) {
+  if (!plan || !(plan.target > 0)) return null;
+  const cap = limit > 0 ? Math.round(limit * MAX_TARGET_SHARE) : Infinity;
+  const out = { ...plan, capped: plan.target > cap, floorAboveCap: plan.floor >= cap };
+  if (!out.capped) return { ...out, hi: Math.min(plan.hi, cap) };
+  out.target = cap;
+  out.hi = cap;
+  if (out.floorAboveCap) {
+    out.lo = cap;
+  } else if (plan.lo >= cap) {
+    const p = plan.params || {};
+    const cost = (T) => {
+      const n = (T - p.S) / p.D;
+      return n > p.P ? (n * ((p.S + T) / 2) + T + p.SUMM + p.P * p.S) / (n - p.P) : Infinity;
+    };
+    const level = cost(cap) * NEAR_OPTIMAL;
+    if (!Number.isFinite(level)) {
+      // No params, or the cap sits between the rounded floor and the true one.
+      out.lo = cap;
+    } else {
+      let a = plan.floor;
+      let b = cap;
+      for (let i = 0; i < 50; i++) {
+        const m = (a + b) / 2;
+        if (cost(m) > level) a = m;
+        else b = m;
+      }
+      out.lo = Math.round(b / 1000) * 1000;
+    }
   }
   return out;
 }
@@ -618,7 +674,8 @@ export function findSubagentLinks(steps = []) {
       role: truncateText(unquoteArg(args.Role), 48),
       type: unquoteArg(args.TypeName),
       model: unquoteArg(args.Model),
-      turn: turns + 1,
+      // The turn that called invoke_subagent (turns are numbered from 1).
+      turn: Math.max(1, turns),
       createdAt: s.created_at || null,
     });
   }
@@ -1440,7 +1497,7 @@ const ORCHESTRATOR_NAME = 'Orchestrator';
  * executor turns on cheaper models saved versus running them all on the
  * Orchestrator.
  */
-export function computeCostSummary(turns = [], { overrides = {}, plannerModelName = '' } = {}) {
+export function computeCostSummary(turns = [], { overrides = {}, plannerModelName = '', usedPlanExecute = false } = {}) {
   const byModel = new Map();
   let estimated = false;
   const rateFor = new Map();
@@ -1493,7 +1550,7 @@ export function computeCostSummary(turns = [], { overrides = {}, plannerModelNam
   let delegation = null;
   const orchName = byModel.has(ORCHESTRATOR_NAME)
     ? ORCHESTRATOR_NAME
-    : plannerModelName && byModel.has(plannerModelName) && byModel.size > 1
+    : usedPlanExecute && plannerModelName && byModel.has(plannerModelName) && byModel.size > 1
       ? plannerModelName
       : '';
   if (orchName) {
@@ -2224,7 +2281,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       const key = normalizeFilePath(pathOf(tc?.args));
       if (!key) return;
       const last = lastTouchCtx.get(key);
-      if (last != null && ctx >= last && repeatDistances.length < MAX_REPEAT_DISTANCES) repeatDistances.push(ctx - last);
+      if (last != null && ctx > last && repeatDistances.length < MAX_REPEAT_DISTANCES) repeatDistances.push(ctx - last);
       lastTouchCtx.set(key, ctx);
     };
     const compaction = compacted
@@ -2630,7 +2687,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       ? cacheModels[cacheModels.length - 1].survival
       : buildSurvivalSummary([], { excludedCompactions: compactionCount }));
 
-  const cost = computeCostSummary(turns, { plannerModelName });
+  const cost = computeCostSummary(turns, { plannerModelName, usedPlanExecute });
   const compactionLearning = buildCompactionLearning(turns, {
     model: cost.models[0]?.modelName || '',
     repeatDistances,
@@ -2638,7 +2695,6 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
   const taskProfile = classifyTaskMix(taskMix);
   const readAmplification = computeReadAmplification(turns);
   const compactionPlan = planCompaction(learnCompactionParams([compactionLearning]), {
-    limit: modelContextLimit,
     task: taskProfile.kind,
     repeatDistances,
   });
@@ -2896,7 +2952,7 @@ function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs) {
   const { profileForKey, survivalForKey, compactionParams } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot);
   const ownPlan = publicSnap.compactionPlan || {};
   const compactionPlan = {
-    ...planCompaction(compactionParams, { limit: publicSnap.modelContextLimit, task: ownPlan.taskProfile?.kind || 'mixed' }),
+    ...planCompaction(compactionParams, { task: ownPlan.taskProfile?.kind || 'mixed' }),
     taskProfile: ownPlan.taskProfile,
     readAmplification: ownPlan.readAmplification ?? null,
   };
@@ -2996,7 +3052,7 @@ export function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {
       items.push({ ...base, found: false, modelName: '', turns: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheRate: 0, peakContext: 0, cost: 0 });
       continue;
     }
-    const cost = computeCostSummary(sm.turns, { overrides: pricing, plannerModelName: sm.plannerModelName });
+    const cost = computeCostSummary(sm.turns, { overrides: pricing, plannerModelName: sm.plannerModelName, usedPlanExecute: Boolean(sm.executorModelName) });
     items.push({
       ...base,
       found: true,
@@ -3095,7 +3151,7 @@ export function readContextSnapshot(conversationId, { etag = '', appDataDirs, pr
     etag: nextEtag,
     ...rest,
     cost: Object.keys(prices).length
-      ? computeCostSummary(rest.turns, { overrides: prices, plannerModelName: rest.plannerModelName })
+      ? computeCostSummary(rest.turns, { overrides: prices, plannerModelName: rest.plannerModelName, usedPlanExecute: Boolean(rest.executorModelName) })
       : rest.cost,
     subagents,
   };

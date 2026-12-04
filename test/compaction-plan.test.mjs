@@ -5,6 +5,7 @@ import {
   buildCompactionLearning,
   classifyTaskMix,
   computeReadAmplification,
+  clampCompactionPlan,
   cycleCost,
   learnCompactionParams,
   planCompaction,
@@ -12,7 +13,10 @@ import {
 
 // Optimal compaction threshold: cycle-cost model, learning, task profile.
 
-const PAPER = { S: 30_000, D: 2_000, SUMM: 3_000, P: 58 }; // the paper's worked example
+// Round numbers that reproduce the paper's published floor / optimum / band.
+const PAPER = { S: 30_000, D: 2_000, SUMM: 3_000, P: 58 };
+// LangWatch's measured constants.
+const LANGWATCH = { S: 65_588, D: 1_470, SUMM: 4_382, P: 55 };
 
 function gridOptimum(params, from, to, step = 500) {
   let best = { T: null, cost: Infinity };
@@ -57,16 +61,47 @@ test('task profile leans the target inside the band', () => {
   assert.ok(building.costRatio > 1 && building.costRatio < 1.1);
 });
 
-test('target is clamped to 85% of the window and never yields a non-finite ratio', () => {
-  const capped = planCompaction(PAPER, { limit: 200_000 });
-  assert.equal(capped.target, 170_000);
-  assert.ok(capped.clamped);
-  assert.ok(capped.hi <= 170_000);
-  const tiny = planCompaction(PAPER, { limit: 100_000 });
+test('LangWatch\'s measured constants give their published T* ≈ 314K, band 239–453K, floor 146K', () => {
+  const plan = planCompaction(LANGWATCH);
+  assert.ok(Math.abs(plan.optimum - 314_000) <= 2_000, String(plan.optimum));
+  assert.ok(Math.abs(plan.lo - 239_000) <= 3_000, String(plan.lo));
+  assert.ok(Math.abs(plan.hi - 453_000) <= 4_000, String(plan.hi));
+  assert.equal(plan.floor, 146_000);
+});
+
+test('planCompaction is window-agnostic; clampCompactionPlan fits it to the limit in use', () => {
+  const plan = planCompaction(PAPER);
+  assert.equal(plan.target, 313_000, 'no window baked in');
+  // Generous window: unchanged except the cap on hi.
+  const wide = clampCompactionPlan(plan, 1_000_000);
+  assert.deepEqual([wide.target, wide.lo, wide.hi, wide.capped], [313_000, 237_000, 452_000, false]);
+  // Cap inside the band: target and hi clamp, lo stays.
+  const mid = clampCompactionPlan(plan, 360_000);
+  assert.deepEqual([mid.target, mid.lo, mid.hi, mid.capped], [306_000, 237_000, 306_000, true]);
+  // Whole band above the cap: a real band below the cap, never lo === hi.
+  const small = clampCompactionPlan(plan, 200_000);
+  assert.equal(small.target, 170_000);
+  assert.ok(small.lo > plan.floor && small.lo < 170_000, String(small.lo));
+  const ratio = cycleCost(small.lo, PAPER) / cycleCost(170_000, PAPER);
+  assert.ok(Math.abs(ratio - 1.1) < 0.02, String(ratio));
+  // Cap below the floor: flagged, no band.
+  const tiny = clampCompactionPlan(plan, 150_000);
   assert.ok(tiny.floorAboveCap);
-  assert.equal(tiny.costRatio, null);
+  assert.equal(tiny.lo, tiny.hi);
   const junk = planCompaction({ S: NaN, D: 0, SUMM: -1, P: undefined });
   assert.equal(junk.optimum, planCompaction({ S: 30_000, D: 1_500, SUMM: 3_000, P: 55 }).optimum); // priors
+  assert.equal(clampCompactionPlan(null, 200_000), null);
+});
+
+test('clampCompactionPlan keeps lo at the cap when the cost there is not finite', () => {
+  // No params to price the cap with.
+  const bare = { target: 243_000, optimum: 243_000, lo: 184_000, hi: 351_000, floor: 113_000 };
+  assert.equal(clampCompactionPlan(bare, 200_000).lo, 170_000);
+  // True floor 112.28K rounds down to 112K; a 112.2K cap sits between them.
+  const plan = planCompaction({ S: 30_000, D: 1_496, SUMM: 3_000, P: 55 });
+  assert.equal(plan.floor, 112_000);
+  const c = clampCompactionPlan(plan, 132_000);
+  assert.deepEqual([c.target, c.lo, c.hi, c.floorAboveCap], [112_200, 112_200, 112_200, false]);
 });
 
 test('repeat-distance coverage reports how many re-references fit under the target', () => {
@@ -128,10 +163,35 @@ test('buildCompactionLearning measures steady growth and recovery turns', () => 
   assert.equal(turns[60].compaction.recoveryTurns, Math.round(c.pRedisc));
 });
 
-test('buildCompactionLearning ignores small drops that are not real compactions', () => {
+test('buildCompactionLearning ignores small drops and leaves them unannotated', () => {
   const turns = series(80);
   turns[40] = { ...turns[40], compacted: true, compaction: { beforeTokens: 182_000, afterTokens: 180_000 } };
   assert.equal(buildCompactionLearning(turns).compactions.length, 0);
+  assert.equal(turns[40].compaction.recoveryTurns, undefined);
+});
+
+test('short sessions keep their recovery and are priced at the pooled growth rate', () => {
+  // Compacts at turn 12: too early for this session to measure its own D.
+  const short = buildCompactionLearning(series(40, { start: 100_000, compactAt: 12, recoveryExtra: 2_000 }));
+  assert.equal(short.D, null);
+  const [c] = short.compactions;
+  assert.equal(c.pRedisc, null);
+  assert.ok(c.recovery.span >= 10);
+  const long = buildCompactionLearning(series(120));
+  const pooled = learnCompactionParams([short, long]);
+  assert.equal(pooled.D, 1_000);
+  assert.equal(pooled.measuredCompactions, 1);
+  assert.ok(pooled.measuredP >= 26 && pooled.measuredP <= 32, String(pooled.measuredP));
+});
+
+test('compaction before/after are read on the model D is learned for', () => {
+  const turns = series(120, { compactAt: 60, recoveryExtra: 2_000 }).map((t) => ({ ...t, modelName: 'Orchestrator' }));
+  // The first turn after the checkpoint belongs to a small executor context.
+  turns[60] = { ...turns[60], modelName: 'Executor', contextTokens: 5_000, compaction: { ...turns[60].compaction, afterTokens: 5_000 } };
+  turns.splice(61, 0, { contextTokens: 22_000, outputTokens: 500, modelName: 'Orchestrator' });
+  const learning = buildCompactionLearning(turns, { model: 'Orchestrator' });
+  assert.equal(learning.compactions[0].after, 22_000);
+  assert.ok(learning.compactions[0].before > 70_000);
 });
 
 test('classifyTaskMix labels runs from their tool mix', () => {

@@ -252,6 +252,14 @@ test('computeCostSummary prices turns, cache savings, drops and the Orchestrator
 
   const single = computeCostSummary([turns[1]]);
   assert.equal(single.delegation, null);
+
+  // A manual model switch is not delegation, even with a planner model named.
+  const switched = [
+    t('gemini-4-neon-high', 'Gemini 4 Neon', 1_000_000, 0, 0),
+    t('gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0),
+  ];
+  assert.equal(computeCostSummary(switched, { plannerModelName: 'Gemini 4 Neon' }).delegation, null);
+  assert.equal(computeCostSummary(switched, { plannerModelName: 'Gemini 4 Neon', usedPlanExecute: true }).delegation.orchestrator, 'Gemini 4 Neon');
   assert.equal(single.estimated, true);
 });
 
@@ -298,7 +306,7 @@ test('findSubagentLinks pairs invoke_subagent calls with the child conversation 
     planner(5, 10, 11_000),
   ];
   assert.deepEqual(findSubagentLinks(steps), [
-    { id: CHILD, role: 'Previewer', type: 'browser', model: 'flash', turn: 2, createdAt: null },
+    { id: CHILD, role: 'Previewer', type: 'browser', model: 'flash', turn: 1, createdAt: null },
   ]);
 });
 
@@ -349,8 +357,8 @@ test('readContextSnapshot rolls up linked subagent transcripts and refreshes whe
     assert.deepEqual(
       sub.items.map((it) => [it.role, it.type, it.found, it.modelName, it.turns, it.turn]),
       [
-        ['Checker', 'browser', true, 'Gemini 3.8 Flash', 2, 2],
-        ['Lost', 'research', false, '', 0, 2],
+        ['Checker', 'browser', true, 'Gemini 3.8 Flash', 2, 1],
+        ['Lost', 'research', false, '', 0, 1],
       ],
     );
     // The parent's own context is untouched by its children.

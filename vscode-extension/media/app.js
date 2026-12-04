@@ -253,18 +253,44 @@
     return resolveAutoLimit(snap);
   }
 
-  /** The learned compaction plan, clamped to the window in use (null when there is none). */
+  /**
+   * The learned compaction plan fitted to the window in use (null when there
+   * is none). Mirrors clampCompactionPlan in parser.mjs: target and band are
+   * clamped to 85% of `limit`; when the whole band lies above the cap, the band
+   * becomes the stretch below the cap costing within 10% of it.
+   */
   function compactionPlanFor(snap, limit) {
     const plan = snap?.compactionPlan;
     if (!plan || !(plan.target > 0)) return null;
     const cap = limit > 0 ? Math.round(limit * 0.85) : Infinity;
-    return {
-      ...plan,
-      target: Math.min(plan.target, cap),
-      lo: Math.min(plan.lo, cap),
-      hi: Math.min(plan.hi, cap),
-      capped: plan.clamped || plan.target > cap,
-    };
+    const out = { ...plan, capped: plan.target > cap, floorAboveCap: plan.floor >= cap };
+    if (!out.capped) return { ...out, hi: Math.min(plan.hi, cap) };
+    out.target = cap;
+    out.hi = cap;
+    if (out.floorAboveCap) {
+      out.lo = cap;
+    } else if (plan.lo >= cap) {
+      const p = plan.params || {};
+      const cost = (T) => {
+        const n = (T - p.S) / p.D;
+        return n > p.P ? (n * ((p.S + T) / 2) + T + p.SUMM + p.P * p.S) / (n - p.P) : Infinity;
+      };
+      const level = cost(cap) * 1.1;
+      if (!Number.isFinite(level)) {
+        // No params, or the cap sits between the rounded floor and the true one.
+        out.lo = cap;
+      } else {
+        let a = plan.floor;
+        let b = cap;
+        for (let i = 0; i < 50; i++) {
+          const m = (a + b) / 2;
+          if (cost(m) > level) a = m;
+          else b = m;
+        }
+        out.lo = Math.round(b / 1000) * 1000;
+      }
+    }
+    return out;
   }
 
   const TASK_NOTES = {
@@ -274,11 +300,11 @@
   };
 
   /** Why the Auto alert sits where it does, from the user's own numbers. */
-  function compactionPlanText(plan) {
+  function compactionPlanText(plan, raw = state.snapshot?.compactionPlan || plan) {
     if (!plan) return '';
     const p = plan.params || {};
     const lines = [
-      `Optimal ~${fmtTok(plan.optimum)} · near-optimal band ${fmtTok(plan.lo)}–${fmtTok(plan.hi)} · floor ${fmtTok(plan.floor)}`,
+      `Optimal ~${fmtTok(raw.optimum)} · near-optimal band ${fmtTok(raw.lo)}–${fmtTok(raw.hi)} · floor ${fmtTok(raw.floor)}`,
     ];
     const basis =
       p.source === 'prior'
@@ -288,9 +314,13 @@
       `${basis} (base ${fmtTok(p.S)}, +${fmtTok(p.D)}/turn, summary ${fmtTok(p.SUMM)}, ~${Math.round(p.P)}-turn recovery${p.measuredP != null ? `, ${Math.round(p.measuredP)} measured` : ''})`,
     );
     if (plan.taskProfile && TASK_NOTES[plan.task]) {
-      lines.push(`Task: ${plan.taskProfile.label} → ${fmtTok(plan.target)} (${TASK_NOTES[plan.task]})`);
+      lines.push(`Task: ${plan.taskProfile.label} → ${fmtTok(raw.target)} (${TASK_NOTES[plan.task]})`);
     }
-    if (plan.capped) lines.push(`Capped at 85% of the window: ${fmtTok(plan.target)}`);
+    if (plan.floorAboveCap) {
+      lines.push(`This window is too small: 85% of it (${fmtTok(plan.target)}) is below the floor, so every compaction costs more than it saves`);
+    } else if (plan.capped) {
+      lines.push(`Capped at 85% of the window: ${fmtTok(plan.target)} (within 10% of that from ${fmtTok(plan.lo)})`);
+    }
     if (plan.coverage) {
       lines.push(`Keeps ${Math.round(plan.coverage.atTarget * 100)}% of repeat file touches in reach (median gap ${fmtTok(plan.coverage.medianDistance)})`);
     }
@@ -386,10 +416,8 @@
   function goodWindowReasons(snap, ctx) {
     const reasons = [];
     const cache = snap?.cache || {};
-    const lastMs = Number(cache.lastTurnMs || 0);
-    const manualMs = state.ttlSetting !== 'auto' ? Number(state.ttlSetting) : 0;
-    const ttlMs = manualMs || cache.ttl?.ttlMs || DEFAULT_TTL_MS;
-    if (lastMs > 0 && Date.now() - lastMs > ttlMs) reasons.push('cache is already cold');
+    const ttlState = formatTTLState({ lastTurnMs: cache.lastTurnMs, ttlProfile: cache.ttl });
+    if (Number(cache.lastTurnMs) > 0 && ttlState.dotClass.includes('cold')) reasons.push('cache is already cold');
     const dead = Number(snap?.deadWeight?.totalTokens) || 0;
     if (ctx > 0 && dead / ctx >= 0.15) reasons.push(`~${fmtTok(dead)} of it is reclaimable`);
     return reasons;
@@ -423,7 +451,6 @@
         const width = Math.max(0, Math.min(100, (plan.hi / limit) * 100) - left);
         band.style.left = `${left.toFixed(2)}%`;
         band.style.width = `${width.toFixed(2)}%`;
-        band.title = `Near-optimal compaction band ${fmtTok(plan.lo)}–${fmtTok(plan.hi)}`;
         band.classList.remove('hidden');
       } else {
         band.classList.add('hidden');
@@ -448,6 +475,11 @@
     } else if (reasons.length) {
       statusEl.textContent = 'Good window';
       statusEl.title = `Inside the near-optimal band and ${reasons.join(' and ')}: compacting now costs little`;
+      statusEl.classList.remove('hidden', 'reached');
+      statusEl.classList.add('window');
+    } else if (!auto && plan && target < plan.floor) {
+      statusEl.textContent = 'Too early';
+      statusEl.title = `This alert is below the learned floor (~${fmtTok(plan.floor)}): compacting this early costs more than it saves. Auto suggests ~${fmtTok(plan.target)}`;
       statusEl.classList.remove('hidden', 'reached');
       statusEl.classList.add('window');
     } else {
@@ -3324,9 +3356,17 @@
     curveChart.addEventListener('pointerleave', clearCurveHover);
   }
 
+  /** Time-dependent compact status (Good window turns on as the cache goes cold while idle). */
+  function refreshCompactStatus() {
+    const snap = state.snapshot;
+    if (state.compactSetting !== 'auto' || !snap?.hasData) return;
+    renderCompactControl(snap.currentContext || 0, resolveLimit(snap), snap);
+  }
+
   setInterval(() => {
     if (!document.hidden && state.snapshot?.hasData) {
       renderCacheTTL(state.snapshot);
+      refreshCompactStatus();
       if (state.tab === 'cache') {
         renderCurveNowMarker(state.snapshot);
         if (state.curveHoverBinIdx == null && !state.curveHoverDot) {
@@ -3339,6 +3379,7 @@
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       renderCacheTTL(state.snapshot);
+      refreshCompactStatus();
       if (state.tab === 'cache' && state.snapshot?.hasData) {
         renderCurveNowMarker(state.snapshot);
       }

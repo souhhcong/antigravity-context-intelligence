@@ -167,15 +167,48 @@ function resolveLimit(snap, limitSetting) {
   return resolveAutoLimit(snap);
 }
 
+/**
+ * The learned compaction plan fitted to the window in use. Mirrors
+ * clampCompactionPlan in parser.mjs (keep in sync).
+ */
+function clampCompactionPlan(plan, limit) {
+  if (!plan || !(plan.target > 0)) return null;
+  const cap = limit > 0 ? Math.round(limit * 0.85) : Infinity;
+  const out = { ...plan, capped: plan.target > cap, floorAboveCap: plan.floor >= cap };
+  if (!out.capped) return { ...out, hi: Math.min(plan.hi, cap) };
+  out.target = cap;
+  out.hi = cap;
+  if (out.floorAboveCap) {
+    out.lo = cap;
+  } else if (plan.lo >= cap) {
+    const p = plan.params || {};
+    const cost = (T) => {
+      const n = (T - p.S) / p.D;
+      return n > p.P ? (n * ((p.S + T) / 2) + T + p.SUMM + p.P * p.S) / (n - p.P) : Infinity;
+    };
+    const level = cost(cap) * 1.1;
+    if (!Number.isFinite(level)) {
+      // No params, or the cap sits between the rounded floor and the true one.
+      out.lo = cap;
+    } else {
+      let a = plan.floor;
+      let b = cap;
+      for (let i = 0; i < 50; i++) {
+        const m = (a + b) / 2;
+        if (cost(m) > level) a = m;
+        else b = m;
+      }
+      out.lo = Math.round(b / 1000) * 1000;
+    }
+  }
+  return out;
+}
+
 /** The panel's compact alert threshold in tokens, or null when off. */
 function resolveCompactTarget(compactSetting, limit, snap = null) {
   const s = String(compactSetting || 'off');
   if (s === 'off') return null;
-  if (s === 'auto') {
-    const target = snap?.compactionPlan?.target;
-    if (!(target > 0)) return null;
-    return limit > 0 ? Math.min(target, Math.round(limit * 0.85)) : target;
-  }
+  if (s === 'auto') return clampCompactionPlan(snap?.compactionPlan, limit)?.target ?? null;
   if (s.startsWith('pct:')) {
     const pct = Number(s.slice(4));
     return Number.isFinite(pct) && pct > 0 && limit > 0 ? Math.round((limit * pct) / 100) : null;
@@ -228,7 +261,7 @@ function buildStatusBarView(
   if (warning) ctxLine = `$(warning) ${ctxLine}`;
   lines.push(ctxLine);
   if (compactTarget != null) {
-    const plan = uiSettings[UI_SETTING_KEYS.compactAt] === 'auto' ? snap.compactionPlan : null;
+    const plan = uiSettings[UI_SETTING_KEYS.compactAt] === 'auto' ? clampCompactionPlan(snap.compactionPlan, limit) : null;
     const band = plan && plan.hi > plan.lo ? ` (Auto · band ${fmtTok(plan.lo)}–${fmtTok(plan.hi)})` : '';
     lines.push(`Compact alert: ${fmtTok(compactTarget)}${band}${compactReached ? ' — **reached**' : ''}`);
   }
@@ -694,6 +727,7 @@ function deactivate() {
 }
 
 module.exports = {
+  clampCompactionPlan,
   activate,
   deactivate,
   // Pure helpers, exported for tests.
