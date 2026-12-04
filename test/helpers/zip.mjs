@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, inflateRawSync } from 'node:zlib';
@@ -63,9 +64,11 @@ export function readZip(buf) {
 
 /** Build the real .vsix with the packaging script and return its path and package.json. */
 export function buildVsix() {
-  execFileSync(process.execPath, [join(extDir, 'scripts', 'package-vsix.mjs')], { stdio: 'pipe' });
+  const outDir = mkdtempSync(join(tmpdir(), 'agy-vsix-'));
+  process.once('exit', () => rmSync(outDir, { recursive: true, force: true }));
+  execFileSync(process.execPath, [join(extDir, 'scripts', 'package-vsix.mjs'), '--out-dir', outDir], { stdio: 'pipe' });
   const pkg = JSON.parse(readFileSync(join(extDir, 'package.json'), 'utf8'));
-  return { pkg, vsixPath: join(extDir, `${pkg.name}-${pkg.version}.vsix`) };
+  return { pkg, vsixPath: join(outDir, `${pkg.name}-${pkg.version}.vsix`) };
 }
 
 /** Unpack a .vsix the way VS Code installs it: the `extension/` folder becomes the install dir. */

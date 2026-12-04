@@ -51,6 +51,145 @@ function formatBytes(bytes) {
   return `${bytes} B`;
 }
 
+const DEFAULT_TTL_MS = 300_000;
+const DEFAULT_WARN_AT_PERCENT = 85;
+
+function fmtDurationShort(ms) {
+  const totalSec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  if (totalSec < 3600) {
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  }
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.round((totalSec % 3600) / 60);
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
+
+function fmtClock(ms) {
+  const totalSec = Math.max(0, Math.ceil((Number(ms) || 0) / 1000));
+  if (totalSec >= 3600) {
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  return `${Math.floor(totalSec / 60)}:${String(totalSec % 60).padStart(2, '0')}`;
+}
+
+/** Describe the learned (or default) cache TTL profile in a few words. */
+function describeTtl(ttl) {
+  const n = Number(ttl?.sampleCount) || 0;
+  const gaps = `${n} gap${n === 1 ? '' : 's'}`;
+  if (!ttl || ttl.source === 'prior') return `default ~5m (learning, ${gaps})`;
+  if (ttl.source === 'lower-bound') return `≥ ${fmtDurationShort(ttl.longestWarmMs)} (no cold miss yet)`;
+  if (ttl.regime === 'variable') return `LRU ~${fmtDurationShort(ttl.ttlMs)} (${gaps})`;
+  return `~${fmtDurationShort(ttl.ttlMs)} learned (${gaps})`;
+}
+
+/**
+ * Live cache warmth for the active model, mirroring the webview: a countdown
+ * for fixed TTLs, a warm probability for variable (LRU-like) caches.
+ */
+function cacheWarmth(snap, nowMs = Date.now()) {
+  const cache = snap?.cache || {};
+  if (cache.compacted) return { state: 'reset', short: '', label: 'reset after compact' };
+  const last = Number(cache.lastTurnMs) || 0;
+  if (!last) return null;
+  const ttl = cache.ttl || {};
+  const ttlMs = Math.max(1, Number(ttl.ttlMs) || DEFAULT_TTL_MS);
+  const elapsedMs = Math.max(0, nowMs - last);
+  if (ttl.regime === 'variable') {
+    const k = Math.max(0.5, Number(ttl.sharpness) || 2);
+    const pct = Math.round(100 / (1 + Math.pow(elapsedMs / ttlMs, k)));
+    if (pct >= 35) {
+      return { state: pct >= 70 ? 'warm' : 'expiring', short: `~${pct}%`, label: `~${pct}% likely warm` };
+    }
+    return { state: 'cold', short: 'cold', label: `likely cold · ${fmtDurationShort(elapsedMs)} idle` };
+  }
+  const remMs = ttlMs - elapsedMs;
+  if (remMs > 0) {
+    const warnMs = Math.min(60_000, ttlMs * 0.2);
+    return {
+      state: remMs > warnMs ? 'warm' : 'expiring',
+      short: fmtClock(remMs),
+      label: `warm · ~${fmtClock(remMs)} left`,
+    };
+  }
+  return { state: 'cold', short: 'cold', label: `cold · ${fmtDurationShort(elapsedMs)} idle` };
+}
+
+/** Turns until the window is full at the recent growth rate, or null when that would be noise. */
+function turnsUntilFull(snap, limit) {
+  const g = snap?.growth;
+  if (!g || snap.compactedPending) return null;
+  if ((g.turnsSinceCompact || 0) < 3 || (g.sampleTurns || 0) < 2 || !(g.perTurn > 0)) return null;
+  const ctx = snap.currentContext || 0;
+  if (!(limit > ctx)) return null;
+  const turns = Math.ceil((limit - ctx) / g.perTurn);
+  return turns > 200 ? null : turns;
+}
+
+const CACHE_ICONS = { warm: '$(database)', expiring: '$(watch)', cold: '$(database)' };
+
+/**
+ * Everything the status bar shows for a snapshot, as plain data: `text`,
+ * `tooltip` (Markdown), and `warning` (true when context is at or above
+ * `warnAtPercent`, or about three turns from full at the current rate).
+ */
+function buildStatusBarView(snap, { title = '', pinned = false, nowMs = Date.now(), config = {} } = {}) {
+  const warnAtPercent = Number.isFinite(config.warnAtPercent) ? config.warnAtPercent : DEFAULT_WARN_AT_PERCENT;
+  const warnings = config.statusBarWarnings !== false;
+  if (!snap || !snap.hasData) {
+    return { text: '$(pulse) Context', tooltip: null, warning: false };
+  }
+  const limit = resolveAutoLimit(snap);
+  const ctx = snap.currentContext || 0;
+  const pct = limit > 0 ? Math.round((ctx / limit) * 100) : 0;
+  const cache = snap.cache || {};
+  const cachePct = Math.round((cache.cacheRate || 0) * 100);
+  const warmth = cacheWarmth(snap, nowMs);
+  const turnsLeft = turnsUntilFull(snap, limit);
+  const warning = warnings && (pct >= warnAtPercent || (turnsLeft != null && turnsLeft <= 3));
+
+  let text = `${warning ? '$(warning)' : '$(pulse)'} ${pct}% · ${fmtTok(ctx)}/${fmtLimit(limit)}`;
+  if (config.showCacheIndicator && warmth && warmth.short) {
+    text += ` · ${CACHE_ICONS[warmth.state]} ${warmth.short}`;
+  }
+
+  const lines = [`**Antigravity Context & Cache Monitor**${pinned ? ' *(pinned)*' : ''}`];
+  if (title) lines.push(`Session: \`${title.replace(/`/g, '')}\``);
+  if (snap.modelName) lines.push(`Model: ${snap.modelName}`);
+  let ctxLine = `Context: **${fmtTok(ctx)} / ${fmtLimit(limit)}** (${pct}%)`;
+  if (turnsLeft != null) ctxLine += ` · ~${turnsLeft} turn${turnsLeft === 1 ? '' : 's'} to full at +${fmtTok(snap.growth.perTurn)}/turn`;
+  if (warning) ctxLine = `$(warning) ${ctxLine}`;
+  lines.push(ctxLine);
+  lines.push(`Cache: **${cachePct}%** · Turns: **${snap.turnCount || 0}**`);
+  const ttlParts = [describeTtl(cache.ttl)];
+  if (warmth) ttlParts.push(warmth.label);
+  lines.push(`Cache TTL: ${ttlParts.join(' · ')}`);
+
+  const busts = cache.busts || {};
+  const drops = (busts.ttlExpired || 0) + (busts.prefixMutated || 0);
+  if (drops > 0) {
+    let dropLine = `Cache drops: **${drops}×**`;
+    if (busts.wastedTokens > 0) dropLine += ` · ${fmtTok(busts.wastedTokens)} re-prefilled`;
+    const turns = Array.isArray(snap.turns) ? snap.turns : [];
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const t = turns[i];
+      if (t.cacheEvent === 'ttl_expired' || t.cacheEvent === 'prefix_mutated') {
+        const why = t.cacheEvent === 'ttl_expired' ? 'TTL expired' : 'prefix changed';
+        const gap = t.gapMs != null ? ` after ${fmtDurationShort(t.gapMs)}` : '';
+        dropLine += ` · last: turn ${t.turn}, ${why}${gap}`;
+        break;
+      }
+    }
+    lines.push(dropLine);
+  }
+  lines.push('*Click to open Context Monitor*');
+  return { text, tooltip: lines.join('\n\n'), warning };
+}
+
 function buildBridgeScript() {
   return `(() => {
     const vscode = acquireVsCodeApi();
@@ -176,8 +315,14 @@ function activate(context) {
     const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
     const showStatusBar = cfg.get('showStatusBar', true);
     const pollIntervalMs = Math.max(500, Math.min(30000, Number(cfg.get('pollIntervalMs', DEFAULT_POLL_MS)) || DEFAULT_POLL_MS));
-    return { showStatusBar, pollIntervalMs };
+    const showCacheIndicator = cfg.get('showCacheIndicator', false) === true;
+    const statusBarWarnings = cfg.get('statusBarWarnings', true) !== false;
+    const rawWarn = Number(cfg.get('warnAtPercent', DEFAULT_WARN_AT_PERCENT));
+    const warnAtPercent = Number.isFinite(rawWarn) ? Math.max(50, Math.min(100, rawWarn)) : DEFAULT_WARN_AT_PERCENT;
+    return { showStatusBar, pollIntervalMs, showCacheIndicator, statusBarWarnings, warnAtPercent };
   }
+
+  const themeColor = (id) => (typeof vscode.ThemeColor === 'function' ? new vscode.ThemeColor(id) : undefined);
 
   function resolveActiveSession(parser) {
     if (pinnedConvId) {
@@ -193,31 +338,22 @@ function activate(context) {
   }
 
   function applyStatusBar(snap, sessionTitle = '') {
-    const { showStatusBar } = getConfig();
-    if (!showStatusBar) {
+    const config = getConfig();
+    if (!config.showStatusBar) {
       statusBarItem.hide();
       return;
     }
-    if (!snap || !snap.hasData) {
-      statusBarItem.text = '$(pulse) Context';
+    const view = buildStatusBarView(snap, { title: sessionTitle, pinned: Boolean(pinnedConvId), config });
+    statusBarItem.text = view.text;
+    if (view.tooltip == null) {
       statusBarItem.tooltip = 'Waiting for Antigravity session data — click to open';
-      statusBarItem.show();
-      return;
+    } else {
+      const md = new vscode.MarkdownString();
+      md.supportThemeIcons = true;
+      md.appendMarkdown(view.tooltip);
+      statusBarItem.tooltip = md;
     }
-    const limit = resolveAutoLimit(snap);
-    const ctx = snap.currentContext || 0;
-    const pct = limit > 0 ? Math.round((ctx / limit) * 100) : 0;
-    const cachePct = Math.round((snap.cache?.cacheRate || 0) * 100);
-    statusBarItem.text = `$(pulse) ${pct}% · ${fmtTok(ctx)}/${fmtLimit(limit)}`;
-
-    const md = new vscode.MarkdownString();
-    md.appendMarkdown(`**Antigravity Context & Cache Monitor**${pinnedConvId ? ' *(pinned)*' : ''}\n\n`);
-    if (sessionTitle) md.appendMarkdown(`Session: \`${sessionTitle.replace(/`/g, '')}\`\n\n`);
-    if (snap.modelName) md.appendMarkdown(`Model: ${snap.modelName}\n\n`);
-    md.appendMarkdown(`Context: **${fmtTok(ctx)} / ${fmtLimit(limit)}** (${pct}%)\n\n`);
-    md.appendMarkdown(`Cache: **${cachePct}%** · Turns: **${snap.turnCount || 0}**\n\n`);
-    md.appendMarkdown('*Click to open Context Monitor*');
-    statusBarItem.tooltip = md;
+    statusBarItem.backgroundColor = view.warning ? themeColor('statusBarItem.warningBackground') : undefined;
     statusBarItem.show();
   }
 
@@ -390,4 +526,11 @@ function deactivate() {
   }
 }
 
-module.exports = { activate, deactivate };
+module.exports = {
+  activate,
+  deactivate,
+  // Pure helpers, exported for tests.
+  buildStatusBarView,
+  cacheWarmth,
+  describeTtl,
+};

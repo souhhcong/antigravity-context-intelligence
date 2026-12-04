@@ -10,7 +10,11 @@ const repoDir = dirname(extDir);
 
 const pkg = JSON.parse(readFileSync(join(extDir, 'package.json'), 'utf-8'));
 const vsixName = `${pkg.name}-${pkg.version}.vsix`;
-const outPath = join(extDir, vsixName);
+// `--out-dir <dir>` writes the package elsewhere (tests use a temp dir so
+// they never leave a .vsix in the working tree).
+const outDirArg = process.argv.indexOf('--out-dir');
+const outDir = outDirArg >= 0 && process.argv[outDirArg + 1] ? process.argv[outDirArg + 1] : extDir;
+const outPath = join(outDir, vsixName);
 
 function escXml(str) {
   return String(str || '')

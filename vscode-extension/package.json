@@ -100,6 +100,23 @@
           "minimum": 500,
           "maximum": 30000,
           "description": "Polling interval in milliseconds for reading local Antigravity transcript updates."
+        },
+        "antigravityContextMonitor.showCacheIndicator": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also show the prompt cache countdown (or, for variable caches, the chance it is still warm) next to context usage in the status bar."
+        },
+        "antigravityContextMonitor.statusBarWarnings": {
+          "type": "boolean",
+          "default": true,
+          "description": "Highlight the status bar item when context usage reaches the warning threshold or is about three turns from full at the current growth rate."
+        },
+        "antigravityContextMonitor.warnAtPercent": {
+          "type": "number",
+          "default": 85,
+          "minimum": 50,
+          "maximum": 100,
+          "description": "Context usage percentage at which the status bar item is highlighted (when status bar warnings are on)."
         }
       }
     }
