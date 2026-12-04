@@ -57,6 +57,7 @@
   ];
 
   const state = {
+    wasteOpen: false,
     convId: '',
     resolvedConvId: '',
     etag: '',
@@ -434,13 +435,84 @@
     };
   }
 
+  function fmtTurnList(turns, max = 3) {
+    const list = (Array.isArray(turns) ? turns : []).map((n) => `T${n}`);
+    return list.length > max ? `${list.slice(0, max).join(', ')} +${list.length - max}` : list.join(', ');
+  }
+
+  /** Where a superseded read sits: "Read T4, T6 · edited T9" / "Read T3 · re-read T8". */
+  function wasteWhereText(item) {
+    const read = item.turns?.length ? `Read ${fmtTurnList(item.turns)}` : 'Read earlier';
+    const verb = item.reason === 'stale' ? 'edited' : 're-read';
+    const when = item.supersededTurn != null ? `T${item.supersededTurn}` : 'just now';
+    return `${read} · ${verb} ${when}`;
+  }
+
   function renderWasteHint(snap) {
     const el = $('waste-hint');
-    if (!el) return;
+    const listEl = $('waste-list');
+    if (!el || !listEl) return;
     const hint = snap && !snap.compactedPending ? wasteHintText(snap.deadWeight) : null;
-    el.textContent = hint ? hint.text : '';
-    el.title = hint ? hint.title : '';
+    el.querySelector('.waste-text').textContent = hint ? hint.text : '';
+    el.title = hint ? `${hint.title}. Click for details` : '';
     el.classList.toggle('hidden', !hint);
+    const open = Boolean(hint && state.wasteOpen);
+    el.setAttribute('aria-expanded', String(open));
+    listEl.innerHTML = '';
+    listEl.classList.toggle('hidden', !open);
+    if (!open) return;
+
+    const turnNumbers = new Set((snap.turns || []).filter((t) => !t.isCheckpoint).map((t) => t.turn));
+    for (const item of snap.deadWeight.topItems || []) {
+      const target = (item.turns || []).find((n) => turnNumbers.has(n));
+      const row = document.createElement(target != null ? 'button' : 'div');
+      row.className = 'waste-row';
+      if (target != null) {
+        row.type = 'button';
+        row.dataset.turn = String(target);
+      }
+      row.title = `${item.detail || item.label}${target != null ? ` · Show T${target} in History` : ''}`;
+
+      const dot = document.createElement('span');
+      dot.className = 'waste-dot';
+      dot.dataset.reason = item.reason;
+
+      const name = document.createElement('span');
+      name.className = 'waste-name';
+      name.textContent = item.label;
+
+      const tag = document.createElement('span');
+      tag.className = 'waste-tag';
+      tag.textContent = `${item.reason}${item.count > 1 ? ` ×${item.count}` : ''}`;
+
+      const tok = document.createElement('span');
+      tok.className = 'waste-tok num';
+      tok.textContent = fmtTok(item.tokens);
+
+      const where = document.createElement('span');
+      where.className = 'waste-where num';
+      where.textContent = wasteWhereText(item);
+
+      row.append(dot, name, tag, tok, where);
+      if (target != null) row.addEventListener('click', () => jumpToTurn(target));
+      listEl.appendChild(row);
+    }
+  }
+
+  /** Open History with turn number `n` selected, so its detail names what it added. */
+  function jumpToTurn(n) {
+    const snap = state.snapshot;
+    const turns = snap?.turns || [];
+    const idx = turns.findIndex((t) => t.turn === n && !t.isCheckpoint);
+    if (idx < 0) return;
+    // Show every model unless the active (or default, still undecided) filter
+    // already includes this turn.
+    if (state.chartModelFilter !== null && turns[idx].modelName !== state.chartModelFilter) {
+      state.chartModelFilter = null;
+    }
+    state.hoverTurnIdx = idx;
+    switchTab('history');
+    renderTurnDetail(snap);
   }
 
   function renderBreakdown(bd, limit, free) {
@@ -2646,6 +2718,11 @@
     });
   }
 
+  $('waste-hint')?.addEventListener('click', () => {
+    state.wasteOpen = !state.wasteOpen;
+    renderWasteHint(state.snapshot);
+  });
+
   for (const btn of document.querySelectorAll('.sec-toggle')) {
     btn.addEventListener('click', () => {
       const section = btn.closest('.collapsible');
@@ -2958,6 +3035,8 @@
       estimateTurnsLeft,
       turnsToTarget,
       wasteHintText,
+      wasteWhereText,
+      jumpToTurn,
       buildHistoryCardSvg,
       buildCacheCardSvg,
       exportCard,

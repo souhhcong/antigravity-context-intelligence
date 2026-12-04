@@ -118,22 +118,37 @@ function createDeadWeightTracker() {
     reset() {
       reads.length = 0;
     },
-    read(tc, tokens) {
+    /** `turn`: the turn whose context first held this read's result. */
+    read(tc, tokens, turn = null) {
       const key = normalizeFilePath(readPathArg(tc?.args));
       if (!key) return;
       const range = readLineRange(tc.args);
       for (const r of reads) {
         if (r.status === 'live' && r.key === key && rangeCovers(range, r.range)) {
           r.status = 'duplicate';
+          r.supersededTurn = turn;
         }
       }
-      reads.push({ key, range, label: basename(key) || key, tokens: Math.max(0, tokens || 0), status: 'live' });
+      reads.push({
+        key,
+        path: unquoteArg(readPathArg(tc.args)),
+        range,
+        label: basename(key) || key,
+        tokens: Math.max(0, tokens || 0),
+        status: 'live',
+        turn,
+        supersededTurn: null,
+      });
     },
-    edit(tc) {
+    /** `turn`: the turn whose context first reflected the edit (null: after the latest turn). */
+    edit(tc, turn = null) {
       const key = normalizeFilePath(editPathArg(tc?.args));
       if (!key) return;
       for (const r of reads) {
-        if (r.status === 'live' && r.key === key) r.status = 'stale';
+        if (r.status === 'live' && r.key === key) {
+          r.status = 'stale';
+          r.supersededTurn = turn;
+        }
       }
     },
     summarize(cap) {
@@ -160,13 +175,26 @@ function createDeadWeightTracker() {
       for (const r of reads) {
         if (r.status === 'live') continue;
         const gk = `${r.status}\u0000${r.key}`;
-        const g = groups.get(gk) || { label: r.label, reason: r.status, tokens: 0, count: 0 };
+        const g = groups.get(gk) || {
+          label: r.label,
+          detail: r.path || r.key,
+          reason: r.status,
+          tokens: 0,
+          count: 0,
+          turns: [],
+          supersededTurn: null,
+        };
         g.tokens += r.tokens;
         g.count += 1;
+        if (r.turn != null && !g.turns.includes(r.turn)) g.turns.push(r.turn);
+        // Latest superseding turn; null (after the latest turn) is the latest of all.
+        if (g.count === 1 || r.supersededTurn == null || (g.supersededTurn != null && r.supersededTurn > g.supersededTurn)) {
+          g.supersededTurn = r.supersededTurn;
+        }
         groups.set(gk, g);
       }
       const topItems = [...groups.values()]
-        .map((g) => ({ ...g, tokens: Math.round(g.tokens * ratio) }))
+        .map((g) => ({ ...g, turns: g.turns.sort((a, b) => a - b), tokens: Math.round(g.tokens * ratio) }))
         .filter((g) => g.tokens > 0)
         .sort((a, b) => b.tokens - a.tokens)
         .slice(0, 5);
@@ -1456,9 +1484,9 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     for (let j = 0; j < prevToolCalls.length; j++) {
       const tc = prevToolCalls[j];
       if (readEst.has(j)) {
-        if (readScale > 0) deadWeight.read(tc, Math.round(readEst.get(j) * readScale));
+        if (readScale > 0) deadWeight.read(tc, Math.round(readEst.get(j) * readScale), turnNumber);
       } else if (EDIT_TOOLS.has(tc?.name)) {
-        deadWeight.edit(tc);
+        deadWeight.edit(tc, turnNumber);
       }
     }
 

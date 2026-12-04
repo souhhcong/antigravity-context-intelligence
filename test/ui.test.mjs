@@ -729,7 +729,7 @@ test('Overview shows a quiet reclaimable hint with the top offenders in its tool
   const el = app.$('waste-hint');
   assert.equal(el.classList.contains('hidden'), false);
   assert.equal(el.textContent, '~24.3K reclaimable · 4 stale, 2 duplicate reads');
-  assert.match(el.title, /app\.js \(stale ×2, ~9\.2K\), parser\.mjs \(duplicate, ~6\.1K\)$/);
+  assert.match(el.title, /app\.js \(stale ×2, ~9\.2K\), parser\.mjs \(duplicate, ~6\.1K\)\. Click for details$/);
 
   // Exactly 1K is shown; one kind only reads naturally.
   const { wasteHintText } = app.hooks;
@@ -750,14 +750,17 @@ test('Overview shows a quiet reclaimable hint with the top offenders in its tool
 
 test('narrow sidebars: the reclaimable hint ellipsizes on one line instead of overflowing', () => {
   const css = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'styles.css'), 'utf-8');
-  const rule = css.match(/\n\.waste-hint\s*\{([^}]*)\}/);
-  assert.ok(rule, '.waste-hint rule exists');
-  for (const decl of ['white-space: nowrap', 'overflow: hidden', 'text-overflow: ellipsis', 'min-width: 0', 'max-width: 100%']) {
-    assert.ok(rule[1].includes(decl), `.waste-hint has ${decl}`);
+  const rule = (sel) => css.match(new RegExp(`\\n${sel.replace('.', '\\.')}\\s*\\{([^}]*)\\}`))?.[1] || '';
+  for (const decl of ['min-width: 0', 'max-width: 100%']) assert.ok(rule('.waste-hint').includes(decl), `.waste-hint has ${decl}`);
+  for (const sel of ['.waste-text', '.waste-name', '.waste-where']) {
+    for (const decl of ['min-width: 0', 'white-space: nowrap', 'overflow: hidden', 'text-overflow: ellipsis']) {
+      assert.ok(rule(sel).includes(decl), `${sel} has ${decl}`);
+    }
   }
+  assert.ok(rule('.waste-row').includes('minmax(0, 1fr)'), 'file name column can shrink');
   const html = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'index.html'), 'utf-8');
   // Lives inside the usage card next to the burn hint, not as a separate banner.
-  assert.match(html, /id="burn-hint"[^\n]*\n\s*<div id="waste-hint" class="waste-hint num hidden"><\/div>/);
+  assert.match(html, /id="burn-hint"[^\n]*\n\s*<button type="button" id="waste-hint" class="waste-hint num hidden" aria-expanded="false" aria-controls="waste-list">/);
 });
 
 // ---- Shareable chart cards ---------------------------------------------------
@@ -1077,4 +1080,79 @@ test('section headers stay valid HTML: export buttons sit beside, not inside, th
   const css = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'styles.css'), 'utf-8');
   assert.match(css, /\.sec-head \.sec-meta \{[^}]*white-space: nowrap/);
   assert.match(css, /@media \(max-width: 280px\) \{[^@]*\.sec-export-msg \{[^}]*clip-path: inset\(50%\)/);
+});
+
+// ---- Reclaimable details -------------------------------------------------------
+
+const wasteItems = () =>
+  deadWeight({
+    topItems: [
+      { label: 'app.js', detail: '/repo/src/app.js', reason: 'stale', tokens: 9_200, count: 2, turns: [1, 2], supersededTurn: 3 },
+      { label: 'parser.mjs', detail: '/repo/src/parser.mjs', reason: 'duplicate', tokens: 6_100, count: 1, turns: [2], supersededTurn: 3 },
+      { label: 'old.css', detail: '/repo/old.css', reason: 'stale', tokens: 2_000, count: 1, turns: [99], supersededTurn: null },
+    ],
+  });
+
+test('clicking the reclaimable hint lists each file, its reason and where it was read', async () => {
+  const app = await bootApp({ snapshot: snap({ deadWeight: wasteItems() }) });
+  const hint = app.$('waste-hint');
+  const list = app.$('waste-list');
+  assert.equal(hint.tagName.toLowerCase(), 'button');
+  assert.equal(hint.getAttribute('aria-expanded'), 'false');
+  assert.ok(list.classList.contains('hidden'));
+
+  hint.click();
+  assert.equal(hint.getAttribute('aria-expanded'), 'true');
+  assert.equal(list.classList.contains('hidden'), false);
+  const rows = list.querySelectorAll('.waste-row');
+  assert.equal(rows.length, 3);
+  const cell = (row, cls) => row.querySelector(`.${cls}`).textContent;
+  assert.deepEqual(
+    rows.map((r) => [cell(r, 'waste-name'), cell(r, 'waste-tag'), cell(r, 'waste-tok'), cell(r, 'waste-where')]),
+    [
+      ['app.js', 'stale ×2', '9.2K', 'Read T1, T2 · edited T3'],
+      ['parser.mjs', 'duplicate', '6.1K', 'Read T2 · re-read T3'],
+      ['old.css', 'stale', '2.0K', 'Read T99 · edited just now'],
+    ],
+  );
+  assert.equal(rows[0].title, '/repo/src/app.js · Show T1 in History');
+  // A read whose turn is not in the snapshot has nowhere to jump: plain row, not a button.
+  assert.equal(rows[2].tagName.toLowerCase(), 'div');
+  assert.equal(rows[2].title, '/repo/old.css');
+
+  // Stays open across polls; a second click closes it.
+  app.setSnapshot(snap({ deadWeight: wasteItems() }));
+  await app.pollNow();
+  assert.equal(app.$('waste-list').querySelectorAll('.waste-row').length, 3);
+  hint.click();
+  assert.ok(list.classList.contains('hidden'));
+  assert.equal(hint.getAttribute('aria-expanded'), 'false');
+
+  // Long turn lists are shortened.
+  assert.equal(app.hooks.wasteWhereText({ reason: 'duplicate', turns: [1, 2, 3, 4, 5], supersededTurn: 9 }), 'Read T1, T2, T3 +2 · re-read T9');
+});
+
+test('a reclaimable file row opens History at the turn that read it', async () => {
+  const s = orchestratorSnap(6);
+  s.deadWeight = wasteItems();
+  s.deadWeight.topItems[0].turns = [4];
+  const app = await bootApp({ snapshot: s });
+  app.$('waste-hint').click();
+  // Orchestrator is isolated by default; T4 is an executor turn, so the filter is lifted.
+  app.$('waste-list').querySelector('.waste-row').click();
+  assert.equal(app.hooks.state.tab, 'history');
+  assert.equal(app.$('tab-history').classList.contains('hidden'), false);
+  assert.equal(app.hooks.state.hoverTurnIdx, 3);
+  assert.equal(app.hooks.state.chartModelFilter, null);
+  assert.equal(app.$('turn-detail-title').textContent, 'Turn 4 · Gemini 4 Hydrogen');
+});
+
+test('the reclaimable list hides with its hint', async () => {
+  const app = await bootApp({ snapshot: snap({ deadWeight: wasteItems() }) });
+  app.$('waste-hint').click();
+  app.setSnapshot(snap({ deadWeight: deadWeight({ totalTokens: 400 }) }));
+  await app.pollNow();
+  assert.ok(app.$('waste-hint').classList.contains('hidden'));
+  assert.ok(app.$('waste-list').classList.contains('hidden'));
+  assert.equal(app.$('waste-list').children.length, 0);
 });
