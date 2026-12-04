@@ -150,6 +150,14 @@ test('status bar tooltip: learned TTL, live warmth and recent cache drops', () =
   assert.doesNotMatch(view(snap()).tooltip, /Cache drops/);
 });
 
+test('status bar tooltip counts uncertain cache misses and says they are uncertain', () => {
+  const s = snap({
+    turns: [{ turn: 4, cacheEvent: 'cache_evicted', gapMs: 60_000 }],
+    cache: { busts: { ttlExpired: 1, evicted: 1, unknown: 1, prefixMutated: 0, wastedTokens: 30_000 } },
+  });
+  assert.match(view(s).tooltip, /Cache drops: \*\*3×\*\* · 30\.0K re-prefilled · last: turn 4, evicted before the TTL \(cause uncertain\) after 1m/);
+});
+
 test('status bar warning state: threshold, growth rate and config', () => {
   const full = snap({ currentContext: 870_000 });
   const v = view(full);

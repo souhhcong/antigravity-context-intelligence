@@ -79,6 +79,15 @@ function fmtClock(ms) {
 }
 
 /** Describe the learned (or default) cache TTL profile in a few words. */
+// Status bar wording per cache-drop event; uncertain causes say so.
+const DROP_REASONS = {
+  ttl_expired: 'TTL expired',
+  likely_ttl_expired: 'likely TTL expired',
+  cache_evicted: 'evicted before the TTL (cause uncertain)',
+  cache_miss: 'cause unknown',
+  prefix_mutated: 'prefix changed',
+};
+
 function describeTtl(ttl) {
   const n = Number(ttl?.sampleCount) || 0;
   const gaps = `${n} gap${n === 1 ? '' : 's'}`;
@@ -271,15 +280,15 @@ function buildStatusBarView(
   lines.push(`Cache TTL: ${ttlParts.join(' · ')}`);
 
   const busts = cache.busts || {};
-  const drops = (busts.ttlExpired || 0) + (busts.prefixMutated || 0);
+  const drops = ['ttlExpired', 'likelyTtlExpired', 'evicted', 'unknown', 'prefixMutated'].reduce((a, k) => a + (busts[k] || 0), 0);
   if (drops > 0) {
     let dropLine = `Cache drops: **${drops}×**`;
     if (busts.wastedTokens > 0) dropLine += ` · ${fmtTok(busts.wastedTokens)} re-prefilled`;
     const turns = Array.isArray(snap.turns) ? snap.turns : [];
     for (let i = turns.length - 1; i >= 0; i--) {
       const t = turns[i];
-      if (t.cacheEvent === 'ttl_expired' || t.cacheEvent === 'prefix_mutated') {
-        const why = t.cacheEvent === 'ttl_expired' ? 'TTL expired' : 'prefix changed';
+      const why = DROP_REASONS[t.cacheEvent];
+      if (why) {
         const gap = t.gapMs != null ? ` after ${fmtDurationShort(t.gapMs)}` : '';
         dropLine += ` · last: turn ${t.turn}, ${why}${gap}`;
         break;

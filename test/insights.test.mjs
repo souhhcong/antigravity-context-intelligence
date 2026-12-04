@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import {
   COMPACTION_ROI_WINDOW,
   attributeCacheBreak,
+  classifyCacheMisses,
+  classifyUnattributedMiss,
   clearParserCaches,
   computeCostSummary,
   describeSystemMessage,
@@ -190,6 +192,73 @@ test('prefix_mutated turns carry their cause and busts count causes; harness res
   assert.equal(res.turns[3].cacheBreak.kind, 'system_message');
   assert.equal(res.turns[3].cacheBreak.label, 'Harness injection: plan-mode notice');
   assert.equal(res.turns[2].cacheBreak, undefined);
+});
+
+test('a cache miss without timestamps is an unknown miss, never a TTL expiry', () => {
+  const noTs = (idx, ctx, extra = {}) => {
+    const { created_at, ...rest } = planner(idx, 0, ctx, extra);
+    return rest;
+  };
+  const res = parseTranscript(jsonl([noTs(0, 50_000), noTs(1, 52_000, { input_tokens: 52_000, cache_read_tokens: 0 })]));
+  assert.equal(res.turns[1].gapMs, null);
+  assert.equal(res.turns[1].cacheEvent, 'cache_miss');
+  assert.equal(res.cache.busts.unknown, 1);
+  assert.equal(res.cache.busts.ttlExpired, 0);
+  assert.equal(res.cache.busts.wastedTokens, 50_000);
+});
+
+test('a visible prefix mutation after more than 30s is a mutation, not a TTL expiry', () => {
+  const res = parseTranscript(
+    jsonl([
+      planner(0, 0, 50_000, { tool_calls: [view('/u/.gemini/skills/review/SKILL.md')] }),
+      result(1, 400),
+      planner(2, 90, 52_000, { input_tokens: 52_000, cache_read_tokens: 0 }),
+    ]),
+  );
+  assert.equal(res.turns[1].cacheEvent, 'prefix_mutated');
+  assert.equal(res.turns[1].cacheBreak.kind, 'skill');
+  assert.equal(res.cache.busts.prefixMutated, 1);
+  assert.equal(res.cache.busts.ttlExpired, 0);
+  assert.deepEqual(res.cache.busts.causes, { skill: 1 });
+});
+
+test('a 60s miss in a session whose 90s gaps hit the cache is an eviction, not a TTL expiry', () => {
+  const res = parseTranscript(
+    jsonl([
+      planner(0, 0, 50_000),
+      planner(1, 90, 52_000),
+      planner(2, 180, 54_000),
+      planner(3, 240, 56_000, { input_tokens: 56_000, cache_read_tokens: 0 }),
+    ]),
+  );
+  assert.equal(res.turns[3].gapMs, 60_000);
+  assert.equal(res.turns[3].cacheEvent, 'cache_evicted');
+  assert.equal(res.turns[3].cacheBreak.kind, 'unknown');
+  assert.equal(res.cache.busts.evicted, 1);
+  assert.equal(res.cache.busts.ttlExpired, 0);
+  assert.ok(res.cost.lost > 0, 'the re-prefill still costs money');
+});
+
+test('unattributed misses are classified against the effective TTL, including a manual override', () => {
+  assert.equal(classifyUnattributedMiss(null, 300_000), 'cache_miss');
+  assert.equal(classifyUnattributedMiss(400_000, 300_000), 'ttl_expired');
+  assert.equal(classifyUnattributedMiss(250_000, 300_000), 'likely_ttl_expired');
+  assert.equal(classifyUnattributedMiss(60_000, 300_000), 'cache_evicted');
+
+  const turns = [
+    { turn: 1, model: 'gemini-4-hydrogen-high', cacheEvent: null },
+    { turn: 2, model: 'gemini-4-hydrogen-high', cacheEvent: 'cache_evicted', missUnattributed: true, gapMs: 90_000 },
+    { turn: 3, model: 'gemini-4-hydrogen-high', cacheEvent: 'prefix_mutated', gapMs: 90_000 },
+  ];
+  const learned = classifyCacheMisses(turns, { prefixMutated: 1, wastedTokens: 9 }, () => ({ ttlMs: 300_000 }));
+  assert.equal(learned.turns[1].cacheEvent, 'cache_evicted');
+  assert.equal(learned.turns[1].missTtlMs, 300_000);
+  // With a 1m manual TTL, the same 90s miss is past the TTL.
+  const manual = classifyCacheMisses(turns, { prefixMutated: 1, wastedTokens: 9 }, () => 60_000);
+  assert.equal(manual.turns[1].cacheEvent, 'ttl_expired');
+  assert.equal(manual.turns[2], turns[2], 'mutations are left alone');
+  assert.deepEqual(manual.busts, { prefixMutated: 1, wastedTokens: 9, ttlExpired: 1, likelyTtlExpired: 0, evicted: 0, unknown: 0 });
+  assert.equal(turns[1].cacheEvent, 'cache_evicted', 'input not mutated');
 });
 
 test('resolveModelPricing: list prices for Claude, estimates for internal models, overrides win', () => {

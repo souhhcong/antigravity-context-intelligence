@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 13;
+const PARSER_VERSION = 14;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -776,6 +776,59 @@ export function attributeCacheBreak({ between = [], prevToolCalls = [], prevStep
   return { ...first, others: rest.map((c) => c.label) };
 }
 
+// attributeCacheBreak kinds that really rewrite the prompt prefix. A new user
+// message only appends, and "unknown" means nothing visible changed.
+const PREFIX_BREAK_KINDS = new Set(['rewind', 'skill', 'tools', 'plan_mode', 'system_message', 'reprompt', 'error']);
+// A miss this close below the effective TTL is still most likely an expiry.
+const LIKELY_TTL_FRACTION = 0.8;
+
+/** Cache-miss events with no visible prefix change, classified against a TTL. */
+export const UNATTRIBUTED_MISS_EVENTS = new Set(['ttl_expired', 'likely_ttl_expired', 'cache_evicted', 'cache_miss']);
+/** Every per-turn cacheEvent that re-billed a cached prefix (a "cache drop"). */
+export const CACHE_DROP_EVENTS = new Set([...UNATTRIBUTED_MISS_EVENTS, 'prefix_mutated']);
+
+/**
+ * Classify a cache miss that has no visible prefix mutation by its gap against
+ * the model's effective TTL (learned profile or manual override):
+ * `ttl_expired` (at or past it), `likely_ttl_expired` (just below it),
+ * `cache_evicted` (well below it: provider eviction or routing, not expiry), or
+ * `cache_miss` when the gap is unknown (no usable timestamps).
+ */
+export function classifyUnattributedMiss(gapMs, ttlMs) {
+  if (gapMs == null || !Number.isFinite(gapMs)) return 'cache_miss';
+  const ttl = Number(ttlMs) > 0 ? Number(ttlMs) : DEFAULT_TTL_MS;
+  if (gapMs >= ttl) return 'ttl_expired';
+  if (gapMs >= ttl * LIKELY_TTL_FRACTION) return 'likely_ttl_expired';
+  return 'cache_evicted';
+}
+
+/**
+ * Re-classify turns' unattributed cache misses (`missUnattributed: true`)
+ * against `ttlForKey(modelKey)` (a TTL profile or a number of ms) and recount
+ * the drop totals. Returns `{ turns, busts }`; inputs are not mutated.
+ */
+export function classifyCacheMisses(turns = [], busts = {}, ttlForKey = () => null) {
+  const counts = { ttlExpired: 0, likelyTtlExpired: 0, evicted: 0, unknown: 0 };
+  const field = { ttl_expired: 'ttlExpired', likely_ttl_expired: 'likelyTtlExpired', cache_evicted: 'evicted', cache_miss: 'unknown' };
+  const memo = new Map();
+  const ttlFor = (model) => {
+    const k = normalizeModelKey(model);
+    if (!memo.has(k)) {
+      const v = ttlForKey(k);
+      memo.set(k, typeof v === 'number' ? v : Number(v?.ttlMs) || DEFAULT_TTL_MS);
+    }
+    return memo.get(k);
+  };
+  const out = turns.map((t) => {
+    if (!t?.missUnattributed) return t;
+    const missTtlMs = ttlFor(t.model);
+    const cacheEvent = classifyUnattributedMiss(t.gapMs, missTtlMs);
+    counts[field[cacheEvent]] += 1;
+    return cacheEvent === t.cacheEvent && missTtlMs === t.missTtlMs ? t : { ...t, cacheEvent, missTtlMs };
+  });
+  return { turns: out, busts: { ...busts, ...counts } };
+}
+
 /**
  * True when running inside Windows Subsystem for Linux.
  */
@@ -1537,7 +1590,7 @@ export function computeCostSummary(turns = [], { overrides = {}, plannerModelNam
     m.cost += priceTurn(t, p);
     const discount = Math.max(0, p.input - p.cachedInput) / 1e6;
     m.saved += (t.cacheReadTokens || 0) * discount;
-    if (t.cacheEvent === 'ttl_expired' || t.cacheEvent === 'prefix_mutated') {
+    if (CACHE_DROP_EVENTS.has(t.cacheEvent)) {
       m.lost += (t.missedCacheTokens || 0) * discount;
     }
   }
@@ -1956,6 +2009,9 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
   let compactionCount = 0;
   const busts = {
     ttlExpired: 0,
+    likelyTtlExpired: 0,
+    evicted: 0,
+    unknown: 0,
     prefixMutated: 0,
     wastedTokens: 0,
   };
@@ -2445,6 +2501,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
 
     totalCacheRead += cacheRead;
     let cacheEvent = null;
+    let missUnattributed = false;
     let missedCacheTokens = 0;
     let cacheBreak = null;
     const explainBreak = (missedTokens) => ({
@@ -2469,16 +2526,18 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       retention < 0.25
     ) {
       missedCacheTokens = Math.max(0, prevSame.ctx - cacheRead);
-      if (turnGapMs !== null && turnGapMs < 30_000) {
+      busts.wastedTokens += missedCacheTokens;
+      // Look for a visible prefix change whatever the gap: a skill load or a
+      // rewind after a minute is still a mutation, not an expiry.
+      cacheBreak = explainBreak(missedCacheTokens);
+      if (PREFIX_BREAK_KINDS.has(cacheBreak.kind)) {
         cacheEvent = 'prefix_mutated';
         busts.prefixMutated += 1;
-        busts.wastedTokens += missedCacheTokens;
-        cacheBreak = explainBreak(missedCacheTokens);
         breakCauses[cacheBreak.kind] = (breakCauses[cacheBreak.kind] || 0) + 1;
       } else {
-        cacheEvent = 'ttl_expired';
-        busts.ttlExpired += 1;
-        busts.wastedTokens += missedCacheTokens;
+        // Classified against the model's TTL once it is known (classifyCacheMisses).
+        cacheEvent = 'cache_miss';
+        missUnattributed = true;
       }
     } else if (
       !compacted &&
@@ -2543,6 +2602,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       toolCount,
       compacted,
       cacheEvent,
+      ...(missUnattributed ? { missUnattributed } : {}),
       gapMs: turnGapMs,
       missedCacheTokens,
       ...(topContributors ? { topContributors } : {}),
@@ -2688,6 +2748,14 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     (cacheModels.length > 0
       ? cacheModels[cacheModels.length - 1].survival
       : buildSurvivalSummary([], { excludedCompactions: compactionCount }));
+
+  // This session's own TTL profile for now; readContextSnapshot re-classifies
+  // with the cross-session profile, and the UI with a manual TTL override.
+  const classified = classifyCacheMisses(turns, busts, ttlProfileForKey);
+  classified.turns.forEach((t, i) => {
+    turns[i] = t;
+  });
+  Object.assign(busts, classified.busts);
 
   const cost = computeCostSummary(turns, { plannerModelName, usedPlanExecute });
   const compactionLearning = buildCompactionLearning(turns, {
@@ -2974,11 +3042,15 @@ function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs) {
     (activeKeyNorm ? survivalForKey(activeKeyNorm) : null) ||
     (models.length > 0 ? models[models.length - 1].survival : publicSnap.cache?.survival);
 
+  const classified = classifyCacheMisses(publicSnap.turns || [], publicSnap.cache?.busts || {}, profileForKey);
+
   return {
     ...publicSnap,
+    turns: classified.turns,
     compactionPlan,
     cache: {
       ...publicSnap.cache,
+      busts: classified.busts,
       ttl: activeTtl,
       survival: activeSurvival,
       models,
