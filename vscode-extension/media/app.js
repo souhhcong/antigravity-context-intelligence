@@ -3885,6 +3885,9 @@
   // Bumped whenever the check is turned off or on, so a check that was in
   // flight at the time can't render over the newer state.
   let updateCheckGen = 0;
+  // Set when a failed update left a sidecar that hasn't checked GitHub yet:
+  // the next click asks it to look before installing.
+  let updateNeedsRecheck = false;
 
   function updateCheckOn() {
     return storageGet(UPDATE_CHECK_KEY) !== '0';
@@ -4056,11 +4059,13 @@
         ({ res, info } = await probe('/api/update-status?local=1'));
       } catch (err) {
         tries += 1;
+        legacy = 0;
         if (unreachable(err)) continue;
         return { ok: false, error: `Update failed: ${err?.message || err}` };
       }
       if (sidecarDown(res)) {
         tries += 1;
+        legacy = 0;
         continue;
       }
       if (res.status === 404) {
@@ -4083,7 +4088,12 @@
         continue;
       }
       legacy = 0;
-      if (!res.ok) return { ok: false, error: `Update failed: /api/update-status: ${res.status}` };
+      // Anything but a version payload (a proxy 401, an HTML page) says
+      // nothing about which build is running: keep waiting within the budget.
+      if (!res.ok || !info || typeof info.current !== 'string') {
+        tries += 1;
+        continue;
+      }
       // Still installing in the old sidecar: keep waiting while agy may run.
       if (info?.updating) {
         installing += 1;
@@ -4114,6 +4124,27 @@
     const previous = updateInfo.current;
     const target = updateInfo.latest;
     showBanner(`Updating to v${target}…`, { button: true, canUpdate: false });
+    if (updateNeedsRecheck) {
+      let fresh = null;
+      try {
+        fresh = await withTimeout(updateRequest('/api/update-status?force=1'), UPDATE_PROBE_TIMEOUT_MS * 4);
+      } catch {
+        fresh = null;
+      }
+      if (fresh) updateNeedsRecheck = false;
+      // Nothing to install any more, or a different release than the one
+      // offered: show that instead of installing.
+      if (!fresh || !fresh.updateAvailable || !fresh.canUpdate || !sameVersion(fresh.latest, target)) {
+        updateBusy = false;
+        if (fresh) renderUpdate(fresh);
+        else {
+          showBanner(SIDECAR_GONE, { failed: true });
+          updateBtn.textContent = 'Retry';
+          renderSettingsUpdate(updateInfo);
+        }
+        return fresh;
+      }
+    }
     let result = null;
     try {
       result = await withTimeout(updateRequest('/api/update', 'POST', { expected: target }), UPDATE_POST_TIMEOUT_MS);
@@ -4138,6 +4169,7 @@
       // newer one appeared): adopt it, so the next click asks for that one.
       // A freshly restarted sidecar hasn't looked yet (latest null): keep the
       // release the pane already knows, so Retry stays.
+      if (result && 'current' in result && 'updateAvailable' in result && !result.latest) updateNeedsRecheck = true;
       if (result && 'current' in result && 'updateAvailable' in result && result.latest) {
         updateInfo = { ...updateInfo, ...result };
         delete updateInfo.ok;

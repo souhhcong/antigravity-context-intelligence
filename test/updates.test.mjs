@@ -406,7 +406,7 @@ test('a failed update says why and offers Retry', async () => {
 // Update request can lose its connection before it answers.
 // `down` is how the restart looks from the pane: 'drop' is a lost connection,
 // a number is the status Antigravity's proxy answers while the sidecar is gone.
-function restartingSidecar(app, statusReplies, { down = 'drop', contextReplies = [] } = {}) {
+function restartingSidecar(app, statusReplies, { down = 'drop', contextReplies = [], html = null } = {}) {
   const realFetch = app.win.sidecar.fetch;
   const replies = [...statusReplies];
   const ctx = [...contextReplies];
@@ -422,6 +422,7 @@ function restartingSidecar(app, statusReplies, { down = 'drop', contextReplies =
     if (path.startsWith('/api/update-status')) {
       const next = replies.length ? replies.shift() : 'down';
       if (next === 'down') return gone();
+      if (next === 'html') return html;
       if (typeof next === 'number') return { ok: false, status: next, json: async () => ({}) };
       return { ok: true, status: 200, json: async () => structuredClone(next) };
     }
@@ -544,6 +545,35 @@ test('a failed restart with an empty release cache keeps Retry', async () => {
   assert.ok(!app.$('update-btn').hidden);
   assert.equal(app.$('update-btn').textContent, 'Retry');
   assert.ok(!app.$('update-settings-btn').hidden && !app.$('update-settings-btn').disabled);
+
+  // Retry asks the restarted sidecar to look at GitHub first, then installs.
+  const asked = [];
+  app.win.sidecar.fetch = async (url) => {
+    asked.push(String(url));
+    if (String(url).startsWith('/api/update-status')) return { ok: true, status: 200, json: async () => structuredClone(AVAILABLE) };
+    if (String(url) === '/api/update') return { ok: true, status: 200, json: async () => ({ ...AVAILABLE, ok: true, current: '1.4.0', updateAvailable: false }) };
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await flush();
+  await flush();
+  assert.deepEqual(asked, ['/api/update-status?force=1', '/api/update']);
+  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
+});
+
+test('restart replies that say nothing about the version never end the wait early', async () => {
+  // 404s with a healthy /api/context, broken up by a 502; a proxy 401; a
+  // non-JSON 200s: none is evidence of an older build or the old version.
+  const htmlOk = { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } };
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  restartingSidecar(app, [404, 404, 502, 404, 401, 'html', 'html', 'html', { ...AVAILABLE, current: '1.4.0', updateAvailable: false }], {
+    down: 504,
+    contextReplies: ['up', 'up', 'up'],
+    html: htmlOk,
+  });
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await runRestartWaits(app);
+  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
 });
 
 test('after a restart, a downgrade, a different release or an unfinished install is never success', async () => {
