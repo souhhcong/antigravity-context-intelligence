@@ -120,13 +120,13 @@ function describeTtl(ttl) {
   const gaps = `${n} gap${n === 1 ? '' : 's'}`;
   if (!ttl || ttl.source === 'prior') return `default ~5m (learning, ${gaps})`;
   if (ttl.source === 'lower-bound') return `≥ ${fmtDurationShort(ttl.longestWarmMs)} (no cold miss yet)`;
-  if (ttl.regime === 'variable') return `LRU ~${fmtDurationShort(ttl.ttlMs)} (${gaps})`;
+  if (ttl.regime === 'variable') return `~${fmtDurationShort(ttl.ttlMs)} (${gaps})`;
   return `~${fmtDurationShort(ttl.ttlMs)} learned (${gaps})`;
 }
 
 /**
  * Live cache warmth for the active model, mirroring the webview: a countdown
- * for fixed TTLs, a warm probability for variable (LRU-like) caches.
+ * for fixed TTLs, a warm probability for caches evicted at varying times.
  */
 function cacheWarmth(snap, nowMs = Date.now()) {
   const cache = snap?.cache || {};
@@ -439,6 +439,9 @@ function buildBridgeScript() {
     }
     window.sidecar = {
       conversationId: 'auto',
+      // The IDE updates this extension from the Marketplace / Open VSX, so the
+      // pane hides the plugin's update check here.
+      host: 'vscode',
       storage: {
         getItem(key) {
           const v = memState[key];

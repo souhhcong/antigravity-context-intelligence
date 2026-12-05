@@ -723,7 +723,7 @@ export function formatReportText(report, { section = 'summary' } = {}) {
 
 export const DISABLED_MESSAGE =
   'Context Intelligence self-inspection is a beta feature and is turned off. ' +
-  'To use it, open the Context Monitor side pane, expand Beta on the Overview tab and check "Self-inspection CLI".';
+  'To use it, open the Context Monitor side pane, go to the Settings tab and check "Self-inspection CLI" under Beta.';
 
 export function main(argv = process.argv.slice(2), { env = process.env } = {}) {
   let opts;

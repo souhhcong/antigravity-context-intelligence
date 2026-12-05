@@ -1,6 +1,6 @@
 // Lifecycle hooks for the opt-in Beta features (see hooks.json).
 //
-// Every feature is off until the user checks it under Beta in the side pane.
+// Every feature is off until the user checks it under Settings → Beta in the side pane.
 // With none of an event's features on, the hook answers `{}` before reading
 // any transcript, so the plugin costs no injected tokens and next to no time.
 import { spawn } from 'node:child_process';

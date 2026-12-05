@@ -359,6 +359,12 @@ test('survival chart: idle detail shows the live "Now" warm probability', async 
   assert.equal(app.$('curve-detail-secondary').textContent, '~50% warm');
   assert.equal(app.$('curve-now-line').getAttribute('class'), 'curve-now-line is-expiring');
   assert.equal(app.$('curve-stat-ttl').textContent, '~5m (fixed)');
+  assert.equal(app.$('curve-stat-ttl').parentElement.title, 'Cache usually lasts ~5m after a turn. Reply within that to reuse it; after, the next turn re-reads the whole context at full price. Learned from 9 pauses.');
+
+  const variable = { ...ttl, regime: 'variable', ttlMs: 859_000 };
+  const v = await bootApp({ snapshot: snap({ ttl: variable, lastTurnMs: Date.now() - 300_000 }), search: cacheQuery });
+  assert.equal(v.$('curve-stat-ttl').textContent, '~14m 19s');
+  assert.match(v.$('curve-stat-ttl').parentElement.title, /^Cache usually lasts ~14m after a turn\..* Varies: .* Learned from 9 pauses\.$/);
   assert.equal(app.$('curve-stat-range').textContent, 'warm ≤ 4m 40s · cold ≥ 5m 20s');
 
   const fresh = await bootApp({ snapshot: snap({ ttl, lastTurnMs: Date.now() - 10_000 }), search: cacheQuery });
@@ -1452,10 +1458,10 @@ test('Auto compact alert uses the learned plan: label, band and explanatory tool
   const app = await bootApp({ snapshot: autoSnap(100_000), storage: { 'agy-ctx-compact-at': 'auto' } });
   assert.match(app.$('compact-btn').textContent, /^Auto · 243/);
   const opt = app.$('compact-menu').querySelector('[data-compact="auto"]');
-  assert.match(opt.textContent, /^Auto \(Learned ~243/);
-  assert.match(opt.title, /near-optimal band 184.*351/);
-  assert.match(opt.title, /Learned from 4 compactions across 3 sessions/);
-  assert.match(opt.title, /Keeps 82% of repeat file touches/);
+  assert.match(opt.textContent, /^Auto \(~243K\)$/);
+  assert.equal(opt.title, "Compacting around 243K is cheapest for how you work: later, every turn re-reads more context; earlier, you pay to rebuild what the summary dropped. Anywhere in 184K–351K costs about the same. Learned from 4 compactions in 3 sessions. It only alerts you; it never compacts for you.");
+  assert.doesNotMatch(opt.title, /base|summary \d|recovery|measured/, 'no raw model parameters');
+  assert.equal(app.$('compact-btn').title, opt.title, 'the button and the option say the same');
 
   const band = app.$('compact-band');
   assert.equal(band.classList.contains('hidden'), false);
@@ -1464,22 +1470,22 @@ test('Auto compact alert uses the learned plan: label, band and explanatory tool
   assert.equal(app.$('compact-marker').style.left, '24.30%');
   assert.equal(app.$('compact-status').classList.contains('hidden'), true);
 
-  // Before anything is learned the option says it is an estimate.
+  // Before anything is learned the label is the same; the hover tooltip says it is an estimate.
   const est = await bootApp({
     snapshot: autoSnap(100_000, { plan: planFixture({ params: { ...planFixture().params, source: 'prior' } }) }),
     storage: { 'agy-ctx-compact-at': 'auto' },
   });
-  assert.match(est.$('compact-menu').querySelector('[data-compact="auto"]').textContent, /^Auto \(Est\. ~243/);
-  assert.match(est.$('compact-btn').title, /No compactions observed yet: using priors/);
+  const estOpt = est.$('compact-menu').querySelector('[data-compact="auto"]');
+  assert.match(estOpt.textContent, /^Auto \(~243K\)$/);
+  assert.match(estOpt.title, /Based on typical sessions until you've compacted a few times\./);
+  assert.match(est.$('compact-btn').title, /^Compacting around 243K is cheapest/);
 });
 
 test('Auto alert is clamped to 85% of the window and reports Compact ready past the target', async () => {
   const small = autoSnap(150_000, { modelContextLimit: 200_000 });
   const app = await bootApp({ snapshot: small, storage: { 'agy-ctx-compact-at': 'auto' } });
   assert.equal(app.hooks.state.compactSetting, 'auto');
-  assert.match(app.$('compact-btn').title, /Capped at 85% of the window: 170\.0K \(within 10% of that from 1[0-6]\d\.0K\)/);
-  // The explanatory band is the unclamped one; the bar's band sits below the cap and is never empty.
-  assert.match(app.$('compact-btn').title, /near-optimal band 184\.0K–351\.0K/);
+  // The bar's band sits below the cap and is never empty.
   const band = app.$('compact-band');
   assert.equal(band.classList.contains('hidden'), false);
   assert.ok(parseFloat(band.style.width) > 0);
@@ -1487,7 +1493,6 @@ test('Auto alert is clamped to 85% of the window and reports Compact ready past 
   // Raising the window limit lifts the cap: the plan is not frozen at the model's default.
   const wide = await bootApp({ snapshot: small, storage: { 'agy-ctx-compact-at': 'auto', 'agy-ctx-limit': '1000000' } });
   assert.match(wide.$('compact-btn').textContent, /^Auto · 243/);
-  assert.doesNotMatch(wide.$('compact-btn').title, /Capped/);
 
   const ready = await bootApp({ snapshot: autoSnap(250_000), storage: { 'agy-ctx-compact-at': 'auto' } });
   assert.equal(ready.$('compact-status').textContent, 'Compact ready');
@@ -1504,7 +1509,6 @@ test('a window below the floor never shows Compact ready, and says why', async (
   assert.match(status.title, /below the learned floor \(~113\.0K\): compacting costs more than it saves/);
   assert.equal(app.$('compact-marker').classList.contains('reached'), false);
   assert.match(app.$('compact-marker').title, /^Safety cap at 108\.8K/);
-  assert.match(app.$('compact-btn').title, /This window is too small/);
 
   // Below the cap: nothing to say yet, and the countdown is to full, not to compact.
   const growth = { turnsSinceCompact: 6, models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 100_000, perTurn: 5_000, sampleTurns: 5 }] };
@@ -1512,17 +1516,6 @@ test('a window below the floor never shows Compact ready, and says why', async (
   assert.equal(early.$('compact-status').classList.contains('hidden'), true);
   assert.equal(early.$('burn-hint').textContent, '~6 turns to full');
   assert.equal(early.$('burn-hint').classList.contains('soon'), false);
-});
-
-test('the Auto tooltip says it is a heuristic and how it weighs cost', async () => {
-  const tokenPlan = await bootApp({ snapshot: autoSnap(100_000), storage: { 'agy-ctx-compact-at': 'auto' } });
-  assert.match(tokenPlan.$('compact-btn').title, /^Heuristic estimate: optimal/);
-  assert.match(tokenPlan.$('compact-btn').title, /Token-weighted: no pricing for this model/);
-
-  const weights = { input: 10, output: 80, estimated: true, rates: { cachedInput: 0.125, input: 1.25, output: 10 } };
-  const priced = planFixture({ params: { ...planFixture().params, weighting: 'dollar', weights, g: 15_000, K: 300_000 } });
-  const dollar = await bootApp({ snapshot: autoSnap(100_000, { plan: priced }), storage: { 'agy-ctx-compact-at': 'auto' } });
-  assert.match(dollar.$('compact-btn').title, /Dollar-weighted \(estimated prices\): cached re-reads \$0\.125 vs fresh input \$1\.25 \(10×\) and output \$10 \(80×\) per MTok/);
 });
 
 test('inside the band, a cold cache or heavy dead weight makes it Cheap to compact', async () => {
@@ -1643,6 +1636,7 @@ test('a host that pushes snapshots replaces the page poll loop', async () => {
     extraWindow: {
       sidecar: {
         conversationId: 'auto',
+        host: 'vscode',
         fetch: async (url) => {
           if (url.startsWith('/api/beta-config')) return { ok: true, status: 200, json: async () => ({}) };
           requests.push(url);
@@ -1751,17 +1745,43 @@ test('the multi-model TTL window shows the Auto estimate, one line per model whe
   const model = (name, ttl) => ({ modelName: name, cachedPrefix: 1_000, newInput: 100, cacheRate: 0.9, lastTurnMs: Date.now() - 1_000, turnCount: 3, ttl });
 
   const same = await bootApp({ snapshot: snap({ models: [model('A', prior), model('B', prior)] }) });
-  assert.equal(same.$('ttl-multi-btn').textContent, 'Auto (Est. 5m)');
+  assert.equal(same.$('ttl-multi-btn').textContent, 'Auto (~5m)');
 
   const one = await bootApp({ snapshot: snap({ models: [model('A', learned(600_000)), model('B', learned(600_000))] }) });
-  assert.equal(one.$('ttl-multi-btn').textContent, 'Auto (Learned ~10m)');
+  assert.equal(one.$('ttl-multi-btn').textContent, 'Auto (~10m)');
 
   const mixed = await bootApp({ snapshot: snap({ models: [model('A', prior), model('B', learned(3_600_000))] }) });
   const btn = mixed.$('ttl-multi-btn');
   assert.ok(btn.classList.contains('ttl-multi-lines'));
   const lines = btn.querySelectorAll('.ttl-line');
-  assert.deepEqual(lines.map((l) => l.textContent), ['Auto (Est. 5m)', 'Auto (Learned ~1h)']);
+  assert.deepEqual(lines.map((l) => l.textContent), ['Auto (~5m)', 'Auto (~1h)']);
   for (const l of lines) assert.ok(l.querySelector('.cache-model-dot').style.background, 'each line carries its model color');
+  assert.match(btn.title, /hover a line/);
+});
+
+test('the Auto TTL reads Auto (~Xm), and its hover tooltips say how each estimate was made', async () => {
+  const variable = { ttlMs: 600_000, source: 'learned', regime: 'variable', sampleCount: 12, warmCount: 7, coldCount: 5, longestWarmMs: 1_200_000, shortestColdMs: 300_000 };
+  const lower = { ttlMs: 690_000, source: 'lower-bound', regime: 'fixed', sampleCount: 4, warmCount: 4, coldCount: 0, longestWarmMs: 600_000 };
+  const prior = { ttlMs: 300_000, source: 'prior', regime: 'fixed', sampleCount: 1 };
+  const model = (name, ttl) => ({ modelName: name, cachedPrefix: 1_000, newInput: 100, cacheRate: 0.9, lastTurnMs: Date.now() - 1_000, turnCount: 3, ttl });
+
+  const app = await bootApp({ snapshot: snap({ models: [model('A', variable), model('B', lower), model('C', prior)] }) });
+  const lines = app.$('ttl-multi-btn').querySelectorAll('.ttl-line');
+  assert.deepEqual(lines.map((l) => l.textContent), ['Auto (~10m)', 'Auto (~12m)', 'Auto (~5m)']);
+  assert.equal(lines[0].title, 'A: Cache usually lasts ~10m after a turn. Reply within that to reuse it; after, the next turn re-reads the whole context at full price. Varies: some pauses stayed cached longer, some expired sooner. Learned from 12 pauses.');
+  assert.equal(lines[1].title, "B: Cache lasts at least ~12m after a turn: it hasn't expired in any pause yet. Reply within that to reuse it; after, the next turn re-reads the whole context at full price. Learned from 4 pauses.");
+  assert.equal(lines[2].title, 'C: Assuming the cache lasts ~5m (a common default) until your sessions have enough pauses to learn from (1 so far). Reply within that to reuse it; after, the next turn re-reads the whole context at full price.');
+  for (const l of lines) {
+    assert.doesNotMatch(l.textContent + l.title, /LRU/);
+  }
+  const single = await bootApp({ snapshot: snap({ cache: { ttl: variable, lastTurnMs: Date.now() - 1_000, cachedPrefix: 1_000 } }) });
+  assert.match(single.$('ttl-btn').title, /: Cache usually lasts ~10m after a turn\./);
+  for (const id of ['ttl-menu', 'ttl-multi-menu']) {
+    const auto = app.$(id).querySelector('[data-ttl="auto"]');
+    assert.doesNotMatch(auto.textContent, /LRU/);
+    assert.match(auto.title, /pauses?/);
+    assert.doesNotMatch(auto.title, /idle gap|warm up|cold from/);
+  }
 });
 
 test('hovering a context hog selects its turn in Turn history, and the chart marks the hog back', async () => {
@@ -1832,4 +1852,35 @@ test('Auto limit is the point Antigravity auto-compacts at, not the full window'
   const none = await bootApp({ snapshot: snap() });
   assert.equal(none.$('limit-btn').textContent, '1M');
   assert.match(none.$('limit-btn').title, /^Auto \(1M model max\)/);
+});
+
+test('hovering a selectable control shows its title in the in-page tooltip, then gives the title back', async () => {
+  const ttl = { ttlMs: 859_000, source: 'learned', regime: 'variable', sampleCount: 12, warmCount: 7, coldCount: 5, longestWarmMs: 1_200_000, shortestColdMs: 300_000 };
+  const app = await bootApp({ snapshot: snap({ ttl, lastTurnMs: Date.now() - 1_000, cachedPrefix: 1_000 }) });
+  const btn = app.$('ttl-btn');
+  const title = btn.title;
+  assert.match(title, /: Cache usually lasts ~14m after a turn\./);
+  const tip = app.$('cm-tip');
+  assert.equal(tip.hidden, true);
+
+  btn.dispatchEvent({ type: 'mouseover' });
+  assert.equal(btn.title, '', 'the native tooltip is suppressed while ours shows');
+  const pending = app.timeouts.at(-1);
+  assert.equal(pending.ms, 350);
+  pending.fn();
+  assert.equal(tip.hidden, false);
+  assert.equal(tip.textContent, title);
+
+  btn.dispatchEvent({ type: 'mouseout', relatedTarget: null });
+  assert.equal(tip.hidden, true);
+  assert.equal(btn.title, title, 'the title is restored on leave');
+
+  // Rows that aren't selectable keep their native title.
+  const row = app.$('kv-cached-row');
+  const rowTitle = row.title;
+  const before = app.timeouts.length;
+  row.dispatchEvent({ type: 'mouseover' });
+  assert.equal(row.title, rowTitle);
+  assert.equal(app.timeouts.length, before);
+  assert.equal(tip.hidden, true);
 });

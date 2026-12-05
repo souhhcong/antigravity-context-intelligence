@@ -48,7 +48,7 @@ async function loadSidecar(t) {
   const dir = join(root, 'sidecar');
   const src = join(repoDir, 'sidecars', 'context_monitor');
   mkdirSync(dir, { recursive: true });
-  for (const f of ['main.mjs', 'parser.mjs', 'index.html', 'styles.css', 'app.js', 'package.json']) {
+  for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'index.html', 'styles.css', 'app.js', 'package.json']) {
     copyFileSync(join(src, f), join(dir, f));
   }
   const sdk = join(dir, 'node_modules', 'sidecar_sdk');
@@ -79,8 +79,8 @@ test('main.mjs registers the page, static assets and the context API, then runs'
   const { app, dir } = await loadSidecar(t);
   assert.equal(app.running, true);
   assert.deepEqual([...app.pages.keys()], ['/']);
-  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/app.js', '/styles.css']);
-  assert.deepEqual([...(app.posts?.keys() || [])], ['/api/beta-config']);
+  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/api/update-status', '/app.js', '/styles.css']);
+  assert.deepEqual([...(app.posts?.keys() || [])], ['/api/beta-config', '/api/update']);
   for (const { method } of app.apis.values()) assert.equal(method, 'GET');
 
   assert.equal(app.pages.get('/')(), readFileSync(join(dir, 'index.html'), 'utf-8'));

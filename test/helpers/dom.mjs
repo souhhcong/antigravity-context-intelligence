@@ -235,10 +235,17 @@ export class Element {
     event.stopPropagation ??= () => {
       stopped = true;
     };
-    for (let n = this; n && !stopped; n = n.parentNode) {
+    let n = this;
+    let root = this;
+    for (; n && !stopped; n = n.parentNode) {
+      root = n;
       event.currentTarget = n;
       for (const fn of [...(n.listeners?.get(event.type) || [])]) fn.call(n, event);
       if (event.bubbles === false) break;
+    }
+    // Like a browser, bubbling from an attached element ends at the document.
+    if (!n && !stopped && root === this.ownerDocument?.documentElement) {
+      for (const fn of [...(this.ownerDocument.listeners.get(event.type) || [])]) fn.call(this.ownerDocument, event);
     }
     return !event.defaultPrevented;
   }
@@ -403,6 +410,9 @@ export async function bootApp({
   extraWindow = {},
   beta = {},
   betaFails = false,
+  updateStatus = null,
+  updateResult = null,
+  host,
 } = {}) {
   const dir = join(repoDir, 'sidecars', 'context_monitor');
   const html = readFileSync(join(dir, 'index.html'), 'utf-8');
@@ -423,6 +433,8 @@ export async function bootApp({
   // Models the server's /api/beta-config (kept out of `requests`, which tracks /api/context).
   const betaRequests = [];
   const betaStore = { ...beta };
+  // Models /api/update-status and /api/update (also kept out of `requests`).
+  const updateRequests = [];
   let current = snapshot;
   const timeouts = [];
   const intervals = [];
@@ -431,13 +443,20 @@ export async function bootApp({
 
   const win = {
     document: doc,
-    location: { search },
+    location: {
+      search,
+      reloads: 0,
+      reload() {
+        this.reloads += 1;
+      },
+    },
     __agyCtxTestHooks: hooks,
     localStorage: {
       getItem: (k) => (store.has(k) ? store.get(k) : null),
       setItem: (k, v) => store.set(k, String(v)),
     },
     sidecar: {
+      host,
       fetch: async (url, init = {}) => {
         const parsed = new URL(url, 'http://local');
         if (parsed.pathname === '/api/beta-config') {
@@ -447,6 +466,13 @@ export async function bootApp({
           if (betaFails) return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
           if (method === 'POST') Object.assign(betaStore, body);
           return { ok: true, status: 200, json: async () => ({ ...betaStore }) };
+        }
+        if (parsed.pathname === '/api/update-status' || parsed.pathname === '/api/update') {
+          const method = init.method || 'GET';
+          updateRequests.push({ path: parsed.pathname, method, force: parsed.searchParams.get('force') });
+          const data = parsed.pathname === '/api/update' ? updateResult : updateStatus;
+          if (!data) return { ok: false, status: 404, json: async () => ({}) };
+          return { ok: true, status: 200, json: async () => structuredClone(data) };
         }
         const q = parsed.searchParams;
         requests.push(Object.fromEntries(q));
@@ -504,6 +530,7 @@ export async function bootApp({
     requests,
     betaRequests,
     betaStore,
+    updateRequests,
     store,
     intervals,
     timeouts,

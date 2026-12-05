@@ -1420,7 +1420,7 @@ button.waste-row:focus-visible {
   color: var(--cm-fg-muted);
 }
 
-/* Beta tab: opt-in agent features. */
+/* Settings tab: the Updates and Beta groups (Beta = opt-in agent features). */
 .beta-list {
   list-style: none;
   margin: 0;
@@ -1568,4 +1568,138 @@ button.waste-row:focus-visible {
 
 .compact-status.window {
   color: var(--c-ttl-warn);
+}
+
+/* In-page hover tooltip: webview hosts don't reliably draw native `title` tooltips. */
+.cm-tip {
+  position: fixed;
+  z-index: 100;
+  max-width: min(320px, calc(100vw - 12px));
+  padding: 6px 8px;
+  background: var(--cm-card);
+  color: var(--cm-fg);
+  border: 1px solid var(--cm-card-border);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+  font: 12px/1.45 var(--cm-font);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.cm-tip[hidden] {
+  display: none;
+}
+
+/* Update check: a banner above the tabs and a toggle under Settings. */
+.update-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 6px 6px 6px 10px;
+  border: 1px solid var(--cm-card-border);
+  border-radius: 8px;
+  background: var(--cm-card);
+  font-size: 12px;
+  color: var(--cm-fg-2);
+}
+
+.update-banner.is-failed .update-banner-text {
+  color: var(--c-ttl-bust);
+}
+
+.update-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.update-btn {
+  flex: 0 0 auto;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 3px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--primary, #007acc);
+  color: var(--primary-foreground, #fff);
+  cursor: pointer;
+}
+
+.update-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.update-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.update-btn:focus-visible,
+.update-dismiss:focus-visible {
+  outline: 1px solid var(--cm-ring);
+  outline-offset: 1px;
+}
+
+.update-dismiss {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--cm-fg-muted);
+  cursor: pointer;
+}
+
+.update-dismiss:hover {
+  background: var(--cm-hover);
+  color: var(--cm-fg);
+}
+
+.settings-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 2px 8px;
+}
+
+.settings-group + .settings-group {
+  margin-top: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--cm-border);
+}
+
+.update-check {
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--primary, #007acc);
+  cursor: pointer;
+}
+
+.update-check:focus-visible {
+  outline: 1px solid var(--cm-ring);
+  outline-offset: 1px;
+}
+
+.beta-row:has(.update-check:focus-visible) .beta-tip {
+  opacity: 1;
+  visibility: visible;
+}
+
+#update-status:empty {
+  display: none;
+}
+
+#update-status {
+  padding-left: 8px;
+}
+
+#update-status.is-failed {
+  color: var(--c-ttl-bust);
 }

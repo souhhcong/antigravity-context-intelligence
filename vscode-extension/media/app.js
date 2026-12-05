@@ -48,7 +48,7 @@
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
   const tabParam = params.get('tab');
-  const initialTab = tabParam === 'history' ? 'history' : tabParam === 'cache' ? 'cache' : tabParam === 'beta' ? 'beta' : 'overview';
+  const initialTab = tabParam === 'history' ? 'history' : tabParam === 'cache' ? 'cache' : tabParam === 'settings' || tabParam === 'beta' ? 'settings' : 'overview';
 
   const SURVIVAL_BANDS = [
     { id: '0-1m', label: '0–1m', minMs: 0, maxMs: 60_000, startFrac: 0, endFrac: 0.115 },
@@ -308,50 +308,26 @@
     return out;
   }
 
-  const TASK_NOTES = {
-    building: 'leans later: building needs verbatim history',
-    understanding: 'leans later: code understanding needs verbatim history',
-    pr: 'leans earlier: PR driving needs little verbatim history',
-  };
-
-  /** Whether the plan weighs tokens equally or by what each kind costs. */
-  function compactionWeightingText(p) {
-    const w = p.weights;
-    if (p.weighting !== 'dollar' || !w) return 'Token-weighted: no pricing for this model, so cached re-reads count as much as fresh input';
-    const r = w.rates || {};
-    const rate = (v) => `$${Number(v || 0).toFixed(Number(v) < 1 ? 3 : 2).replace(/\.?0+$/, '')}`;
-    return `Dollar-weighted${w.estimated ? ' (estimated prices)' : ''}: cached re-reads ${rate(r.cachedInput)} vs fresh input ${rate(r.input)} (${Math.round(w.input)}×) and output ${rate(r.output)} (${Math.round(w.output)}×) per MTok`;
-  }
-
-  /** Why the Auto alert sits where it does, from the user's own numbers. */
-  function compactionPlanText(plan, raw = state.snapshot?.compactionPlan || plan) {
+  /** What the Auto alert's target means for the user, and what it was learned from. */
+  function compactionPlanText(plan) {
     if (!plan) return '';
     const p = plan.params || {};
-    const lines = [
-      `Heuristic estimate: optimal ~${fmtTok(raw.optimum)} · near-optimal band ${fmtTok(raw.lo)}–${fmtTok(raw.hi)} · floor ${fmtTok(raw.floor)}`,
+    const plural = (n, w) => `${Number(n).toLocaleString('en-US')} ${w}${n === 1 ? '' : 's'}`;
+    const parts = [
+      `Compacting around ${fmtLimit(plan.target)} is cheapest for how you work: later, every turn re-reads more context; earlier, you pay to rebuild what the summary dropped.`,
     ];
-    const basis =
-      p.source === 'prior'
-        ? 'No compactions observed yet: using priors'
-        : `${p.source === 'learned' ? 'Learned' : 'Learning'} from ${p.compactions} compaction${p.compactions === 1 ? '' : 's'} across ${p.sessions} session${p.sessions === 1 ? '' : 's'}`;
-    lines.push(
-      `${basis} (base ${fmtTok(p.S)}, +${fmtTok(p.D)}/turn${p.O > 0 ? `, ~${fmtTok(p.O)} out/turn` : ''}, summary ${fmtTok(p.SUMM)}, ~${Math.round(p.P)}-turn recovery${p.measuredP != null ? `, ${Math.round(p.measuredP)} measured` : ''})`,
-    );
-    lines.push(compactionWeightingText(p));
-    if (plan.taskProfile && TASK_NOTES[plan.task]) {
-      lines.push(`Task: ${plan.taskProfile.label} → ${fmtTok(raw.target)} (${TASK_NOTES[plan.task]})`);
+    if (plan.lo > 0 && plan.hi > plan.lo) {
+      parts.push(`Anywhere in ${fmtLimit(plan.lo)}–${fmtLimit(plan.hi)} costs about the same.`);
     }
-    if (plan.floorAboveCap) {
-      lines.push(`This window is too small: 85% of it (${fmtTok(plan.target)}) is below the floor (~${fmtTok(raw.floor)}), so every compaction costs more than it saves. Compact only to avoid running out`);
-    } else if (plan.capped) {
-      lines.push(`Capped at 85% of the window: ${fmtTok(plan.target)} (within 10% of that from ${fmtTok(plan.lo)})`);
+    if (plan.capped) parts.push('Held at 85% of the window to leave room.');
+    if (p.source === 'prior') {
+      parts.push("Based on typical sessions until you've compacted a few times.");
+    } else {
+      const from = `${plural(p.compactions, 'compaction')} in ${plural(p.sessions, 'session')}`;
+      parts.push(p.source === 'learned' ? `Learned from ${from}.` : `Still learning: ${from} so far.`);
     }
-    if (plan.coverage) {
-      lines.push(`Keeps ${Math.round(plan.coverage.atTarget * 100)}% of repeat file touches in reach (median gap ${fmtTok(plan.coverage.medianDistance)})`);
-    }
-    if (plan.readAmplification) lines.push(`Now reading ${plan.readAmplification.toLocaleString('en-US')} context tokens per output token`);
-    lines.push('Compacting too early costs more than compacting too late: below the floor, recovery eats the whole cycle.');
-    return lines.join('\n');
+    parts.push('It only alerts you; it never compacts for you.');
+    return parts.join(' ');
   }
 
   function resolveCompactTarget(limit, snap = state.snapshot) {
@@ -395,8 +371,8 @@
   }
 
   function switchTab(tabName) {
-    state.tab = ['history', 'cache', 'beta'].includes(tabName) ? tabName : 'overview';
-    const tabs = ['overview', 'history', 'cache', 'beta'];
+    state.tab = ['history', 'cache', 'settings'].includes(tabName) ? tabName : 'overview';
+    const tabs = ['overview', 'history', 'cache', 'settings'];
     for (const name of tabs) {
       const active = state.tab === name;
       $(`tabbtn-${name}`).classList.toggle('active', active);
@@ -445,8 +421,7 @@
       opt.classList.toggle('active', opt.dataset.compact === state.compactSetting);
       if (opt.dataset.compact === 'auto') {
         const plan = snap ? compactionPlanFor(snap, limit) : null;
-        const tag = plan?.params?.source === 'learned' ? 'Learned' : 'Est.';
-        opt.textContent = plan ? `Auto (${tag} ~${fmtLimit(plan.target)})` : 'Auto';
+        opt.textContent = plan ? `Auto (~${fmtLimit(plan.target)})` : 'Auto';
         opt.title = plan ? compactionPlanText(plan) : 'Learn the cheapest compaction point from your transcripts';
       }
     }
@@ -478,7 +453,7 @@
     statusEl.classList.remove('window');
 
     if (auto && plan) {
-      btn.title = `${compactionPlanText(plan)}\nClick to change`;
+      btn.title = compactionPlanText(plan);
     } else if (target && plan && target < plan.floor) {
       btn.title = `Below the learned floor (~${fmtTok(plan.floor)}): compacting this early costs more than it saves. Auto suggests ~${fmtTok(plan.target)}`;
     } else {
@@ -934,28 +909,29 @@
     if (manualMs > 0) {
       return `Manual ${fmtDurationShort(manualMs)} TTL · Click to change`;
     }
-    if (!ttlProfile || ttlProfile.source === 'prior') {
-      const n = ttlProfile?.sampleCount || 0;
-      return `Default ~5m TTL · learning from your sessions (${n} gap${n === 1 ? '' : 's'} so far)`;
-    }
-    if (ttlProfile.source === 'lower-bound') {
-      return `Warm up to ${fmtDurationShort(ttlProfile.longestWarmMs)} (no cold miss yet) · estimating ~${fmtDurationShort(ttlProfile.ttlMs)}`;
-    }
-    const who = modelLabel ? ` for ${modelLabel}` : '';
-    if (ttlProfile.regime === 'variable') {
-      return `Variable LRU cache${who} · warm up to ${fmtDurationShort(ttlProfile.longestWarmMs)}, cold as early as ${fmtDurationShort(ttlProfile.shortestColdMs)} (${ttlProfile.sampleCount} gaps)`;
-    }
-    const coldPart = ttlProfile.coldCount > 0 && ttlProfile.shortestColdMs > 0
-      ? `, cold at ${fmtDurationShort(ttlProfile.shortestColdMs)}`
-      : '';
-    return `Learned ~${fmtDurationShort(ttlProfile.ttlMs)} TTL${who} (${ttlProfile.sampleCount} gaps · warm up to ${fmtDurationShort(ttlProfile.longestWarmMs)}${coldPart})`;
+    return `${modelLabel ? `${modelLabel}: ` : ''}${autoTtlEstimateText(ttlProfile)}`;
   }
 
   /** `Auto (…)` with the TTL Auto is estimating from one profile. */
   function autoTtlLabel(ttl) {
-    if (ttl?.source === 'learned' && ttl?.regime === 'variable') return `Auto (LRU ~${fmtTtlCompact(ttl.ttlMs)})`;
-    if (ttl?.source === 'learned' || ttl?.source === 'lower-bound') return `Auto (Learned ~${fmtTtlCompact(ttl.ttlMs)})`;
-    return `Auto (Est. ${fmtTtlCompact(DEFAULT_TTL_MS)})`;
+    const learned = ttl?.source === 'learned' || ttl?.source === 'lower-bound';
+    return `Auto (~${fmtTtlCompact(learned ? ttl.ttlMs : DEFAULT_TTL_MS)})`;
+  }
+
+  /** What the Auto TTL in `autoTtlLabel` means for the user, and what it was learned from. */
+  function autoTtlEstimateText(ttl) {
+    const n = Number(ttl?.sampleCount) || 0;
+    const pauses = `${n.toLocaleString('en-US')} pause${n === 1 ? '' : 's'}`;
+    const after = 'after, the next turn re-reads the whole context at full price.';
+    if (!ttl || ttl.source === 'prior') {
+      return `Assuming the cache lasts ~${fmtTtlCompact(DEFAULT_TTL_MS)} (a common default) until your sessions have enough pauses to learn from (${n} so far). Reply within that to reuse it; ${after}`;
+    }
+    const est = `~${fmtTtlCompact(ttl.ttlMs)}`;
+    if (ttl.source === 'lower-bound') {
+      return `Cache lasts at least ${est} after a turn: it hasn't expired in any pause yet. Reply within that to reuse it; ${after} Learned from ${pauses}.`;
+    }
+    const varies = ttl.regime === 'variable' ? ' Varies: some pauses stayed cached longer, some expired sooner.' : '';
+    return `Cache usually lasts ${est} after a turn. Reply within that to reuse it; ${after}${varies} Learned from ${pauses}.`;
   }
 
   /**
@@ -977,7 +953,7 @@
     models.forEach((m, i) => {
       const line = document.createElement('span');
       line.className = 'ttl-line';
-      line.title = `${m.modelName || 'Model'}: ${labels[i]}`;
+      line.title = `${m.modelName || 'Model'}: ${autoTtlEstimateText(m.ttl)}`;
       const dot = document.createElement('span');
       dot.className = 'cache-model-dot';
       dot.style.background = colorMap.get(m.modelName) || fallback;
@@ -998,6 +974,7 @@
       for (const opt of menu.querySelectorAll('.limit-opt')) {
         if (opt.dataset.ttl === 'auto') {
           opt.textContent = autoLabel;
+          opt.title = autoTtlEstimateText(ttl);
         }
         opt.classList.toggle('active', opt.dataset.ttl === state.ttlSetting);
       }
@@ -1010,7 +987,9 @@
         multiBtn.classList.remove('ttl-multi-lines');
         multiBtn.textContent = fmtTtlCompact(Number(state.ttlSetting));
       }
-      multiBtn.title = formatTtlTooltip(ttl, state.ttlSetting !== 'auto' ? Number(state.ttlSetting) : 0, '');
+      multiBtn.title = multiBtn.classList.contains('ttl-multi-lines')
+        ? 'Each model learns its own TTL: hover a line for what it means'
+        : formatTtlTooltip(ttl, state.ttlSetting !== 'auto' ? Number(state.ttlSetting) : 0, '');
     }
   }
 
@@ -2741,9 +2720,10 @@
       } else if (ttlProfile.source === 'prior') {
         ttlEl.textContent = 'Default 5m';
       } else {
-        const modeTag = ttlProfile.regime === 'variable' ? 'LRU' : ttlProfile.source === 'lower-bound' ? 'lower bound' : 'fixed';
-        ttlEl.textContent = `~${fmtDurationShort(ttlProfile.ttlMs)} (${modeTag})`;
+        const modeTag = ttlProfile.regime === 'variable' ? '' : ttlProfile.source === 'lower-bound' ? ' (lower bound)' : ' (fixed)';
+        ttlEl.textContent = `~${fmtDurationShort(ttlProfile.ttlMs)}${modeTag}`;
       }
+      ttlEl.parentElement.title = manualMs > 0 ? `Manual ${fmtDurationShort(manualMs)} TTL` : autoTtlEstimateText(ttlProfile);
     }
     const rangeEl = $('curve-stat-range');
     if (rangeEl) {
@@ -2913,7 +2893,7 @@
   $('tabbtn-overview').addEventListener('click', () => switchTab('overview'));
   $('tabbtn-history').addEventListener('click', () => switchTab('history'));
   $('tabbtn-cache').addEventListener('click', () => switchTab('cache'));
-  $('tabbtn-beta').addEventListener('click', () => switchTab('beta'));
+  $('tabbtn-settings').addEventListener('click', () => switchTab('settings'));
   switchTab(state.tab);
 
   // Collapsible sections
@@ -3848,6 +3828,297 @@
     });
   }
 
+  // Update check for the Antigravity plugin, on unless the user unchecks
+  // "Check for updates" under Settings. The IDE extension's host updates it
+  // from the Marketplace / Open VSX, so it hides all of this.
+  const UPDATE_CHECK_KEY = 'agy-ctx-update-check';
+  const UPDATE_DISMISS_KEY = 'agy-ctx-update-dismissed';
+  const UPDATE_RECHECK_MS = 6 * 3_600_000;
+  const UPDATE_RELOAD_MS = 1_200;
+  const UPDATE_RESTART_POLL_MS = 1_000;
+  const UPDATE_RESTART_TRIES = 30;
+  const updatesSupported = window.sidecar?.host !== 'vscode';
+  const updateCheckBox = $('update-check');
+  const updateStatusEl = $('update-status');
+  const updateBanner = $('update-banner');
+  const updateBannerText = $('update-banner-text');
+  const updateBtn = $('update-btn');
+  let updateInfo = null;
+  let updateBusy = false;
+  let updateTimer = 0;
+
+  function updateCheckOn() {
+    return storageGet(UPDATE_CHECK_KEY) !== '0';
+  }
+
+  // fetch() rejects with a bare TypeError ("Failed to fetch", "Load failed")
+  // when the sidecar is gone, e.g. Antigravity restarted it mid-click.
+  function unreachable(err) {
+    return err instanceof TypeError || /failed to fetch|load failed|networkerror|timed out/i.test(String(err?.message || err));
+  }
+  const SIDECAR_GONE = 'Couldn’t reach the Context sidecar. Reopen the pane, then retry.';
+
+  // Antigravity proxies the pane's requests to the sidecar, so while the
+  // sidecar is down (restarting) the proxy answers 502/503/504 instead of the
+  // connection dropping.
+  function sidecarDown(res) {
+    return Boolean(res) && res.status >= 500;
+  }
+
+  function updateFetch(path, method = 'GET') {
+    const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+    return f(path, method === 'GET' ? { method } : { method, headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  }
+
+  async function updateRequest(path, method = 'GET') {
+    const res = await updateFetch(path, method);
+    if (sidecarDown(res)) throw Object.assign(new Error(`${path}: ${res.status}`), { sidecarDown: true });
+    if (!res.ok) throw new Error(`${path}: ${res.status}`);
+    const body = await res.json();
+    if (!body || typeof body !== 'object' || !('current' in body)) throw new Error(`${path}: unexpected reply`);
+    return body;
+  }
+
+  function setUpdateStatus(text, failed = false) {
+    if (!updateStatusEl) return;
+    updateStatusEl.textContent = text || '';
+    updateStatusEl.classList.toggle('is-failed', Boolean(failed));
+  }
+
+  function showBanner(text, { failed = false, button = true, canUpdate = true, title = '' } = {}) {
+    if (!updateBanner) return;
+    updateBannerText.textContent = text;
+    updateBanner.classList.toggle('is-failed', failed);
+    updateBtn.hidden = !button;
+    updateBtn.disabled = !canUpdate || updateBusy;
+    if (title) updateBtn.setAttribute('title', title);
+    else updateBtn.removeAttribute('title');
+    updateBanner.classList.remove('hidden');
+  }
+
+  function hideBanner() {
+    updateBanner?.classList.add('hidden');
+  }
+
+  function renderUpdate(info) {
+    updateInfo = info;
+    if (!info || !updateCheckOn()) {
+      hideBanner();
+      setUpdateStatus('');
+      return;
+    }
+    if (info.error) setUpdateStatus(info.error, true);
+    else if (info.updateAvailable) setUpdateStatus(`v${info.current} installed · v${info.latest} available`);
+    else if (info.latest) setUpdateStatus(`v${info.current} · up to date`);
+    else setUpdateStatus(`v${info.current}`);
+    if (info.updateAvailable && storageGet(UPDATE_DISMISS_KEY) !== info.latest) {
+      showBanner(`Context Monitor v${info.latest} is available`, {
+        canUpdate: info.canUpdate,
+        title: info.canUpdate ? `Runs agy plugin install to update from v${info.current}` : info.reason || '',
+      });
+    } else if (!updateBusy) {
+      hideBanner();
+    }
+  }
+
+  async function checkUpdates(force = false) {
+    clearTimeout(updateTimer);
+    if (!updatesSupported || !updateCheckOn()) return null;
+    try {
+      renderUpdate(await updateRequest(`/api/update-status${force ? '?force=1' : ''}`));
+    } catch (err) {
+      renderUpdate(null);
+      setUpdateStatus(unreachable(err) || err?.sidecarDown ? SIDECAR_GONE : 'Update check is unavailable in this host.', true);
+    }
+    updateTimer = setTimeout(() => checkUpdates(false), UPDATE_RECHECK_MS);
+    return updateInfo;
+  }
+
+  // Antigravity restarts the sidecar as soon as agy replaces the plugin, which
+  // can drop the /api/update request before it answers. So a lost connection
+  // mid-update means "restarting": wait for the sidecar to come back and ask
+  // it which version is now installed.
+  async function awaitRestart(previous, target) {
+    for (let i = 0; i < UPDATE_RESTART_TRIES; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, UPDATE_RESTART_POLL_MS));
+      let res;
+      try {
+        res = await updateFetch('/api/update-status?force=1');
+      } catch (err) {
+        if (unreachable(err)) continue;
+        return { ok: false, error: `Update failed: ${err?.message || err}` };
+      }
+      if (sidecarDown(res)) continue;
+      if (res.status === 404) {
+        // Either the proxy has no sidecar to send to yet, or the sidecar is
+        // back as a build without the update check (an older release). Only
+        // the second answers /api/context, which every version serves.
+        let up = false;
+        try {
+          up = (await updateFetch('/api/context')).ok;
+        } catch {
+          up = false;
+        }
+        if (up) return { ok: true, current: target };
+        continue;
+      }
+      if (!res.ok) return { ok: false, error: `Update failed: /api/update-status: ${res.status}` };
+      let info = null;
+      try {
+        info = await res.json();
+      } catch {
+        info = null;
+      }
+      const now = info?.current;
+      if (now && now !== previous) return { ...info, ok: true, current: now };
+      return { ...(info || {}), ok: false, error: `The update didn’t install. Still on v${previous}.` };
+    }
+    return { ok: false, restartLost: true, error: 'Context Monitor didn’t come back after updating. Reopen the pane.' };
+  }
+
+  async function runPluginUpdate() {
+    if (updateBusy || !updateInfo?.canUpdate) return null;
+    updateBusy = true;
+    const previous = updateInfo.current;
+    const target = updateInfo.latest;
+    showBanner(`Updating to v${target}…`, { button: true, canUpdate: false });
+    let result = null;
+    try {
+      result = await updateRequest('/api/update', 'POST');
+    } catch {
+      // Our sidecar always answers /api/update with a 200 and a JSON result, so
+      // anything else (a dropped connection, a proxy error page) means it went
+      // away mid-request: Antigravity restarts it as soon as agy replaces the
+      // plugin. The version it comes back with says whether the update landed.
+      showBanner(`Installing v${target}… Context Monitor is restarting.`, { button: false });
+      result = await awaitRestart(previous, target);
+    }
+    updateBusy = false;
+    if (result.ok) {
+      showBanner(`Updated to v${result.current}. Reloading…`, { button: false });
+      setUpdateStatus(`v${result.current} · up to date`);
+      setTimeout(() => window.location?.reload?.(), UPDATE_RELOAD_MS);
+    } else {
+      showBanner(result.error || 'Update failed.', { failed: true, button: !result.restartLost, canUpdate: Boolean(result.canUpdate ?? true) });
+      updateBtn.textContent = 'Retry';
+    }
+    return result;
+  }
+
+  if (!updatesSupported) {
+    $('sec-updates')?.remove();
+    updateBanner?.remove();
+  } else {
+    $('sec-updates')?.classList.remove('hidden');
+    if (updateCheckBox) {
+      updateCheckBox.checked = updateCheckOn();
+      updateCheckBox.addEventListener('change', () => {
+        storageSet(UPDATE_CHECK_KEY, updateCheckBox.checked ? '1' : '0');
+        if (updateCheckBox.checked) {
+          setUpdateStatus('Checking…');
+          checkUpdates(true);
+        } else {
+          clearTimeout(updateTimer);
+          renderUpdate(null);
+        }
+      });
+    }
+    updateBtn?.addEventListener('click', () => {
+      updateBtn.textContent = 'Update';
+      runPluginUpdate();
+    });
+    $('update-dismiss')?.addEventListener('click', () => {
+      if (updateInfo?.latest) storageSet(UPDATE_DISMISS_KEY, updateInfo.latest);
+      hideBanner();
+    });
+  }
+
+  // Hover tooltips for the selectable controls. Webview hosts (Antigravity's
+  // side pane, the browser preview) don't reliably draw native `title`
+  // tooltips, so these show their title in an in-page tooltip. The title moves to
+  // data-tip while shown, so the native one never doubles it, and comes back
+  // on leave unless the app set a new one in the meantime.
+  const tip = document.createElement('div');
+  tip.setAttribute('id', 'cm-tip');
+  tip.className = 'cm-tip';
+  tip.setAttribute('role', 'tooltip');
+  tip.hidden = true;
+  document.body.appendChild(tip);
+  let tipEl = null;
+  let tipTimer = 0;
+  let tipWatch = 0;
+
+  function tipText(el) {
+    const fresh = el.getAttribute('title');
+    if (fresh) {
+      el.dataset.tip = fresh;
+      el.removeAttribute('title');
+    }
+    return el.dataset.tip || '';
+  }
+
+  function placeTip() {
+    if (!tipEl) return;
+    const r = tipEl.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    const t = tip.getBoundingClientRect();
+    const left = Math.max(6, Math.min(r.left + r.width / 2 - t.width / 2, vw - t.width - 6));
+    const below = r.bottom + 6;
+    const top = below + t.height > vh - 6 && r.top - t.height - 6 > 6 ? r.top - t.height - 6 : below;
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  }
+
+  function showTip(el) {
+    const text = tipText(el);
+    if (!text) return;
+    tip.textContent = text;
+    tip.hidden = false;
+    placeTip();
+    // Titles that change while hovered (live countdowns) update in place.
+    clearInterval(tipWatch);
+    tipWatch = setInterval(() => {
+      if (tipEl !== el) return;
+      if (el.getAttribute('title')) {
+        tip.textContent = tipText(el);
+        placeTip();
+      }
+    }, 500);
+  }
+
+  function hideTip() {
+    clearTimeout(tipTimer);
+    clearInterval(tipWatch);
+    if (tipEl && !tipEl.getAttribute('title') && tipEl.dataset.tip) {
+      tipEl.setAttribute('title', tipEl.dataset.tip);
+    }
+    tipEl = null;
+    tip.hidden = true;
+  }
+
+  document.addEventListener('mouseover', (e) => {
+    // Context limit, Compact alert, TTL window and their menu options.
+    const el = e.target?.closest?.('[title], [data-tip]');
+    if (el && !el.closest('.limit-btn, .limit-opt')) {
+      hideTip();
+      return;
+    }
+    if (el === tipEl) return;
+    hideTip();
+    if (!el) return;
+    if (!el.getAttribute('title') && !el.dataset.tip) return;
+    tipEl = el;
+    tipText(el);
+    tipTimer = setTimeout(() => showTip(el), 350);
+  });
+  document.addEventListener('mouseout', (e) => {
+    if (tipEl && !(e.relatedTarget && tipEl.contains?.(e.relatedTarget))) hideTip();
+  });
+  for (const type of ['mousedown', 'keydown', 'scroll', 'blur']) {
+    window.addEventListener?.(type, hideTip, true);
+  }
+
   // Test-only seam: the node:test harness passes a hooks object in; browsers never do.
   if (window.__agyCtxTestHooks && typeof window.__agyCtxTestHooks === 'object') {
     Object.assign(window.__agyCtxTestHooks, {
@@ -3873,10 +4144,15 @@
       mapGapToX,
       SURVIVAL_BANDS,
       loadBeta,
+      checkUpdates,
+      runPluginUpdate,
       resolveAutoLimit,
+      showTip,
+      hideTip,
     });
   }
 
   poll().then(schedulePoll);
   loadBeta();
+  checkUpdates(false);
 })();
