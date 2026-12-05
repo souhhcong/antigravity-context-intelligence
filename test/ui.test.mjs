@@ -1774,7 +1774,7 @@ test('the Auto TTL reads Auto (~Xm), and its hover tooltips say how each estimat
   const lines = app.$('ttl-multi-btn').querySelectorAll('.ttl-line');
   assert.deepEqual(lines.map((l) => l.textContent), ['Auto (~10m)', 'Auto (~12m)', 'Auto (~5m)']);
   assert.equal(lines[0].title, 'A: Cache usually lasts ~10m after a turn. Reply within that to reuse it; after, the next turn re-reads the whole context at full price. Varies: some pauses stayed cached longer, some expired sooner. Learned from 12 pauses.');
-  assert.equal(lines[1].title, "B: Cache lasts at least ~12m after a turn: it hasn't expired in any pause yet. Reply within that to reuse it; after, the next turn re-reads the whole context at full price. Learned from 4 pauses.");
+  assert.equal(lines[1].title, "B: Cache lasted at least 10m after a turn: it hasn't expired in any pause yet, so Auto estimates ~12m. Reply within that to reuse it; after, the next turn re-reads the whole context at full price. Learned from 4 pauses.");
   assert.equal(lines[2].title, 'C: Assuming the cache lasts ~5m (a common default) until your sessions have enough pauses to learn from (1 so far). Reply within that to reuse it; after, the next turn re-reads the whole context at full price.');
   for (const l of lines) {
     assert.doesNotMatch(l.textContent + l.title, /LRU/);

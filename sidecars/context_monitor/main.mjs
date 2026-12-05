@@ -76,7 +76,7 @@ app.api('/api/beta-config', () => parserMod.loadBetaConfig(), 'GET');
 app.api('/api/beta-config', (data) => parserMod.saveBetaConfig(data), 'POST');
 
 // Update check (on by default; the pane stops calling it once "Check for updates" is off).
-app.api('/api/update-status', (data) => checkForUpdate({ force: data?.force === '1' || data?.force === true }), 'GET');
+app.api('/api/update-status', (data) => checkForUpdate({ force: data?.force === '1' || data?.force === true, local: data?.local === '1' || data?.local === true }), 'GET');
 app.api('/api/update', (data) => runUpdate({ requested: typeof data?.expected === 'string' ? data.expected : undefined }), 'POST');
 
 app.run();

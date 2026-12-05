@@ -435,6 +435,7 @@ export async function bootApp({
   const betaStore = { ...beta };
   // Models /api/update-status and /api/update (also kept out of `requests`).
   const updateRequests = [];
+  const updateBodies = [];
   let current = snapshot;
   const timeouts = [];
   const intervals = [];
@@ -470,6 +471,7 @@ export async function bootApp({
         if (parsed.pathname === '/api/update-status' || parsed.pathname === '/api/update') {
           const method = init.method || 'GET';
           updateRequests.push({ path: parsed.pathname, method, force: parsed.searchParams.get('force') });
+          if (init.body) updateBodies.push(JSON.parse(init.body));
           const data = parsed.pathname === '/api/update' ? updateResult : updateStatus;
           if (!data) return { ok: false, status: 404, json: async () => ({}) };
           return { ok: true, status: 200, json: async () => structuredClone(data) };
@@ -531,6 +533,7 @@ export async function bootApp({
     betaRequests,
     betaStore,
     updateRequests,
+    updateBodies,
     store,
     intervals,
     timeouts,

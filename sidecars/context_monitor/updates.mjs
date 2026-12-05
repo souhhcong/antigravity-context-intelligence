@@ -74,7 +74,7 @@ const NOT_UPDATABLE = {
   unmanaged: 'This copy was not installed by agy plugin install, so it can’t update itself.',
 };
 
-const state = { latest: null, releaseUrl: '', checkedAtMs: 0, lastAttemptMs: 0, error: '', inFlight: null };
+const state = { latest: null, tag: '', releaseUrl: '', checkedAtMs: 0, lastAttemptMs: 0, error: '', inFlight: null };
 let updateInFlight = null;
 // How the last Update in this sidecar process ended: { ok, error, current }.
 // A restarted sidecar starts with none, which the pane reads as "restarted".
@@ -82,7 +82,7 @@ let lastUpdate = null;
 
 /** Test seam: forget the cached release and any update attempt. */
 export function resetUpdateState() {
-  Object.assign(state, { latest: null, releaseUrl: '', checkedAtMs: 0, lastAttemptMs: 0, error: '', inFlight: null });
+  Object.assign(state, { latest: null, tag: '', releaseUrl: '', checkedAtMs: 0, lastAttemptMs: 0, error: '', inFlight: null });
   updateInFlight = null;
   lastUpdate = null;
 }
@@ -112,6 +112,7 @@ function statusFrom({ root, home }) {
  */
 export async function checkForUpdate({
   force = false,
+  local = false,
   nowMs = Date.now(),
   fetchImpl = globalThis.fetch,
   root = DEFAULT_ROOT,
@@ -120,6 +121,9 @@ export async function checkForUpdate({
 } = {}) {
   const fresh = state.checkedAtMs && nowMs - state.checkedAtMs < (force ? FORCE_MIN_MS : CHECK_TTL_MS);
   const backingOff = Boolean(state.error) && nowMs - state.lastAttemptMs < (force ? FORCE_MIN_MS : ERROR_BACKOFF_MS);
+  // A local check only reads what's installed: used while waiting for a
+  // restart, so a slow GitHub can't delay it.
+  if (local) return statusFrom({ root, home });
   if (!state.inFlight && !fresh && !backingOff && typeof fetchImpl === 'function') {
     state.lastAttemptMs = nowMs;
     state.inFlight = (async () => {
@@ -133,6 +137,7 @@ export async function checkForUpdate({
         const tag = String(body?.tag_name || '');
         if (!parseVersion(tag)) throw new Error('The latest release has no version tag');
         state.latest = tag.replace(/^v/, '');
+        state.tag = tag;
         state.releaseUrl = String(body?.html_url || `${REPO_URL}/releases/latest`);
         state.checkedAtMs = nowMs;
         state.error = '';
@@ -170,12 +175,16 @@ export function installErrorText(err, output = '') {
   return `Update failed: ${detail}`;
 }
 
+/** The `agy plugin install` target for one release tag: agy clones that tag. */
+export function releaseInstallUrl(tag) {
+  return `${REPO_URL}/tree/${tag}`;
+}
+
 /**
- * Re-installs the plugin from GitHub with `agy plugin install`, which
- * replaces the installed copy. Refuses unless this copy is agy-managed and a
- * newer release has been seen, and only reports success once the installed
- * plugin.json is newer than before: agy installs the repo's current release,
- * not a pinned tag, so the version on disk is the proof.
+ * Installs the release the pane showed with `agy plugin install <repo>/tree/<tag>`,
+ * which replaces the installed copy. Refuses unless this copy is agy-managed,
+ * a newer release has been seen and `requested` names it, and only reports
+ * success once the installed plugin.json is exactly that release.
  */
 export function runUpdate({
   root = DEFAULT_ROOT,
@@ -185,7 +194,8 @@ export function runUpdate({
   execFileImpl = execFile,
   requested,
 } = {}) {
-  if (updateInFlight) return updateInFlight;
+  // A second click for the same release joins the running install.
+  if (updateInFlight && requested && requested === state.latest) return updateInFlight;
   const kind = installKind({ root, home });
   if (kind !== 'managed') {
     return Promise.resolve({ ...statusFrom({ root, home }), ok: false, error: NOT_UPDATABLE[kind] });
@@ -197,14 +207,17 @@ export function runUpdate({
   }
   // The pane asks for the release it showed; if a newer one appeared since,
   // make the user look at it before installing.
-  if (requested && requested !== expected) {
-    return Promise.resolve({ ...statusFrom({ root, home }), ok: false, error: `A different release (v${expected}) is now the latest. Check it, then update.` });
+  if (requested !== expected) {
+    const error = requested
+      ? `A different release (v${expected}) is now the latest. Check it, then update.`
+      : 'Say which release to install.';
+    return Promise.resolve({ ...statusFrom({ root, home }), ok: false, error });
   }
   const bin = agyBin || findAgyBinary({ env, home });
   const attempt = new Promise((resolve) => {
     execFileImpl(
       bin,
-      ['plugin', 'install', REPO_URL],
+      ['plugin', 'install', releaseInstallUrl(state.tag || `v${expected}`)],
       { timeout: INSTALL_TIMEOUT_MS, maxBuffer: 1024 * 1024, env: { ...env, HOME: home } },
       (err, stdout, stderr) => {
         const output = `${stdout || ''}${stderr || ''}`.trim();
@@ -213,6 +226,8 @@ export function runUpdate({
         if (err) outcome = { ok: false, error: installErrorText(err, output) };
         else if (!after || compareVersions(after, before) <= 0) {
           outcome = { ok: false, error: `agy finished, but the installed version is still v${after || before}. Try again.` };
+        } else if (compareVersions(after, expected) !== 0) {
+          outcome = { ok: false, error: `agy installed v${after} instead of v${expected}. Check for updates, then try again.` };
         } else outcome = { ok: true, error: null };
         lastUpdate = { ...outcome, current: after || before };
         resolve({ ...outcome, previous: before, expected, current: after || before });

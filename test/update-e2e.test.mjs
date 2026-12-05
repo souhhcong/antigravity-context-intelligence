@@ -101,8 +101,10 @@ test(
     assert.equal(status.canUpdate, true);
     assert.equal(status.updateAvailable, true);
 
-    // 2. The Update button: agy re-installs from GitHub over the running copy.
-    const result = await app.posts.get('/api/update')({});
+    // 2. The Update button: agy installs that release's tag over the running copy.
+    // The pane always names the release it showed; an unnamed request is refused.
+    assert.equal((await app.posts.get('/api/update')({})).ok, false);
+    const result = await app.posts.get('/api/update')({ expected: latest });
     assert.equal(result.ok, true, result.error);
     assert.equal(result.previous, OLD_VERSION);
     assert.equal(result.current, latest);

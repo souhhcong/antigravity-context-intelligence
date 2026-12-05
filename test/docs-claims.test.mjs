@@ -145,7 +145,7 @@ test('the opt-in update check is the one network request, and the README says ho
   assert.equal(app, hours, 'pane re-check interval matches the sidecar cache');
   assert.ok(section.includes(`every ${hours} hours`), 'README states the check interval');
   assert.ok(section.includes('**Check for updates**') && read(`${sidecarDir}/index.html`).includes('>Check for updates<'));
-  assert.ok(updates.includes("['plugin', 'install', REPO_URL]") && section.includes('re-runs `agy plugin install`'));
+  assert.ok(updates.includes("['plugin', 'install', releaseInstallUrl(") && section.includes('re-runs `agy plugin install`'));
   assert.ok(section.includes('`git pull`') && updates.includes('git pull'));
   // Versions before the updater can't learn about it; the README tells them to reinstall once.
   const firstUpdaterBelow = /\*\*On v(\d+\.\d+\.\d+) or earlier\?\*\* Those versions have no update check/.exec(section)?.[1];

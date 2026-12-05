@@ -125,7 +125,7 @@ test('runUpdate runs agy with the HOME it checked, and succeeds only once a newe
   const agy = fakeAgy(plugin, { version: '1.4.0' });
   const pending = runUpdate({ root: plugin, home, agyBin: '/bin/agy', execFileImpl: agy.execFileImpl, requested: '1.4.0' });
   const r = await pending;
-  assert.deepEqual(agy.runs, [{ bin: '/bin/agy', args: ['plugin', 'install', REPO_URL], home }]);
+  assert.deepEqual(agy.runs, [{ bin: '/bin/agy', args: ['plugin', 'install', `${REPO_URL}/tree/v1.4.0`], home }]);
   assert.equal(r.ok, true);
   assert.equal(r.previous, '1.3.1');
   assert.equal(r.current, '1.4.0');
@@ -139,7 +139,7 @@ test('runUpdate: a zero-exit agy that leaves the old version is a failure, not "
   const { home, plugin } = pluginHome(t);
   await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
   const noop = fakeAgy(plugin);
-  const r = await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: noop.execFileImpl });
+  const r = await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: noop.execFileImpl, requested: '1.4.0' });
   assert.equal(noop.runs.length, 1);
   assert.equal(r.ok, false);
   assert.equal(r.error, 'agy finished, but the installed version is still v1.3.1. Try again.');
@@ -149,7 +149,16 @@ test('runUpdate: a zero-exit agy that leaves the old version is a failure, not "
   resetUpdateState();
   await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
   const older = fakeAgy(plugin, { version: '1.2.0' });
-  assert.equal((await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: older.execFileImpl })).ok, false);
+  assert.equal((await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: older.execFileImpl, requested: '1.4.0' })).ok, false);
+
+  // Nor is a newer release other than the one the pane offered.
+  resetUpdateState();
+  writeFileSync(join(plugin, 'plugin.json'), JSON.stringify({ version: '1.3.1' }));
+  await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
+  const other = fakeAgy(plugin, { version: '1.3.2' });
+  const wrong = await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: other.execFileImpl, requested: '1.4.0' });
+  assert.equal(wrong.ok, false);
+  assert.equal(wrong.error, 'agy installed v1.3.2 instead of v1.4.0. Check for updates, then try again.');
 });
 
 test('runUpdate reports while it runs, so a restarting pane can tell "installing" from "didn\'t install"', async (t) => {
@@ -163,7 +172,8 @@ test('runUpdate reports while it runs, so a restarting pane can tell "installing
       cb(null, '', '');
     };
   };
-  const pending = runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: slow });
+  const pending = runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: slow, requested: '1.4.0' });
+  assert.equal(runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: slow, requested: '1.4.0' }), pending, 'a second click joins the install');
   const during = await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 2_000 });
   assert.equal(during.updating, true);
   assert.equal(during.current, '1.3.1');
@@ -181,7 +191,16 @@ test('runUpdate refuses without a pending newer release, or when the release cha
   assert.match(unchecked.error, /No newer release to install/);
 
   await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.3.1'), nowMs: 1_000 });
-  assert.match((await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: agy.execFileImpl })).error, /No newer release/);
+  assert.match((await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: agy.execFileImpl, requested: '1.3.1' })).error, /No newer release/);
+
+  // The request must name the release: a missing or empty one is refused.
+  resetUpdateState();
+  await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
+  for (const requested of [undefined, '']) {
+    const r = await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: agy.execFileImpl, requested });
+    assert.equal(r.ok, false);
+    assert.equal(r.error, 'Say which release to install.');
+  }
 
   resetUpdateState();
   await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.5.0'), nowMs: 1_000 });
@@ -196,7 +215,7 @@ test('runUpdate surfaces agy errors and never runs agy over a symlinked checkout
   const { home, plugin } = pluginHome(t);
   await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
   const fail = fakeAgy(plugin, { err: new Error('exit 1'), stderr: 'Error: could not clone repository\n' });
-  const r = await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: fail.execFileImpl });
+  const r = await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: fail.execFileImpl, requested: '1.4.0' });
   assert.equal(r.ok, false);
   assert.equal(r.error, 'Update failed: could not clone repository');
 
@@ -209,7 +228,7 @@ test('runUpdate surfaces agy errors and never runs agy over a symlinked checkout
   symlinkSync(checkout, linkedHome.plugin);
   await checkForUpdate({ root: checkout, home: linkedHome.home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
   const never = fakeAgy(checkout, { version: '1.4.0' });
-  const refused = await runUpdate({ root: checkout, home: linkedHome.home, execFileImpl: never.execFileImpl });
+  const refused = await runUpdate({ root: checkout, home: linkedHome.home, execFileImpl: never.execFileImpl, requested: '1.4.0' });
   assert.equal(never.runs.length, 0);
   assert.equal(refused.ok, false);
   assert.match(refused.error, /git pull/);
@@ -444,17 +463,106 @@ test('a 404 while the sidecar is still gone is not mistaken for an older build',
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
   assert.equal(app.timeouts.filter((x) => x.ms === 1_000).length, 2, 'kept waiting after the first 404');
-  assert.equal(app.$('update-banner-text').textContent, 'Update installed. Reloading…');
+  assert.equal(app.$('update-banner-text').textContent, 'Context Monitor came back on an older version, not v1.4.0. Try again.');
 });
 
-test('a sidecar that comes back without the update check is the new install: reload', async () => {
+test('a sidecar that comes back without the update check is an older build, not the update', async () => {
   const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
   restartingSidecar(app, ['down', 404]);
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
-  // An older build can't say its version, so the pane doesn't claim one.
-  assert.equal(app.$('update-banner-text').textContent, 'Update installed. Reloading…');
-  assert.ok(reloadTimer(app));
+  assert.equal(app.$('update-banner-text').textContent, 'Context Monitor came back on an older version, not v1.4.0. Try again.');
+  assert.ok(app.$('update-banner').classList.contains('is-failed'));
+  assert.equal(reloadTimer(app), undefined);
+});
+
+test('after a restart, a downgrade, a different release or an unfinished install is never success', async () => {
+  const cases = [
+    [{ ...AVAILABLE, current: '1.2.0', updateAvailable: true, lastUpdate: { ok: false, error: 'Update failed: boom', current: '1.2.0' } }, 'Update failed: boom'],
+    [{ ...AVAILABLE, current: '1.3.2', updateAvailable: true }, 'v1.3.2 is installed instead of v1.4.0. Check for updates, then try again.'],
+  ];
+  for (const [reply, text] of cases) {
+    const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+    restartingSidecar(app, [reply], { down: 504 });
+    app.$('update-btn').dispatchEvent({ type: 'click' });
+    await runRestartWaits(app);
+    assert.equal(app.$('update-banner-text').textContent, text);
+    assert.equal(reloadTimer(app), undefined);
+  }
+  // The new version on disk while the old sidecar still says "updating": wait.
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  restartingSidecar(app, [{ ...AVAILABLE, current: '1.4.0', updating: true }, { ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down: 504 });
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await runRestartWaits(app);
+  assert.equal(app.timeouts.filter((x) => x.ms === 1_000).length, 2, 'waited out the unfinished install');
+  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
+});
+
+test('the restart wait asks only for the local install, never GitHub', async () => {
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  const asked = [];
+  restartingSidecar(app, ['down', { ...AVAILABLE, current: '1.4.0', updateAvailable: false }]);
+  const f = app.win.sidecar.fetch;
+  app.win.sidecar.fetch = (url, init) => (asked.push(String(url)), f(url, init));
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await runRestartWaits(app);
+  assert.deepEqual(asked.filter((u) => u.startsWith('/api/update-status')), ['/api/update-status?local=1', '/api/update-status?local=1']);
+});
+
+test('a probe whose body stalls times out and the wait goes on', async () => {
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  restartingSidecar(app, [{ ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down: 504 });
+  const f = app.win.sidecar.fetch;
+  let stalled = false;
+  app.win.sidecar.fetch = async (url, init) => {
+    if (String(url).startsWith('/api/update-status') && !stalled) {
+      stalled = true;
+      return { ok: true, status: 200, json: () => new Promise(() => {}) };
+    }
+    return f(url, init);
+  };
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await flush();
+  await flush();
+  app.timeouts.find((x) => x.ms === 1_000).fn();
+  await flush();
+  const probeTimer = app.timeouts.find((x) => x.ms === 4_000);
+  assert.ok(probeTimer, 'the probe, body included, is bounded');
+  probeTimer.fn();
+  await runRestartWaits(app);
+  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
+});
+
+test('a stalled Update request is bounded, then falls back to the restart wait', async () => {
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  restartingSidecar(app, [{ ...AVAILABLE, current: '1.4.0', updateAvailable: false }]);
+  const f = app.win.sidecar.fetch;
+  app.win.sidecar.fetch = (url, init) => (String(url) === '/api/update' ? new Promise(() => {}) : f(url, init));
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await flush();
+  const postTimer = app.timeouts.find((x) => x.ms === 200_000);
+  assert.ok(postTimer, 'the POST has a deadline');
+  postTimer.fn();
+  await flush();
+  assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Monitor is restarting.');
+  await runRestartWaits(app);
+  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
+});
+
+test('when the release moved on, both Update buttons offer the new one', async () => {
+  const app = await bootApp({
+    snapshot: SNAP,
+    updateStatus: AVAILABLE,
+    updateResult: { ...AVAILABLE, latest: '1.5.0', ok: false, error: 'A different release (v1.5.0) is now the latest. Check it, then update.' },
+  });
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(app.$('update-banner-text').textContent, 'A different release (v1.5.0) is now the latest. Check it, then update.');
+  assert.equal(app.$('update-btn').textContent, 'Update to v1.5.0');
+  assert.equal(app.$('update-settings-btn').textContent, 'Update to v1.5.0');
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.deepEqual(app.updateBodies, [{ expected: '1.4.0' }, { expected: '1.5.0' }]);
 });
 
 test('an old-version answer while agy is still installing keeps waiting (504, then installing, then done)', async () => {

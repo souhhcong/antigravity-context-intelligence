@@ -938,7 +938,9 @@
     }
     const est = `~${fmtTtlCompact(ttl.ttlMs)}`;
     if (ttl.source === 'lower-bound') {
-      return `Cache lasts at least ${est} after a turn: it hasn't expired in any pause yet. Reply within that to reuse it; ${after} Learned from ${pauses}.`;
+      // Only the longest cached pause is observed; Auto's estimate extrapolates past it.
+      const seen = Number(ttl.longestWarmMs) > 0 ? `${fmtTtlCompact(ttl.longestWarmMs)}` : est;
+      return `Cache lasted at least ${seen} after a turn: it hasn't expired in any pause yet, so Auto estimates ${est}. Reply within that to reuse it; ${after} Learned from ${pauses}.`;
     }
     const varies = ttl.regime === 'variable' ? ' Varies: some pauses stayed cached longer, some expired sooner.' : '';
     return `Cache usually lasts ${est} after a turn. Reply within that to reuse it; ${after}${varies} Learned from ${pauses}.`;
@@ -3858,6 +3860,8 @@
   const UPDATE_PROBE_TIMEOUT_MS = 4_000;
   const UPDATE_RESTART_DEADLINE_MS = 120_000;
   const UPDATE_RESTART_TRIES = 60;
+  // agy gets 180s to install; past this the POST is treated as lost.
+  const UPDATE_POST_TIMEOUT_MS = 200_000;
   // A sidecar that is up, idle and still on the old version this many times
   // in a row restarted without the new release landing.
   const UPDATE_STALE_ANSWERS = 3;
@@ -3898,13 +3902,42 @@
     return f(path, method === 'GET' ? { method } : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   }
 
-  // One probe while waiting for a restart: never hangs longer than the timeout.
-  function probe(path) {
+  /** Rejects with a TypeError ("timed out", read as unreachable) after `ms`. */
+  function withTimeout(promise, ms) {
     let timer = 0;
     const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new TypeError('probe timed out')), UPDATE_PROBE_TIMEOUT_MS);
+      timer = setTimeout(() => reject(new TypeError('timed out')), ms);
     });
-    return Promise.race([updateFetch(path), timeout]).finally(() => clearTimeout(timer));
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  /** `major.minor.patch` comparator, like the sidecar's; unparseable compares equal. */
+  function compareVersions(a, b) {
+    const pa = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(a || ''));
+    const pb = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(b || ''));
+    if (!pa || !pb) return 0;
+    for (let i = 1; i <= 3; i += 1) if (Number(pa[i]) !== Number(pb[i])) return Number(pa[i]) - Number(pb[i]);
+    return 0;
+  }
+
+  // One probe while waiting for a restart, body included: never hangs longer
+  // than the timeout. Resolves to { res, info } (info null for non-JSON).
+  function probe(path) {
+    return withTimeout(
+      (async () => {
+        const res = await updateFetch(path);
+        let info = null;
+        if (res.ok) {
+          try {
+            info = await res.json();
+          } catch {
+            info = null;
+          }
+        }
+        return { res, info };
+      })(),
+      UPDATE_PROBE_TIMEOUT_MS,
+    );
   }
 
   async function updateRequest(path, method = 'GET', body) {
@@ -4004,14 +4037,16 @@
   // mid-update means "restarting": wait for the sidecar to come back and ask
   // it which version is now installed. Each probe is bounded, and so is the
   // whole wait.
-  async function awaitRestart(previous) {
+  async function awaitRestart(previous, target) {
     const deadline = Date.now() + UPDATE_RESTART_DEADLINE_MS;
     let stale = 0;
     for (let i = 0; i < UPDATE_RESTART_TRIES && Date.now() < deadline; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, UPDATE_RESTART_POLL_MS));
       let res;
+      let info;
       try {
-        res = await probe('/api/update-status?force=1');
+        // local=1: the installed version only, never a GitHub round trip.
+        ({ res, info } = await probe('/api/update-status?local=1'));
       } catch (err) {
         if (unreachable(err)) continue;
         return { ok: false, error: `Update failed: ${err?.message || err}` };
@@ -4019,27 +4054,19 @@
       if (sidecarDown(res)) continue;
       if (res.status === 404) {
         // Either the proxy has no sidecar to send to yet, or the sidecar is
-        // back as a build without the update check (an older release), which
-        // can't say its version. Only the second answers /api/context, which
-        // every version serves.
+        // back as a build without the update check: one older than the
+        // version this pane came from, so the update didn't land. Only the
+        // second answers /api/context, which every version serves.
         let up = false;
         try {
-          up = (await probe('/api/context')).ok;
+          up = (await probe('/api/context')).res.ok;
         } catch {
           up = false;
         }
-        if (up) return { ok: true, current: null };
+        if (up) return { ok: false, error: `Context Monitor came back on an older version, not v${target}. Try again.` };
         continue;
       }
       if (!res.ok) return { ok: false, error: `Update failed: /api/update-status: ${res.status}` };
-      let info = null;
-      try {
-        info = await res.json();
-      } catch {
-        info = null;
-      }
-      const now = info?.current;
-      if (now && now !== previous) return { ...info, ok: true, current: now };
       // Still installing in the old sidecar: keep waiting.
       if (info?.updating) {
         stale = 0;
@@ -4047,6 +4074,11 @@
       }
       // The old sidecar finished the attempt and said how it went.
       if (info?.lastUpdate && info.lastUpdate.ok === false) return { ...info, ok: false, error: info.lastUpdate.error };
+      const now = info?.current;
+      if (now && now !== previous) {
+        if (compareVersions(now, target) === 0) return { ...info, ok: true, current: now };
+        return { ...info, ok: false, error: `v${now} is installed instead of v${target}. Check for updates, then try again.` };
+      }
       stale += 1;
       if (stale >= UPDATE_STALE_ANSWERS) {
         return { ...(info || {}), ok: false, error: `The update didn’t install. Still on v${previous}.` };
@@ -4064,25 +4096,39 @@
     showBanner(`Updating to v${target}…`, { button: true, canUpdate: false });
     let result = null;
     try {
-      result = await updateRequest('/api/update', 'POST', { expected: target });
+      result = await withTimeout(updateRequest('/api/update', 'POST', { expected: target }), UPDATE_POST_TIMEOUT_MS);
     } catch {
       // Our sidecar always answers /api/update with a 200 and a JSON result, so
       // anything else (a dropped connection, a proxy error page) means it went
       // away mid-request: Antigravity restarts it as soon as agy replaces the
       // plugin. The version it comes back with says whether the update landed.
       showBanner(`Installing v${target}… Context Monitor is restarting.`, { button: false });
-      result = await awaitRestart(previous);
+      result = await awaitRestart(previous, target);
     }
     updateBusy = false;
-    if (result.ok) {
-      const done = result.current ? `Updated to v${result.current}.` : 'Update installed.';
-      showBanner(`${done} Reloading…`, { button: false });
-      if (result.current) setUpdateStatus(`v${result.current} · up to date`);
+    // Success means the release the pane offered is what's installed now.
+    if (result.ok && compareVersions(result.current, target) === 0) {
+      showBanner(`Updated to v${result.current}. Reloading…`, { button: false });
+      setUpdateStatus(`v${result.current} · up to date`);
       if (updateSettingsBtn) updateSettingsBtn.hidden = true;
       setTimeout(() => window.location?.reload?.(), UPDATE_RELOAD_MS);
     } else {
-      showBanner(result.error || 'Update failed.', { failed: true, button: !result.restartLost, canUpdate: Boolean(result.canUpdate ?? true) });
-      updateBtn.textContent = 'Retry';
+      const error = result.ok ? `v${result.current || '?'} is installed instead of v${target}. Check for updates, then try again.` : result.error;
+      // The sidecar's reply carries its current view of the release (say, a
+      // newer one appeared): adopt it, so the next click asks for that one.
+      if (result && 'current' in result && 'updateAvailable' in result) {
+        updateInfo = { ...updateInfo, ...result };
+        delete updateInfo.ok;
+        delete updateInfo.error;
+        renderUpdate(updateInfo);
+      }
+      const retry = updateInfo?.updateAvailable && updateInfo.latest !== target ? `Update to v${updateInfo.latest}` : 'Retry';
+      showBanner(error || 'Update failed.', {
+        failed: true,
+        button: !result.restartLost && Boolean(updateInfo?.updateAvailable),
+        canUpdate: Boolean(updateInfo?.canUpdate),
+      });
+      updateBtn.textContent = retry;
       renderSettingsUpdate(updateInfo);
     }
     return result;
