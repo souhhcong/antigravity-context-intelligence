@@ -53,6 +53,8 @@ Then open the **+** menu in Antigravity's right-hand pane and select **Context**
 
 **Check for updates** under **Settings** is on by default: the pane asks GitHub for the latest release every 6 hours and, when one is newer, shows a banner with an **Update** button. Uncheck it to stop the check. **Update** re-runs `agy plugin install`, which replaces the installed copy, and reloads the pane. To update by hand, run the install command again. A plugin installed as a symlink to a local checkout is never replaced: update it with `git pull`.
 
+**On v1.3.1 or earlier?** Those versions have no update check, so update once by hand by running the install command above again. It replaces your installed copy; from then on, the pane offers each new release.
+
 ### Antigravity IDE / VS Code
 
 The IDE doesn't host aux-pane sidecars, so a companion extension in [`vscode-extension/`](vscode-extension/README.md) reuses the same parser and UI, with a Status Bar indicator and session switcher. Install **Antigravity Context & Cache Monitor** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor) or [Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor):

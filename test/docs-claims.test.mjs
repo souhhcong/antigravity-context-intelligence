@@ -133,7 +133,7 @@ test('the opt-in update check is the one network request, and the README says ho
     .filter((f) => NET.test(read(`${sidecarDir}/${f}`)));
   assert.deepEqual(netFiles, ['updates.mjs'], 'only updates.mjs may reach the network');
   const updates = read(`${sidecarDir}/updates.mjs`);
-  const section = /### Updating\n([\s\S]*?)\n## /.exec(readme)?.[1] || '';
+  const section = /### Updating\r?\n([\s\S]*?)\r?\n## /.exec(readme)?.[1] || '';
   assert.match(updates, /LATEST_RELEASE_API = 'https:\/\/api\.github\.com\/repos\/[^']+\/releases\/latest'/);
   // On by default; unchecking stores '0' and the pane stops asking the sidecar.
   assert.match(appJs, /storageGet\(UPDATE_CHECK_KEY\) !== '0'/);
@@ -147,6 +147,10 @@ test('the opt-in update check is the one network request, and the README says ho
   assert.ok(section.includes('**Check for updates**') && read(`${sidecarDir}/index.html`).includes('>Check for updates<'));
   assert.ok(updates.includes("['plugin', 'install', REPO_URL]") && section.includes('re-runs `agy plugin install`'));
   assert.ok(section.includes('`git pull`') && updates.includes('git pull'));
+  // Versions before the updater can't learn about it; the README tells them to reinstall once.
+  const firstUpdaterBelow = /\*\*On v(\d+\.\d+\.\d+) or earlier\?\*\* Those versions have no update check/.exec(section)?.[1];
+  assert.ok(firstUpdaterBelow, 'README has the one-time manual update note');
+  assert.ok(section.includes('running the install command above again'));
   assert.ok(readme.includes(`plugin install ${/REPO_URL = '([^']+)'/.exec(updates)[1]}`), 'README install command matches REPO_URL');
 });
 
