@@ -545,6 +545,10 @@ export function runBenchmark(opts) {
   }
 
   assertPluginNotInstalled(opts);
+  // Check the caller's workspace itself: copying it outside git can turn a
+  // linked .agents (a Windows junction, say) into a plain folder, so the
+  // check on each disposable copy alone would not see it.
+  pluginStageDir(opts.worktreeBase, opts.pluginName);
 
   const controlRuns = [];
   const treatmentRuns = [];

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
@@ -401,7 +401,14 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
     const linkedBase = join(tempDir, 'linked');
     mkdirSync(linkedBase, { recursive: true });
     symlinkSync(outside, join(linkedBase, '.agents'), DIR_LINK);
-    assert.throws(() => runBenchmark(runArgs(['--worktree-base', linkedBase])), /Refusing to stage plugins under .*\.agents/);
+    // Refused in the caller's workspace before anything is copied: a copy can
+    // turn the link into a plain folder (Windows junctions do).
+    const callsBefore = readFileSync(callsLog, 'utf8');
+    assert.throws(
+      () => runBenchmark(runArgs(['--worktree-base', linkedBase])),
+      (err) => err.message.includes(`Refusing to stage plugins under ${join(realpathSync(linkedBase), '.agents')}:`),
+    );
+    assert.equal(readFileSync(callsLog, 'utf8'), callsBefore, 'agy never ran');
     assert.equal(readFileSync(join(outside, 'plugins', 'context-monitor', 'keep.txt'), 'utf8'), 'precious');
     // A symlink at the plugin path itself is unlinked, not followed.
     const linkedPlugin = join(tempDir, 'linked-plugin');
