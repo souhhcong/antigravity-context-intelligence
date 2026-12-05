@@ -561,6 +561,30 @@ test('a failed restart with an empty release cache keeps Retry', async () => {
   assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
 });
 
+test('a GitHub error during the Retry re-check keeps the known release and Retry', async () => {
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  const fresh = { ...AVAILABLE, latest: null, updateAvailable: false, lastUpdate: null };
+  restartingSidecar(app, [fresh, fresh, fresh], { down: 504 });
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await runRestartWaits(app);
+  const asked = [];
+  const githubDown = { ...fresh, error: 'GitHub is having trouble (503). Will retry later.' };
+  app.win.sidecar.fetch = async (url) => {
+    asked.push(String(url));
+    return { ok: true, status: 200, json: async () => structuredClone(githubDown) };
+  };
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await flush();
+  await flush();
+  assert.deepEqual(asked, ['/api/update-status?force=1'], 'never POSTs without a successful re-check');
+  assert.equal(app.$('update-banner-text').textContent, 'GitHub is having trouble (503). Will retry later.');
+  assert.ok(!app.$('update-banner').classList.contains('hidden'));
+  assert.ok(!app.$('update-btn').hidden);
+  assert.equal(app.$('update-btn').textContent, 'Retry');
+  assert.equal(app.$('update-settings-btn').textContent, 'Update to v1.4.0');
+  assert.ok(!app.$('update-settings-btn').hidden && !app.$('update-settings-btn').disabled);
+});
+
 test('restart replies that say nothing about the version never end the wait early', async () => {
   // 404s with a healthy /api/context, broken up by a 502; a proxy 401; a
   // non-JSON 200s: none is evidence of an older build or the old version.

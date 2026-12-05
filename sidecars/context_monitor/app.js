@@ -4131,14 +4131,17 @@
       } catch {
         fresh = null;
       }
-      if (fresh) updateNeedsRecheck = false;
+      // The check itself failed (GitHub down, rate limited): it says nothing
+      // about the release, so keep the one we know and keep Retry.
+      const checked = fresh && fresh.latest && !fresh.error ? fresh : null;
+      if (checked) updateNeedsRecheck = false;
       // Nothing to install any more, or a different release than the one
       // offered: show that instead of installing.
-      if (!fresh || !fresh.updateAvailable || !fresh.canUpdate || !sameVersion(fresh.latest, target)) {
+      if (!checked || !checked.updateAvailable || !checked.canUpdate || !sameVersion(checked.latest, target)) {
         updateBusy = false;
-        if (fresh) renderUpdate(fresh);
+        if (checked) renderUpdate(checked);
         else {
-          showBanner(SIDECAR_GONE, { failed: true });
+          showBanner(fresh?.error || SIDECAR_GONE, { failed: true });
           updateBtn.textContent = 'Retry';
           renderSettingsUpdate(updateInfo);
         }
