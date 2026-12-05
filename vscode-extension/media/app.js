@@ -3870,7 +3870,7 @@
   // in a row restarted without the new release landing.
   const UPDATE_STALE_ANSWERS = 3;
   // A sidecar that answers /api/context but not /api/update-status this many
-  // times in a row is an older build (one just starting may briefly 404).
+  // times in a row predates the update check (one just starting may briefly 404).
   const UPDATE_LEGACY_ANSWERS = 3;
   const updatesSupported = window.sidecar?.host !== 'vscode';
   const updateCheckBox = $('update-check');
@@ -4071,10 +4071,10 @@
       if (res.status === 404) {
         tries += 1;
         // Either the proxy has no sidecar to send to yet, or the sidecar is
-        // back as a build without the update check: one older than the
-        // version this pane came from. Only a running sidecar answers
+        // back as a build without the update check (a release from before
+        // it), which can't say its version. Only a running sidecar answers
         // /api/context, and a new one may answer it a moment before its
-        // update route, so ask a few times before calling it older.
+        // update route, so ask a few times before giving up on the version.
         let up = false;
         try {
           up = (await probe('/api/context')).res.ok;
@@ -4083,7 +4083,7 @@
         }
         legacy = up ? legacy + 1 : 0;
         if (legacy >= UPDATE_LEGACY_ANSWERS) {
-          return { ok: false, error: `Context Monitor came back on an older version, not v${target}. Try again.` };
+          return { ok: false, restartLost: true, error: `Context Monitor restarted, but it can’t report its version, so v${target} isn’t confirmed. Reopen the pane to check.` };
         }
         continue;
       }

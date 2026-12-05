@@ -502,16 +502,17 @@ test('a 404 while the sidecar is still gone is not mistaken for an older build',
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
   assert.equal(app.timeouts.filter((x) => x.ms === 1_000).length, 4, 'kept waiting after the first 404');
-  assert.equal(app.$('update-banner-text').textContent, 'Context Monitor came back on an older version, not v1.4.0. Try again.');
+  assert.equal(app.$('update-banner-text').textContent, 'Context Monitor restarted, but it can’t report its version, so v1.4.0 isn’t confirmed. Reopen the pane to check.');
 });
 
-test('a sidecar that comes back without the update check is an older build, not the update', async () => {
+test('a sidecar that comes back without the update check can\'t confirm the update', async () => {
   const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
   restartingSidecar(app, ['down', 404, 404, 404]);
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
-  assert.equal(app.$('update-banner-text').textContent, 'Context Monitor came back on an older version, not v1.4.0. Try again.');
+  assert.equal(app.$('update-banner-text').textContent, 'Context Monitor restarted, but it can’t report its version, so v1.4.0 isn’t confirmed. Reopen the pane to check.');
   assert.ok(app.$('update-banner').classList.contains('is-failed'));
+  assert.ok(app.$('update-btn').hidden, 'no Retry: the restarted build can\'t take one');
   assert.equal(reloadTimer(app), undefined);
 });
 
