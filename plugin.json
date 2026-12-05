@@ -1,7 +1,7 @@
 {
   "name": "context-monitor",
   "displayName": "Context Monitor",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Live context window, token, cost, and prompt cache monitor in Antigravity's side pane. Tracks token breakdown, cache TTL and bust causes, optimal compaction timing, orchestrator savings, subagent usage, and turn history using 0 extra LLM tokens.",
   "author": {
     "name": "souhhcong",
