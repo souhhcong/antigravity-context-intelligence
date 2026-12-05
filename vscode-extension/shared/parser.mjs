@@ -1670,10 +1670,27 @@ export function inferAutoCompactLimit(rawModel, { env = typeof process !== 'unde
   return hit && hit[1] < windowTokens ? { tokens: hit[1], source: 'default' } : null;
 }
 
-/** The window context is measured against: the auto-compact point when there is one. */
+/**
+ * How far past the auto-compact point context may run before that point is
+ * taken not to apply to the session (an override set elsewhere, an older
+ * transcript). Observed compactions land within ~2% of it.
+ */
+export const AUTO_COMPACT_SLACK = 1.1;
+const AUTO_LIMIT_TIERS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
+
+/**
+ * The window context is measured against (the panel's and status bar's
+ * `Auto`): the auto-compact point while context stays near it, else the
+ * model's window, rounded up to a standard tier if context ran past even that.
+ * app.js and extension.cjs carry copies of this rule; a test keeps them equal.
+ */
 export function effectiveContextLimit(snapshot) {
-  const auto = Number(snapshot?.autoCompactLimit) || 0;
-  return auto > 0 ? auto : Number(snapshot?.modelContextLimit) || 0;
+  const autoCompact = Number(snapshot?.autoCompactLimit) || 0;
+  const peak = Number(snapshot?.cache?.peakContext) || Number(snapshot?.currentContext) || 0;
+  if (autoCompact > 0 && peak <= autoCompact * AUTO_COMPACT_SLACK) return autoCompact;
+  const base = Number(snapshot?.modelContextLimit) || 200_000;
+  if (peak <= base) return base;
+  return AUTO_LIMIT_TIERS.find((tier) => peak <= tier) || AUTO_LIMIT_TIERS[AUTO_LIMIT_TIERS.length - 1];
 }
 
 /**

@@ -31,7 +31,7 @@ function resolveAutoLimit(snap) {
   // context ran well past it (then it did not apply to this session).
   const autoCompact = Number(snap?.autoCompactLimit) || 0;
   const peak = snap?.cache?.peakContext || snap?.currentContext || 0;
-  if (autoCompact > 0 && peak <= autoCompact * 1.1) return autoCompact;
+  if (autoCompact > 0 && peak <= autoCompact * 1.1) return autoCompact; // AUTO_COMPACT_SLACK in parser.mjs
   const base = snap?.modelContextLimit || 200_000;
   if (peak <= base) return base;
   for (const tier of AUTO_TIERS) {
@@ -851,6 +851,7 @@ module.exports = {
   activate,
   deactivate,
   // Pure helpers, exported for tests.
+  resolveAutoLimit,
   buildStatusBarView,
   buildBridgeScript,
   cacheWarmth,

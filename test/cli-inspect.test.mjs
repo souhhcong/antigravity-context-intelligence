@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
@@ -11,6 +11,7 @@ import {
   evaluateCompactionStatus,
   formatReportText,
   parseArgs,
+  resolveSnapshot,
 } from '../skills/context-intelligence/scripts/inspect.mjs';
 import { clearParserCaches, parseTranscript } from '../sidecars/context_monitor/parser.mjs';
 
@@ -249,4 +250,49 @@ test('CLI --help, --transcript, --conversation, sandbox fallback, and error exit
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('the active transcript stays found when its brain folder is readable but not listable', (t) => {
+  const root = makeTempDir();
+  t.after(() => {
+    try {
+      chmodSync(join(root, 'active', 'brain'), 0o755);
+    } catch {}
+    rmSync(root, { recursive: true, force: true });
+  });
+  const convId = 'abababab-1111-2222-3333-444444444444';
+  const write = (app, id) => {
+    const logs = join(root, app, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, 'transcript_full.jsonl'), sampleTranscriptLines());
+  };
+  write('active', convId);
+  write('other', 'cdcdcdcd-1111-2222-3333-444444444444');
+  // Traversable, not listable: like a sandbox that grants the one session's path.
+  chmodSync(join(root, 'active', 'brain'), 0o311);
+  let listable = true;
+  try {
+    readdirSync(join(root, 'active', 'brain'));
+  } catch {
+    listable = false;
+  }
+  if (listable) return t.skip('this platform or user can list the folder anyway');
+
+  clearParserCaches();
+  const res = resolveSnapshot(
+    { conversation: convId, appDataDirs: [join(root, 'active'), join(root, 'other')] },
+    { env: {}, home: join(root, 'home') },
+  );
+  assert.equal(res.snapshot.hasData, true);
+  assert.equal(res.snapshot.currentContext, 152000);
+  assert.equal(res.appDataDir, join(root, 'active'));
+});
+
+test('the CLI falls back to the model window when context ran well past the auto-compact point', () => {
+  const snap = { hasData: true, modelContextLimit: 1_000_000, autoCompactLimit: 512_000, currentContext: 600_000, turnCount: 3, cache: {} };
+  const report = buildContextReport(snap, { nowMs: Date.now() });
+  assert.equal(report.window.limitTokens, 1_000_000);
+  assert.equal(report.window.usedPct, 0.6);
+  assert.equal(report.window.freeTokens, 400_000);
+  assert.doesNotMatch(formatReportText(report), /auto-compacts here/);
 });

@@ -7,7 +7,8 @@
   const TTL_STORAGE_KEY = 'agy-ctx-ttl';
   const LIMIT_PRESETS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
   // How far past the auto-compact point context may run before that point is
-  // taken not to apply (observed compactions land within ~2% of it).
+  // taken not to apply (observed compactions land within ~2% of it). Same rule
+  // as effectiveContextLimit in parser.mjs.
   const AUTO_COMPACT_SLACK = 1.1;
   const AUTO_TIERS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
   const TTL_PRESETS = new Set(['auto', '300000', '600000', '900000', '1800000', '3600000']);
@@ -3872,6 +3873,7 @@
       mapGapToX,
       SURVIVAL_BANDS,
       loadBeta,
+      resolveAutoLimit,
     });
   }
 

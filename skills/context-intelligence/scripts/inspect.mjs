@@ -268,11 +268,14 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
   const resolvedAppDataDir = appDataDirFromTranscriptPath(found.path) || candidateDirs[0] || '';
   const siblingBudgetMs = !opts.noSiblings && canListBrainDir(resolvedAppDataDir) ? 1500 : 0;
   // Learn from every app's sessions, as the side pane does (IDE and CLI
-  // sessions share models), so both suggest the same compaction point.
-  const learningDirs = [resolvedAppDataDir, ...candidateDirs].filter((d, i, all) => d && all.indexOf(d) === i && canListBrainDir(d));
+  // sessions share models), so both suggest the same compaction point. The
+  // active transcript's own folder always stays: in a sandbox it may be
+  // readable without being listable, and siblings are optional, it is not.
+  const otherDirs = candidateDirs.filter((d) => d && d !== resolvedAppDataDir && canListBrainDir(d));
+  const appDataDirs = resolvedAppDataDir ? [resolvedAppDataDir, ...otherDirs] : candidateDirs;
   const snapshot = readContextSnapshot(conversationId, {
     etag: '',
-    appDataDirs: learningDirs.length ? learningDirs : candidateDirs,
+    appDataDirs,
     siblingBudgetMs,
     nowMs,
   });

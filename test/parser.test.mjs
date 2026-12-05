@@ -322,7 +322,7 @@ test('auto-compact threshold: Gemini 4 defaults to 512K, AGY_CLI_AUTO_COMPACT_OV
   for (const bad of ['', '  ', 'x', '-5', '0', '12 tokens']) assert.equal(parseAutoCompactOverride(bad, 1_000_000), null, bad);
 
   assert.equal(effectiveContextLimit({ modelContextLimit: 1_000_000, autoCompactLimit: null }), 1_000_000);
-  assert.equal(effectiveContextLimit({}), 0);
+  assert.equal(effectiveContextLimit({}), 200_000, 'the panel default');
 });
 
 test('parseTranscript handles CHECKPOINT immediately and reconciles cleanly on next turn', () => {

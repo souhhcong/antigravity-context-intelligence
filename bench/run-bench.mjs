@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -105,7 +105,7 @@ export function parseBenchArgs(argv = []) {
       if (!Number.isFinite(v) || v < 0) throw new Error('Invalid --max-usd value (expected non-negative number)');
       opts.maxUsd = v;
     } else if (command === 'run' && flag === '--plugin-name') {
-      opts.pluginName = takeValue().trim();
+      opts.pluginName = validatePluginName(takeValue().trim());
     } else if (command === 'run' && flag === '--plugin-source') {
       opts.pluginSource = resolve(takeValue().trim());
     } else if (command === 'run' && flag === '--agy-bin') {
@@ -370,12 +370,48 @@ function invokeAgy(agyBin, args, cwd, env = process.env) {
   return spawnSync(cmd, fullArgs, { cwd, encoding: 'utf8', env });
 }
 
+/** A plugin name that is one plain path component (no separators, `.` or `..`). */
+export function validatePluginName(name) {
+  const n = String(name ?? '');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(n) || n.includes('..')) {
+    throw new Error(`Invalid --plugin-name "${n}": use a single directory name such as context-monitor`);
+  }
+  return n;
+}
+
+/**
+ * `<workDir>/.agents/plugins/<name>`, the folder a run deletes and stages
+ * into. Refuses an invalid name and a symlinked `.agents` or `.agents/plugins`
+ * (a workspace could point them anywhere), so nothing outside the disposable
+ * workspace is ever touched. A symlink at the plugin path itself is only
+ * unlinked, never followed.
+ */
+export function pluginStageDir(workDir, name) {
+  validatePluginName(name);
+  const root = realpathSync(workDir);
+  let dir = root;
+  for (const part of ['.agents', 'plugins']) {
+    dir = join(dir, part);
+    let st;
+    try {
+      st = lstatSync(dir);
+    } catch {
+      break; // Missing: nothing below it exists yet.
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing to stage plugins under ${dir}: it is not a plain directory inside the workspace`);
+    }
+  }
+  return join(root, '.agents', 'plugins', name);
+}
+
 /**
  * Copies the plugin into `<workDir>/.agents/plugins/<name>/`, the workspace
  * customization root Antigravity discovers first. Returns the staged path.
  */
 export function stagePlugin(source, workDir, name) {
-  const dest = join(workDir, '.agents', 'plugins', name);
+  const dest = pluginStageDir(workDir, name);
+  rmSync(dest, { recursive: true, force: true });
   mkdirSync(dest, { recursive: true });
   for (const entry of PLUGIN_ENTRIES) {
     const from = join(source, entry);
@@ -468,6 +504,7 @@ export function loadScenarios(scenariosPath = DEFAULT_SCENARIOS_PATH, { suite = 
 }
 
 export function runBenchmark(opts) {
+  validatePluginName(opts.pluginName);
   const scenarios = loadScenarios(opts.scenarios, { suite: opts.suite, tier: opts.tier });
   if (!scenarios.length) {
     throw new Error(`No scenarios matched suite="${opts.suite}"${opts.tier ? ` tier="${opts.tier}"` : ''}.`);
@@ -534,7 +571,8 @@ export function runBenchmark(opts) {
           runRecord = withIsolatedWorkDir(opts.worktreeBase, (workDir) => {
             // A copy already in the workspace (committed, or left in a plain
             // folder) would load in the control arm too: start every arm clean.
-            rmSync(join(workDir, '.agents', 'plugins', opts.pluginName), { recursive: true, force: true });
+            // rmSync removes a symlink itself rather than what it points to.
+            rmSync(pluginStageDir(workDir, opts.pluginName), { recursive: true, force: true });
             if (enabled) stagePlugin(opts.pluginSource, workDir, opts.pluginName);
             let conversationId = '';
             let agyError = '';

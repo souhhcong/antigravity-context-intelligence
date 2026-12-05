@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
@@ -386,6 +386,30 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
       assert.equal(failed.stoppedByBudget, true);
       assert.equal(failed.counts.treatment + failed.counts.treatmentErrors, 0, 'treatment never started');
     });
+
+    // Cleanup never leaves the disposable workspace: a bad name is refused
+    // up front, and so is a workspace whose .agents points elsewhere.
+    for (const bad of ['../x', 'a/b', 'a\\b', '..', '.', '', '/abs']) {
+      assert.throws(() => parseBenchArgs(['run', '--plugin-name', bad]), /Invalid --plugin-name/, bad);
+      assert.throws(() => runBenchmark({ ...runArgs(), pluginName: bad }), /Invalid --plugin-name/, bad);
+    }
+    // Junctions need no admin rights on Windows and lstat as symlinks too.
+    const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
+    const outside = join(tempDir, 'outside');
+    mkdirSync(join(outside, 'plugins', 'context-monitor'), { recursive: true });
+    writeFileSync(join(outside, 'plugins', 'context-monitor', 'keep.txt'), 'precious');
+    const linkedBase = join(tempDir, 'linked');
+    mkdirSync(linkedBase, { recursive: true });
+    symlinkSync(outside, join(linkedBase, '.agents'), DIR_LINK);
+    assert.throws(() => runBenchmark(runArgs(['--worktree-base', linkedBase])), /Refusing to stage plugins under .*\.agents/);
+    assert.equal(readFileSync(join(outside, 'plugins', 'context-monitor', 'keep.txt'), 'utf8'), 'precious');
+    // A symlink at the plugin path itself is unlinked, not followed.
+    const linkedPlugin = join(tempDir, 'linked-plugin');
+    mkdirSync(join(linkedPlugin, '.agents', 'plugins'), { recursive: true });
+    symlinkSync(join(outside, 'plugins', 'context-monitor'), join(linkedPlugin, '.agents', 'plugins', 'context-monitor'), DIR_LINK);
+    const unlinked = runBenchmark(runArgs(['--worktree-base', linkedPlugin, '--max-usd', '5']));
+    assert.equal(unlinked.counts.controlErrors + unlinked.counts.treatmentErrors, 0);
+    assert.equal(readFileSync(join(outside, 'plugins', 'context-monitor', 'keep.txt'), 'utf8'), 'precious');
 
     // Outside git, each arm runs in its own copy: the treatment's staged plugin
     // never reaches a later control, and the caller's folder is left untouched.
