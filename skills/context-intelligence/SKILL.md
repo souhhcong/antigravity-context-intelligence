@@ -24,7 +24,7 @@ node ./scripts/inspect.mjs --conversation "<conversation-id>" --app-data-dir "<a
 - Passing `--conversation` and `--app-data-dir` works inside Antigravity's standard terminal sandbox without directory listings.
 - Outside a sandbox, omitting `--conversation` inspects the most recent session automatically.
 - To drill into one area without spending extra tokens, add `--section hogs|waste|cache|compaction|subagents|cost|all` or `--json`.
-- If the CLI replies that self-inspection is turned off, do not retry: tell the user they can enable it under **Settings → Beta** in the Context Monitor side pane.
+- If the CLI replies that self-inspection is turned off, do not retry: tell the user they can enable it under **Settings → Beta** in the Context Intelligence side pane.
 
 ## Acting on the Telemetry
 

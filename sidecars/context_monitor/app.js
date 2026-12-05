@@ -2926,7 +2926,7 @@
   const CARD_WIDTH = 640;
   const CARD_PAD = 24;
   const CARD_FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
-  const CARD_ATTRIBUTION = 'Antigravity Context Monitor';
+  const CARD_ATTRIBUTION = 'Antigravity Context Intelligence';
   const CARD_PALETTES = {
     dark: {
       bg: '#18181b',
@@ -4004,7 +4004,7 @@
     // An update in progress owns the banner until it settles.
     if (updateBusy) return;
     if (info.updateAvailable && storageGet(UPDATE_DISMISS_KEY) !== info.latest) {
-      showBanner(`Context Monitor v${info.latest} is available`, {
+      showBanner(`Context Intelligence v${info.latest} is available`, {
         canUpdate: info.canUpdate,
         title: info.canUpdate ? `Runs agy plugin install to update from v${info.current}` : info.reason || '',
       });
@@ -4083,7 +4083,7 @@
         }
         legacy = up ? legacy + 1 : 0;
         if (legacy >= UPDATE_LEGACY_ANSWERS) {
-          return { ok: false, restartLost: true, error: `Context Monitor restarted, but it can’t report its version, so v${target} isn’t confirmed. Reopen the pane to check.` };
+          return { ok: false, restartLost: true, error: `Context Intelligence restarted, but it can’t report its version, so v${target} isn’t confirmed. Reopen the pane to check.` };
         }
         continue;
       }
@@ -4114,7 +4114,7 @@
         return { ...(info || {}), ok: false, error: `The update didn’t install. Still on v${previous}.` };
       }
     }
-    return { ok: false, restartLost: true, error: 'Context Monitor didn’t come back after updating. Reopen the pane.' };
+    return { ok: false, restartLost: true, error: 'Context Intelligence didn’t come back after updating. Reopen the pane.' };
   }
 
   async function runPluginUpdate() {
@@ -4156,7 +4156,7 @@
       // anything else (a dropped connection, a proxy error page) means it went
       // away mid-request: Antigravity restarts it as soon as agy replaces the
       // plugin. The version it comes back with says whether the update landed.
-      showBanner(`Installing v${target}… Context Monitor is restarting.`, { button: false });
+      showBanner(`Installing v${target}… Context Intelligence is restarting.`, { button: false });
       result = await awaitRestart(previous, target);
     }
     updateBusy = false;

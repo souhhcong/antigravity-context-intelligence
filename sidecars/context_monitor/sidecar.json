@@ -3,7 +3,7 @@
   "args": ["main.mjs"],
   "restart_policy": "always",
   "display_name": "Context",
-  "description": "Live view of the current conversation's context window size, token breakdown, cache stats, and turn history.",
+  "description": "Live context window, prompt cache, compaction timing, cost, subagent telemetry, and agent settings for the active Antigravity session.",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

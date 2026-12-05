@@ -450,7 +450,7 @@ test('a dropped connection mid-update waits for the restart, then reloads on the
   restartingSidecar(app, ['down', 'down', { ...AVAILABLE, current: '1.4.0', updateAvailable: false }]);
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await flush();
-  assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Monitor is restarting.');
+  assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Intelligence is restarting.');
   assert.ok(app.$('update-btn').hidden, 'no button while restarting');
   assert.ok(!app.$('update-banner').classList.contains('is-failed'));
 
@@ -466,7 +466,7 @@ for (const status of [502, 503, 504]) {
     restartingSidecar(app, ['down', 'down', { ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down: status });
     app.$('update-btn').dispatchEvent({ type: 'click' });
     await flush();
-    assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Monitor is restarting.');
+    assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Intelligence is restarting.');
     assert.ok(!app.$('update-banner').classList.contains('is-failed'), 'never shows a failure while restarting');
     await runRestartWaits(app);
     assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
@@ -479,7 +479,7 @@ test('a proxy that keeps answering 502 is still down, not a new install: no earl
   restartingSidecar(app, [], { down: 502 });
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
-  assert.equal(app.$('update-banner-text').textContent, 'Context Monitor didn’t come back after updating. Reopen the pane.');
+  assert.equal(app.$('update-banner-text').textContent, 'Context Intelligence didn’t come back after updating. Reopen the pane.');
   assert.equal(reloadTimer(app), undefined);
 });
 
@@ -489,7 +489,7 @@ test('any non-JSON answer to Update (here a 404 or 401 from the proxy) waits for
     restartingSidecar(app, [{ ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down });
     app.$('update-btn').dispatchEvent({ type: 'click' });
     await flush();
-    assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Monitor is restarting.', `on ${down}`);
+    assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Intelligence is restarting.', `on ${down}`);
     await runRestartWaits(app);
     assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…', `on ${down}`);
   }
@@ -502,7 +502,7 @@ test('a 404 while the sidecar is still gone is not mistaken for an older build',
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
   assert.equal(app.timeouts.filter((x) => x.ms === 1_000).length, 4, 'kept waiting after the first 404');
-  assert.equal(app.$('update-banner-text').textContent, 'Context Monitor restarted, but it can’t report its version, so v1.4.0 isn’t confirmed. Reopen the pane to check.');
+  assert.equal(app.$('update-banner-text').textContent, 'Context Intelligence restarted, but it can’t report its version, so v1.4.0 isn’t confirmed. Reopen the pane to check.');
 });
 
 test('a sidecar that comes back without the update check can\'t confirm the update', async () => {
@@ -510,7 +510,7 @@ test('a sidecar that comes back without the update check can\'t confirm the upda
   restartingSidecar(app, ['down', 404, 404, 404]);
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
-  assert.equal(app.$('update-banner-text').textContent, 'Context Monitor restarted, but it can’t report its version, so v1.4.0 isn’t confirmed. Reopen the pane to check.');
+  assert.equal(app.$('update-banner-text').textContent, 'Context Intelligence restarted, but it can’t report its version, so v1.4.0 isn’t confirmed. Reopen the pane to check.');
   assert.ok(app.$('update-banner').classList.contains('is-failed'));
   assert.ok(app.$('update-btn').hidden, 'no Retry: the restarted build can\'t take one');
   assert.equal(reloadTimer(app), undefined);
@@ -530,7 +530,7 @@ test('a long install keeps the pane waiting, with both buttons disabled, past th
   restartingSidecar(app, [...installing, { ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down: 504 });
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app, 50);
-  assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Monitor is restarting.');
+  assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Intelligence is restarting.');
   assert.ok(app.$('update-settings-btn').disabled, 'Settings Update stays disabled while installing');
   await runRestartWaits(app, 200);
   assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
@@ -669,7 +669,7 @@ test('a stalled Update request is bounded, then falls back to the restart wait',
   assert.ok(postTimer, 'the POST has a deadline');
   postTimer.fn();
   await flush();
-  assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Monitor is restarting.');
+  assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Intelligence is restarting.');
   await runRestartWaits(app);
   assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
 });
@@ -760,7 +760,7 @@ test('a sidecar that never comes back says to reopen the pane, and offers no Ret
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
   assert.equal(app.timeouts.filter((x) => x.ms === 1_000).length, 60, 'gives up after 60 tries');
-  assert.equal(app.$('update-banner-text').textContent, 'Context Monitor didn’t come back after updating. Reopen the pane.');
+  assert.equal(app.$('update-banner-text').textContent, 'Context Intelligence didn’t come back after updating. Reopen the pane.');
   assert.ok(app.$('update-btn').hidden);
   assert.equal(reloadTimer(app), undefined);
 });
