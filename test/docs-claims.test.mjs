@@ -1,5 +1,5 @@
-// Pins the factual claims in README.md and vscode-extension/README.md to the
-// code, so prose that drifts from the implementation fails CI instead of
+// Pins the factual claims in README.md, docs/MANUAL.md and vscode-extension/README.md
+// to the code, so prose that drifts from the implementation fails CI instead of
 // silently misleading users (and agents) who read it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -25,11 +25,29 @@ import {
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(repo, p), 'utf8');
 const json = (p) => JSON.parse(read(p));
-const READMES = ['README.md', 'vscode-extension/README.md'];
+const DOCS = ['README.md', 'docs/MANUAL.md', 'vscode-extension/README.md'];
 const readme = read('README.md');
+const manual = read('docs/MANUAL.md');
 const extReadme = read('vscode-extension/README.md');
 const appJs = read('sidecars/context_monitor/app.js');
 const extPkg = json('vscode-extension/package.json');
+
+const headingSlugs = (markdown) => {
+  const counts = new Map();
+  const slugs = new Set();
+  for (const [, raw] of markdown.matchAll(/^#{1,6}\s+(.+)$/gm)) {
+    const base = raw
+      .trim()
+      .toLowerCase()
+      .replace(/`([^`]*)`/g, '$1')
+      .replace(/[^\p{L}\p{N} -]/gu, '')
+      .replace(/ /g, '-');
+    const n = counts.get(base) || 0;
+    counts.set(base, n + 1);
+    slugs.add(n ? `${base}-${n}` : base);
+  }
+  return slugs;
+};
 
 const tok = (s) => {
   const m = /^(\d+(?:\.\d+)?)([KM])$/.exec(s);
@@ -42,13 +60,21 @@ const arrayConst = (name) => {
   return m[1].split(',').map((s) => s.trim().replace(/^'|'$/g, '').replace(/_/g, '')).filter(Boolean);
 };
 
-test('repo paths referenced in the READMEs exist', () => {
-  for (const file of READMES) {
+test('repo paths and anchors referenced in docs exist', () => {
+  for (const file of DOCS) {
     const base = dirname(join(repo, file));
     const text = read(file);
     const refs = new Set();
-    for (const [, p] of text.matchAll(/\]\((?!https?:|#)([^)\s]+)\)/g)) refs.add(join(base, p));
-    for (const [, p] of text.matchAll(/`((?:\.github|sidecars|skills|bench|hooks|vscode-extension|assets|test)\/[^`*\s]+)`/g)) refs.add(join(repo, p));
+    for (const [, href] of text.matchAll(/\]\((?!https?:)([^)\s]+)\)/g)) {
+      const [relPath, anchor] = href.split('#');
+      const target = relPath ? join(base, relPath) : join(repo, file);
+      refs.add(target);
+      if (anchor && target.endsWith('.md')) {
+        assert.ok(existsSync(target), `${file} references missing path ${relative(repo, target)}`);
+        assert.ok(headingSlugs(readFileSync(target, 'utf8')).has(anchor), `${file} references missing anchor #${anchor} in ${relative(repo, target)}`);
+      }
+    }
+    for (const [, p] of text.matchAll(/`((?:\.github|docs|sidecars|skills|bench|hooks|vscode-extension|assets|test)\/[^`*\s]+)`/g)) refs.add(join(repo, p));
     for (const [, p] of text.matchAll(/`(hooks\.json|plugin\.json)`/g)) refs.add(join(repo, p));
     for (const [, p] of text.matchAll(/node ((?:vscode-extension|sidecars)\/\S+\.m?js)/g)) refs.add(join(repo, p));
     assert.ok(refs.size > 0, `${file}: found no path references; did the extraction break?`);
@@ -125,7 +151,7 @@ test('"zero outbound network requests": parser, sidecar and extension host load 
   assert.doesNotMatch(read('sidecars/context_monitor/parser.mjs'), /(?<![.\w])fetch\(/);
 });
 
-test('the opt-in update check is the one network request, and the README says how it works', () => {
+test('the opt-in update check is the one network request, and the manual says how it works', () => {
   const sidecarDir = 'sidecars/context_monitor';
   const NET = /(?<![.\w])fetch\(|\bglobalThis\.fetch\b|['"]node:(?:https?|http2|net|tls|dgram|dns)['"]/;
   const netFiles = readdirSync(join(repo, sidecarDir))
@@ -133,63 +159,63 @@ test('the opt-in update check is the one network request, and the README says ho
     .filter((f) => NET.test(read(`${sidecarDir}/${f}`)));
   assert.deepEqual(netFiles, ['updates.mjs'], 'only updates.mjs may reach the network');
   const updates = read(`${sidecarDir}/updates.mjs`);
-  const section = /### Updating\r?\n([\s\S]*?)\r?\n## /.exec(readme)?.[1] || '';
+  const section = /### Updating\r?\n([\s\S]*?)\r?\n## /.exec(manual)?.[1] || '';
   assert.match(updates, /LATEST_RELEASE_API = 'https:\/\/api\.github\.com\/repos\/[^']+\/releases\/latest'/);
   // On by default; unchecking stores '0' and the pane stops asking the sidecar.
   assert.match(appJs, /storageGet\(UPDATE_CHECK_KEY\) !== '0'/);
-  assert.ok(section.includes('on by default') && section.includes('Uncheck it'), 'README says the check is on by default');
+  assert.ok(section.includes('on by default') && section.includes('Uncheck it'), 'manual says the check is on by default');
   assert.match(appJs, /if \(!updatesSupported \|\| !updateCheckOn\(\)\) return null;/);
 
   const hours = Number(/CHECK_TTL_MS = (\d+) \* 3_600_000/.exec(updates)?.[1]);
   const app = Number(/UPDATE_RECHECK_MS = (\d+) \* 3_600_000/.exec(appJs)?.[1]);
   assert.equal(app, hours, 'pane re-check interval matches the sidecar cache');
-  assert.ok(section.includes(`every ${hours} hours`), 'README states the check interval');
+  assert.ok(section.includes(`every ${hours} hours`), 'manual states the check interval');
   assert.ok(section.includes('**Check for updates**') && read(`${sidecarDir}/index.html`).includes('>Check for updates<'));
   assert.ok(updates.includes("['plugin', 'install', releaseInstallUrl(") && section.includes('re-runs `agy plugin install`'));
   assert.ok(section.includes('`git pull`') && updates.includes('git pull'));
-  // Versions before the updater can't learn about it; the README tells them to reinstall once.
+  // Versions before the updater can't learn about it; the manual tells them to reinstall once.
   const firstUpdaterBelow = /\*\*On v(\d+\.\d+\.\d+) or earlier\?\*\* Those versions have no update check/.exec(section)?.[1];
-  assert.ok(firstUpdaterBelow, 'README has the one-time manual update note');
+  assert.ok(firstUpdaterBelow, 'manual has the one-time manual update note');
   assert.ok(section.includes('running the install command above again'));
   assert.ok(readme.includes(`plugin install ${/REPO_URL = '([^']+)'/.exec(updates)[1]}`), 'README install command matches REPO_URL');
 });
 
-test('category list in the README matches the UI', () => {
-  const m = /across ((?:\*\*[^*]+\*\*[^*]*?)+)with linked/.exec(readme);
-  assert.ok(m, 'category sentence not found in README');
+test('category list in the manual matches the UI', () => {
+  const m = /across ((?:\*\*[^*]+\*\*[^*]*?)+)with linked/.exec(manual);
+  assert.ok(m, 'category sentence not found in manual');
   const named = [...m[1].matchAll(/\*\*([^*]+)\*\*/g)].map((x) => x[1]).sort();
   const ui = [...appJs.matchAll(/cat: '\w+', label: '([^']+)'/g)].map((x) => x[1]);
   assert.deepEqual(named, [...ui, 'Free space'].sort());
   assert.match(extReadme, new RegExp(`\\b${ui.length}-category breakdown`));
 });
 
-test('context ceiling and Compact alert presets in the README match app.js', () => {
-  const ceilings = /fixed ceilings \(([^)]*)\)/.exec(readme)[1].match(/`([^`]+)`/g).map((s) => tok(s.slice(1, -1)));
+test('context ceiling and Compact alert presets in the manual match app.js', () => {
+  const ceilings = /fixed ceilings \(([^)]*)\)/.exec(manual)[1].match(/`([^`]+)`/g).map((s) => tok(s.slice(1, -1)));
   assert.deepEqual(ceilings, arrayConst('LIMIT_PRESETS').map(Number));
 
   const presets = arrayConst('COMPACT_PRESETS');
   const tokens = presets.filter((p) => /^\d+$/.test(p)).map(Number);
   const pcts = presets.filter((p) => p.startsWith('pct:')).map((p) => Number(p.slice(4)));
-  const [, tLo, tHi, pLo, pHi] = /token \(`(\w+)`–`(\w+)`\) or percentage \(`(\d+)%`–`(\d+)%`\)/.exec(readme);
+  const [, tLo, tHi, pLo, pHi] = /token \(`(\w+)`–`(\w+)`\) or percentage \(`(\d+)%`–`(\d+)%`\)/.exec(manual);
   assert.equal(tok(tLo), Math.min(...tokens));
   assert.equal(tok(tHi), Math.max(...tokens));
   assert.equal(Number(pLo), Math.min(...pcts));
   assert.equal(Number(pHi), Math.max(...pcts));
 });
 
-test('numeric thresholds quoted in the README match parser constants', () => {
-  assert.match(readme, new RegExp(`in the ${COMPACTION_ROI_WINDOW} turns after compacting`));
-  assert.match(readme, new RegExp(`inherited context of ${HEAVY_SUBAGENT_START / 1000}K\\+ or run ${LONG_SUBAGENT_TURNS}\\+ turns`));
+test('numeric thresholds quoted in the manual match parser constants', () => {
+  assert.match(manual, new RegExp(`in the ${COMPACTION_ROI_WINDOW} turns after compacting`));
+  assert.match(manual, new RegExp(`inherited context of ${HEAVY_SUBAGENT_START / 1000}K\\+ or run ${LONG_SUBAGENT_TURNS}\\+ turns`));
   const parser = read('sidecars/context_monitor/parser.mjs');
   const maxSub = /const MAX_SUBAGENTS = (\d+);/.exec(parser)?.[1];
-  assert.ok(maxSub && readme.includes(`Rollups past ${maxSub} children`));
+  assert.ok(maxSub && manual.includes(`Rollups past ${maxSub} children`));
   const cap = /const MAX_TARGET_SHARE = ([\d.]+);/.exec(parser)?.[1];
-  assert.ok(cap && readme.includes(`capped at ${Math.round(Number(cap) * 100)}% of the window`));
+  assert.ok(cap && manual.includes(`capped at ${Math.round(Number(cap) * 100)}% of the window`));
 });
 
-test('the README Beta table matches the flags, UI labels, hook events and thresholds', () => {
-  const section = /## Beta Features \(opt-in\)([\s\S]*?)\n## /.exec(readme)?.[1];
-  assert.ok(section, 'Beta section not found in README');
+test('the manual Beta table matches the flags, UI labels, hook events and thresholds', () => {
+  const section = /## Beta Features \(opt-in\)([\s\S]*?)\n## /.exec(manual)?.[1];
+  assert.ok(section, 'Beta section not found in manual');
   const rows = [...section.matchAll(/^\| ([^|]+?) \| `(\w+)` \| (.+?) \| (.+?) \|$/gm)].map((m) => ({
     label: m[1],
     flag: m[2],
@@ -206,7 +232,7 @@ test('the README Beta table matches the flags, UI labels, hook events and thresh
   assert.match(html, new RegExp(`id="beta-meta"[^>]*>0/${BETA_FLAGS.length}<`));
   assert.ok(/id="tabbtn-settings"[^>]*>Settings</.test(html), 'Settings has its own tab');
   assert.ok(/<span class="sec-title">Beta<\/span><span id="beta-meta"/.test(html), 'Beta is a group under Settings');
-  assert.ok(section.includes('**Settings → Beta**'), 'README points to Settings → Beta');
+  assert.ok(section.includes('**Settings → Beta**'), 'manual points to Settings → Beta');
 
   for (const r of rows) {
     const event = Object.entries(BETA_HOOK_FLAGS).find(([, flags]) => flags.includes(r.flag))?.[0];
