@@ -401,6 +401,8 @@ export async function bootApp({
   storage = {},
   theme = 'dark',
   extraWindow = {},
+  beta = {},
+  betaFails = false,
 } = {}) {
   const dir = join(repoDir, 'sidecars', 'context_monitor');
   const html = readFileSync(join(dir, 'index.html'), 'utf-8');
@@ -418,6 +420,9 @@ export async function bootApp({
   }
 
   const requests = [];
+  // Models the server's /api/beta-config (kept out of `requests`, which tracks /api/context).
+  const betaRequests = [];
+  const betaStore = { ...beta };
   let current = snapshot;
   const timeouts = [];
   const intervals = [];
@@ -433,8 +438,17 @@ export async function bootApp({
       setItem: (k, v) => store.set(k, String(v)),
     },
     sidecar: {
-      fetch: async (url) => {
-        const q = new URL(url, 'http://local').searchParams;
+      fetch: async (url, init = {}) => {
+        const parsed = new URL(url, 'http://local');
+        if (parsed.pathname === '/api/beta-config') {
+          const method = init.method || 'GET';
+          const body = init.body ? JSON.parse(init.body) : null;
+          betaRequests.push({ method, body });
+          if (betaFails) return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
+          if (method === 'POST') Object.assign(betaStore, body);
+          return { ok: true, status: 200, json: async () => ({ ...betaStore }) };
+        }
+        const q = parsed.searchParams;
         requests.push(Object.fromEntries(q));
         const data = respond ? respond(Object.fromEntries(q)) : current;
         return { ok: true, status: 200, json: async () => structuredClone(data) };
@@ -488,6 +502,8 @@ export async function bootApp({
     win,
     hooks,
     requests,
+    betaRequests,
+    betaStore,
     store,
     intervals,
     timeouts,

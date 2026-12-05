@@ -1,0 +1,298 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { repoDir } from './helpers/zip.mjs';
+import {
+  buildContextReport,
+  evaluateCacheState,
+  evaluateCompactionStatus,
+  formatReportText,
+  parseArgs,
+  resolveSnapshot,
+} from '../skills/context-intelligence/scripts/inspect.mjs';
+import { clearParserCaches, parseTranscript } from '../sidecars/context_monitor/parser.mjs';
+
+const INSPECT_SCRIPT = join(repoDir, 'skills', 'context-intelligence', 'scripts', 'inspect.mjs');
+
+// The CLI is a Beta feature; these runs point it at a config with it turned on.
+const betaDir = mkdtempSync(join(tmpdir(), 'agy-inspect-beta-'));
+const BETA_ON = join(betaDir, 'beta.json');
+writeFileSync(BETA_ON, JSON.stringify({ selfInspectionSkill: true }));
+process.env.AGY_CTX_BETA_CONFIG = BETA_ON;
+process.on('exit', () => rmSync(betaDir, { recursive: true, force: true }));
+
+function makeTempDir(prefix = 'agy-inspect-') {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  return dir;
+}
+
+function sampleTranscriptLines() {
+  return [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Inspect context' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T15:05:00Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 20000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+      tool_calls: [
+        { name: 'read_file', args: { Path: '"/src/app.ts"' } },
+        { name: 'run_command', args: { toolSummary: '"Run tests"', CommandLine: '"node --test"' } },
+      ],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', content: 'a'.repeat(16000) }),
+    JSON.stringify({ step_index: 3, type: 'GENERIC', content: 'b'.repeat(8000) }),
+    JSON.stringify({
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T15:06:00Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 60000,
+      cache_read_tokens: 45000,
+      output_tokens: 300,
+      tool_calls: [{ name: 'read_file', args: { Path: '"/src/app.ts"' } }],
+    }),
+    JSON.stringify({ step_index: 5, type: 'GENERIC', content: 'a'.repeat(16000) }),
+    JSON.stringify({
+      step_index: 6,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T15:07:00Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 80000,
+      cache_read_tokens: 72000,
+      output_tokens: 250,
+    }),
+  ].join('\n');
+}
+
+test('parseArgs parses flags, inline values, and rejects unknown options', () => {
+  const opts = parseArgs([
+    '-c',
+    '51c51cef-5c2a-43bd-83e3-efeafc960c6a',
+    '--app-data-dir',
+    '/tmp/app1',
+    '--section=Hogs',
+    '--limit',
+    '200k',
+    '--turns',
+    '5',
+    '--json',
+    '--no-siblings',
+  ]);
+  assert.equal(opts.conversation, '51c51cef-5c2a-43bd-83e3-efeafc960c6a');
+  assert.deepEqual(opts.appDataDirs, ['/tmp/app1']);
+  assert.equal(opts.section, 'hogs');
+  assert.equal(opts.limit, 200_000);
+  assert.equal(opts.turns, 5);
+  assert.equal(opts.json, true);
+  assert.equal(opts.noSiblings, true);
+  assert.throws(() => parseArgs(['-d=/tmp/app2']), /Unknown argument/);
+
+  const opts2 = parseArgs(['--app-data-dir=/tmp/app2', '--section=hogs', '--limit=1.5m']);
+  assert.deepEqual(opts2.appDataDirs, ['/tmp/app2']);
+  assert.equal(opts2.section, 'hogs');
+  assert.equal(opts2.limit, 1_500_000);
+
+  assert.throws(() => parseArgs(['--section', 'bogus']), /Invalid section/);
+  assert.throws(() => parseArgs(['--limit', '0']), /Invalid --limit/);
+  assert.throws(() => parseArgs(['--turns', '-1']), /Invalid --turns/);
+  assert.throws(() => parseArgs(['--conversation']), /Missing value/);
+});
+
+test('evaluateCacheState handles fixed, variable, reset, warming, and unknown states', () => {
+  const now = 1_700_000_000_000;
+  assert.equal(evaluateCacheState({ compacted: true }, 5, now).state, 'reset');
+  assert.equal(evaluateCacheState({ cachedPrefix: 0 }, 1, now).state, 'warming');
+  assert.equal(evaluateCacheState({ cachedPrefix: 1000, lastTurnMs: 0 }, 3, now).state, 'unknown');
+
+  const fixedBase = { cachedPrefix: 50_000, ttl: { regime: 'fixed', ttlMs: 300_000 } };
+  assert.equal(evaluateCacheState({ ...fixedBase, lastTurnMs: now - 60_000 }, 5, now).state, 'warm');
+  assert.equal(evaluateCacheState({ ...fixedBase, lastTurnMs: now - 270_000 }, 5, now).state, 'expiring');
+  assert.equal(evaluateCacheState({ ...fixedBase, lastTurnMs: now - 320_000 }, 5, now).state, 'cold');
+  assert.equal(evaluateCacheState({ ...fixedBase, lastTurnMs: now - 480_000 }, 5, now).label, 'Cold (3m past TTL)');
+
+  const varBase = { cachedPrefix: 50_000, ttl: { regime: 'variable', ttlMs: 300_000, sharpness: 4 } };
+  assert.equal(evaluateCacheState({ ...varBase, lastTurnMs: now - 100_000 }, 5, now).state, 'warm');
+  assert.equal(evaluateCacheState({ ...varBase, lastTurnMs: now - 300_000 }, 5, now).state, 'expiring');
+  assert.equal(evaluateCacheState({ ...varBase, lastTurnMs: now - 600_000 }, 5, now).state, 'cold');
+});
+
+test('evaluateCompactionStatus covers below_band, in_band, good_window, compact_ready, and window_below_floor', () => {
+  const now = 1_700_000_000_000;
+  const basePlan = { target: 250_000, lo: 200_000, hi: 300_000, floor: 120_000, params: { source: 'learned', weighting: 'token', compactions: 2 } };
+  const warmCache = { lastTurnMs: now - 30_000, cachedPrefix: 50_000, ttl: { regime: 'fixed', ttlMs: 300_000 } };
+  const coldCache = { lastTurnMs: now - 600_000, cachedPrefix: 50_000, ttl: { regime: 'fixed', ttlMs: 300_000 } };
+
+  assert.equal(
+    evaluateCompactionStatus({ currentContext: 100_000, turnCount: 5, compactionPlan: basePlan, cache: warmCache }, 1_000_000, now).status,
+    'below_band',
+  );
+  assert.equal(
+    evaluateCompactionStatus({ currentContext: 220_000, turnCount: 5, compactionPlan: basePlan, cache: warmCache }, 1_000_000, now).status,
+    'in_band',
+  );
+
+  const gwCold = evaluateCompactionStatus(
+    { currentContext: 220_000, turnCount: 5, compactionPlan: basePlan, cache: coldCache },
+    1_000_000,
+    now,
+  );
+  assert.equal(gwCold.status, 'good_window');
+  assert.ok(gwCold.reasons.includes('cache is already cold'));
+
+  const gwWaste = evaluateCompactionStatus(
+    { currentContext: 220_000, turnCount: 5, compactionPlan: basePlan, cache: warmCache, deadWeight: { totalTokens: 40_000 } },
+    1_000_000,
+    now,
+  );
+  assert.equal(gwWaste.status, 'good_window');
+  assert.ok(gwWaste.reasons.some((r) => r.includes('reclaimable')));
+
+  assert.equal(
+    evaluateCompactionStatus({ currentContext: 260_000, turnCount: 5, compactionPlan: basePlan, cache: warmCache }, 1_000_000, now).status,
+    'compact_ready',
+  );
+
+  // Window limit 128K -> 85% cap is 108.8K, which is below floor 120K.
+  assert.equal(
+    evaluateCompactionStatus({ currentContext: 110_000, turnCount: 5, compactionPlan: basePlan, cache: warmCache }, 128_000, now).status,
+    'window_below_floor',
+  );
+});
+
+test('buildContextReport and formatReportText produce compact summary and targeted sections', () => {
+  const snap = parseTranscript(sampleTranscriptLines(), 4096);
+  const report = buildContextReport(snap, { conversationId: '51c51cef-5c2a-43bd-83e3-efeafc960c6a', section: 'summary' });
+  assert.equal(report.turns, undefined);
+  assert.equal(report.session.turnCount, 3);
+  assert.ok(report.waste.duplicateCount >= 1);
+
+  const summaryText = formatReportText(report, { section: 'summary' });
+  assert.ok(summaryText.length > 50 && summaryText.length < 1600, `summary too long: ${summaryText.length}`);
+  assert.match(summaryText, /Context \[51c51cef\]:/);
+  assert.match(summaryText, /Waste:/);
+  assert.match(summaryText, /Cache:/);
+
+  const hogsText = formatReportText(report, { section: 'hogs' });
+  assert.match(hogsText, /^Top context hogs:/);
+
+  const withTurns = buildContextReport(snap, { section: 'all', recentTurns: 2 });
+  assert.equal(withTurns.turns.length, 2);
+});
+
+test('CLI --help, --transcript, --conversation, sandbox fallback, and error exit codes', () => {
+  const helpOut = execFileSync(process.execPath, [INSPECT_SCRIPT, '--help'], { encoding: 'utf8' });
+  assert.match(helpOut, /Usage: inspect\.mjs/);
+
+  const tempDir = makeTempDir();
+  try {
+    const file = join(tempDir, 'transcript.jsonl');
+    writeFileSync(file, sampleTranscriptLines());
+
+    const textOut = execFileSync(process.execPath, [INSPECT_SCRIPT, '--transcript', file], { encoding: 'utf8' });
+    assert.match(textOut, /152K \/ 512K \(30%, Antigravity auto-compacts here\)/);
+    assert.ok(textOut.length < 1600);
+
+    const jsonDefault = JSON.parse(
+      execFileSync(process.execPath, [INSPECT_SCRIPT, '--transcript', file, '--json'], { encoding: 'utf8' }),
+    );
+    assert.equal(jsonDefault.turns, undefined);
+    assert.equal(jsonDefault.window.currentTokens, 152000);
+
+    const jsonTurns = JSON.parse(
+      execFileSync(process.execPath, [INSPECT_SCRIPT, '--transcript', file, '--json', '--turns', '2'], { encoding: 'utf8' }),
+    );
+    assert.equal(jsonTurns.turns.length, 2);
+
+    // Explicit --conversation + --app-data-dir
+    const convId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const appDataDir = join(tempDir, 'appData');
+    const logsDir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(join(logsDir, 'transcript_full.jsonl'), sampleTranscriptLines());
+
+    clearParserCaches();
+    const convJson = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [INSPECT_SCRIPT, '--conversation', convId, '--app-data-dir', appDataDir, '--json'],
+        { encoding: 'utf8' },
+      ),
+    );
+    assert.equal(convJson.session.conversationId, convId);
+    assert.equal(convJson.window.currentTokens, 152000);
+
+    // Sandbox-style fallback via HOME/.gemini/antigravity/brain/<id>/... without --app-data-dir
+    const fakeHome = join(tempDir, 'home');
+    const homeLogs = join(fakeHome, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(homeLogs, { recursive: true });
+    writeFileSync(join(homeLogs, 'transcript_full.jsonl'), sampleTranscriptLines());
+
+    const fallbackOut = execFileSync(process.execPath, [INSPECT_SCRIPT, '--conversation', convId, '--json'], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, ANTIGRAVITY_EXECUTABLE_DATA_DIR: '' },
+    });
+    assert.equal(JSON.parse(fallbackOut).window.currentTokens, 152000);
+
+    // Missing conversation exits non-zero with clear stderr
+    const bad = spawnSync(
+      process.execPath,
+      [INSPECT_SCRIPT, '--conversation', '11111111-2222-3333-4444-555555555555', '--app-data-dir', appDataDir],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /Transcript not found/);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('the active transcript stays found when its brain folder is readable but not listable', (t) => {
+  const root = makeTempDir();
+  t.after(() => {
+    try {
+      chmodSync(join(root, 'active', 'brain'), 0o755);
+    } catch {}
+    rmSync(root, { recursive: true, force: true });
+  });
+  const convId = 'abababab-1111-2222-3333-444444444444';
+  const write = (app, id) => {
+    const logs = join(root, app, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, 'transcript_full.jsonl'), sampleTranscriptLines());
+  };
+  write('active', convId);
+  write('other', 'cdcdcdcd-1111-2222-3333-444444444444');
+  // Traversable, not listable: like a sandbox that grants the one session's path.
+  chmodSync(join(root, 'active', 'brain'), 0o311);
+  let listable = true;
+  try {
+    readdirSync(join(root, 'active', 'brain'));
+  } catch {
+    listable = false;
+  }
+  if (listable) return t.skip('this platform or user can list the folder anyway');
+
+  clearParserCaches();
+  const res = resolveSnapshot(
+    { conversation: convId, appDataDirs: [join(root, 'active'), join(root, 'other')] },
+    { env: {}, home: join(root, 'home') },
+  );
+  assert.equal(res.snapshot.hasData, true);
+  assert.equal(res.snapshot.currentContext, 152000);
+  assert.equal(res.appDataDir, join(root, 'active'));
+});
+
+test('the CLI falls back to the model window when context ran well past the auto-compact point', () => {
+  const snap = { hasData: true, modelContextLimit: 1_000_000, autoCompactLimit: 512_000, currentContext: 600_000, turnCount: 3, cache: {} };
+  const report = buildContextReport(snap, { nowMs: Date.now() });
+  assert.equal(report.window.limitTokens, 1_000_000);
+  assert.equal(report.window.usedPct, 0.6);
+  assert.equal(report.window.freeTokens, 400_000);
+  assert.doesNotMatch(formatReportText(report), /auto-compacts here/);
+});

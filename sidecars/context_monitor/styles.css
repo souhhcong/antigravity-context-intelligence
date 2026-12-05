@@ -415,6 +415,28 @@ button.waste-row:focus-visible {
   border-bottom-color: var(--cm-fg);
 }
 
+/* TTL window on Auto when models' estimates differ: one line per model. */
+.limit-btn.ttl-multi-lines {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  border-bottom: 0;
+  padding: 0;
+}
+
+.ttl-multi-lines .ttl-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-bottom: 1px dashed color-mix(in srgb, var(--cm-fg-muted) 60%, transparent);
+}
+
+.ttl-multi-lines:hover .ttl-line,
+.ttl-multi-lines:focus-visible .ttl-line {
+  border-bottom-color: var(--cm-fg);
+}
+
 .limit-menu {
   position: absolute;
   right: 0;
@@ -635,7 +657,12 @@ button.waste-row:focus-visible {
 }
 
 .collapsible {
-  margin-bottom: 12px;
+  margin-bottom: 10px;
+}
+
+.collapsible + .collapsible {
+  border-top: 1px solid var(--cm-border);
+  padding-top: 8px;
 }
 
 .sec-toggle {
@@ -679,14 +706,17 @@ button.waste-row:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
+  gap: 4px;
   height: 22px;
-  padding: 0;
+  padding: 0 6px;
   border: 0;
   border-radius: 5px;
   background: none;
   color: var(--cm-fg-muted);
-  opacity: 0.5;
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  opacity: 0.75;
   cursor: pointer;
   transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
 }
@@ -720,6 +750,12 @@ button.waste-row:focus-visible {
 
 .sec-export.is-done .ico-done {
   display: block;
+}
+
+/* While the result word shows beside it, the label would only repeat it. */
+.sec-export.is-done .sec-export-label,
+.sec-export.is-failed .sec-export-label {
+  display: none;
 }
 
 .sec-export.is-done {
@@ -789,6 +825,7 @@ button.waste-row:focus-visible {
 
 .kv-label {
   color: var(--cm-fg-muted);
+  white-space: nowrap;
 }
 
 .kv-val {
@@ -905,8 +942,13 @@ button.waste-row:focus-visible {
   border-radius: 5px;
 }
 
-.hog-row:hover {
+.hog-row:hover,
+.hog-row.is-linked {
   background: var(--cm-hover);
+}
+
+.hog-row.is-linked .hog-turn {
+  color: var(--cm-fg);
 }
 
 .hog-dot {
@@ -1300,6 +1342,15 @@ button.waste-row:focus-visible {
 /* Slim sidebars (~220–280px): tighter gutters so tabs, rows and menus fit. */
 @media (max-width: 280px) {
   /* The check icon carries the feedback; keep the words for screen readers only. */
+  .sec-export-label {
+    display: none;
+  }
+
+  .sec-export {
+    padding: 0;
+    width: 22px;
+  }
+
   .sec-export-msg {
     position: absolute;
     width: 1px;
@@ -1367,6 +1418,108 @@ button.waste-row:focus-visible {
   margin-top: 4px;
   font-size: 11px;
   color: var(--cm-fg-muted);
+}
+
+/* Beta tab: opt-in agent features. */
+.beta-list {
+  list-style: none;
+  margin: 0;
+  padding: 2px 0;
+}
+
+.beta-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 6px;
+  padding: 0 4px 0 2px;
+}
+
+.beta-row:hover {
+  background: var(--cm-hover);
+}
+
+.beta-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0 6px 6px;
+  color: var(--cm-fg-2);
+  cursor: pointer;
+}
+
+.beta-row:hover .beta-label {
+  color: var(--cm-fg);
+}
+
+.beta-check {
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--primary, #007acc);
+  cursor: pointer;
+}
+
+.beta-check:disabled {
+  cursor: progress;
+}
+
+.beta-check:focus-visible {
+  outline: 1px solid var(--cm-ring);
+  outline-offset: 1px;
+}
+
+.beta-info {
+  flex: 0 0 auto;
+  display: inline-flex;
+  color: var(--cm-fg-muted);
+  cursor: help;
+}
+
+.beta-row:hover .beta-info,
+.beta-row:has(.beta-check:focus-visible) .beta-info {
+  color: var(--cm-fg-2);
+}
+
+.beta-tip {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 2px);
+  left: 26px;
+  padding: 7px 9px;
+  background: var(--cm-card);
+  border: 1px solid var(--cm-card-border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  color: var(--cm-fg-2);
+  font-size: 11px;
+  line-height: 1.45;
+  z-index: 20;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease, visibility 0s linear 0.12s;
+}
+
+.beta-info:hover .beta-tip,
+.beta-row:has(.beta-check:focus-visible) .beta-tip {
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0.15s, 0s;
+}
+
+#beta-status:empty {
+  display: none;
+}
+
+#beta-status {
+  padding-left: 8px;
+}
+
+#beta-status.is-failed {
+  color: var(--c-ttl-bust);
 }
 
 /* Learned near-optimal compaction band (Auto compact alert). */

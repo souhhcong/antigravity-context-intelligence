@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import Module, { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 import { buildVsix, installVsix } from './helpers/zip.mjs';
 
 // Installs the built .vsix into a folder whose path has spaces and non-ASCII
@@ -155,7 +156,7 @@ test('installed extension activates and shows the latest session on this OS', as
 
   // 4. Status bar picks up the session (230K + 5.6K cached of a 1M window).
   await waitFor(() => calls.statusBar.text.includes('%'), 'status bar update');
-  assert.equal(calls.statusBar.text, '$(pulse) 24% · 235.6K/1M');
+  assert.equal(calls.statusBar.text, '$(pulse) 46% · 235.6K/512K');
   assert.equal(calls.statusBar.visible, true);
   assert.match(calls.statusBar.tooltip.value, /Port it to Windows/);
 
@@ -178,6 +179,46 @@ test('installed extension activates and shows the latest session on this OS', as
   await send({ type: 'fetchContext', reqId: 2, etag: reply.data.etag });
   const again = await waitFor(() => posted.find((m) => m.reqId === 2), 'second fetch reply');
   assert.equal(again.data.unchanged, true);
+
+  // Beta settings read and write the same ~/.gemini file the plugin's hooks use.
+  await send({ type: 'betaConfig', reqId: 3, method: 'GET', body: null });
+  const betaGet = await waitFor(() => posted.find((m) => m.type === 'betaConfigResult' && m.reqId === 3), 'beta get');
+  assert.equal(betaGet.error, undefined);
+  assert.equal(betaGet.data.compactionNudge, false);
+  await send({ type: 'betaConfig', reqId: 4, method: 'POST', body: { compactionNudge: true } });
+  const betaSet = await waitFor(() => posted.find((m) => m.type === 'betaConfigResult' && m.reqId === 4), 'beta save');
+  assert.equal(betaSet.data.compactionNudge, true);
+  const betaFile = JSON.parse(readFileSync(join(home, '.gemini', 'context-monitor-beta.json'), 'utf8'));
+  assert.equal(betaFile.compactionNudge, true);
+
+  // The page's bridge routes /api/beta-config to that handler, not to a context fetch.
+  const bridge = /<script nonce="[^"]+">([\s\S]*?acquireVsCodeApi[\s\S]*?)<\/script>/.exec(view.webview.html)[1];
+  const toHost = [];
+  let onPage = null;
+  const page = {
+    acquireVsCodeApi: () => ({ postMessage: (m) => toHost.push(m), getState: () => ({}), setState() {} }),
+    addEventListener: (type, fn) => {
+      if (type === 'message') onPage = fn;
+    },
+    URL,
+    setTimeout,
+    clearTimeout,
+    JSON,
+    Promise,
+    Map,
+    Object,
+    String,
+  };
+  page.window = page;
+  vm.runInContext(bridge, vm.createContext(page));
+  const pending = page.sidecar.fetch('/api/beta-config', { method: 'POST', body: JSON.stringify({ quotaPressureNudge: true }) });
+  const out = toHost.find((m) => m.type === 'betaConfig');
+  assert.deepEqual({ ...out, reqId: 0 }, { type: 'betaConfig', reqId: 0, method: 'POST', body: { quotaPressureNudge: true } });
+  assert.ok(!toHost.some((m) => m.type === 'fetchContext'));
+  onPage({ data: { type: 'betaConfigResult', reqId: out.reqId, data: { quotaPressureNudge: true } } });
+  const res = await pending;
+  assert.equal(res.ok, true);
+  assert.deepEqual(await res.json(), { quotaPressureNudge: true });
 
   // 6. The open command focuses the view.
   await calls.commands.get('antigravityContextMonitor.open')();

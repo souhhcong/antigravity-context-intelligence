@@ -5,6 +5,8 @@ import Module, { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extDir } from './helpers/zip.mjs';
+import { bootApp } from './helpers/dom.mjs';
+import { effectiveContextLimit } from '../sidecars/context_monitor/parser.mjs';
 
 // Status bar text, tooltip and warning state of the VS Code extension: the
 // pure builder directly, then through activate() with live config changes.
@@ -95,6 +97,16 @@ function snap(over = {}) {
 
 const ext = loadExtension(makeVscode({}).vscode);
 const view = (s, config = {}, opts = {}) => ext.buildStatusBarView(s, { nowMs: NOW, config, ...opts });
+
+test('status bar measures against the auto-compact point like the panel', () => {
+  assert.equal(view(snap({ autoCompactLimit: 512_000 })).text, '$(pulse) 47% · 240.0K/512K');
+  // A turn past the point (the compaction lands next turn) still counts against it.
+  assert.equal(view(snap({ autoCompactLimit: 512_000, currentContext: 520_000 })).text.split(' · ')[1], '520.0K/512K');
+  // Well past it, the session did not compact there: the model's window applies.
+  assert.equal(view(snap({ autoCompactLimit: 512_000, currentContext: 870_000 })).text, '$(warning) 87% · 870.0K/1M');
+  // A custom limit still wins.
+  assert.equal(view(snap({ autoCompactLimit: 512_000 }), {}, { uiSettings: { 'agy-ctx-limit': '1000000' } }).text, '$(pulse) 24% · 240.0K/1M');
+});
 
 test('status bar text: plain by default, cache indicator when opted in', () => {
   assert.equal(view(snap()).text, '$(pulse) 24% · 240.0K/1M');
@@ -537,4 +549,26 @@ test('the extension\'s clampCompactionPlan matches the parser\'s', async () => {
   for (const [p, limit] of [[edge, 132_000], [bare, 200_000]]) {
     assert.deepEqual(clampCompactionPlan(p, limit), parserClamp(p, limit));
   }
+});
+
+test('panel, status bar, hooks and CLI resolve the same Auto limit', async () => {
+  const { hooks } = await bootApp();
+  const cases = [
+    { modelContextLimit: 1_000_000, autoCompactLimit: 512_000, currentContext: 240_000 },
+    { modelContextLimit: 1_000_000, autoCompactLimit: 512_000, currentContext: 520_000 },
+    { modelContextLimit: 1_000_000, autoCompactLimit: 512_000, currentContext: 563_000 },
+    { modelContextLimit: 1_000_000, autoCompactLimit: 512_000, currentContext: 600_000 },
+    { modelContextLimit: 1_000_000, autoCompactLimit: 512_000, currentContext: 100_000, cache: { peakContext: 700_000 } },
+    { modelContextLimit: 200_000, autoCompactLimit: null, currentContext: 150_000 },
+    { modelContextLimit: 200_000, autoCompactLimit: null, currentContext: 230_000 },
+    { modelContextLimit: 1_000_000, autoCompactLimit: null, currentContext: 1_500_000 },
+    {},
+  ];
+  const expected = [512_000, 512_000, 512_000, 1_000_000, 1_000_000, 200_000, 256_000, 2_000_000, 200_000];
+  cases.forEach((snap, i) => {
+    const label = JSON.stringify(snap);
+    assert.equal(effectiveContextLimit(snap), expected[i], `parser (hooks, CLI): ${label}`);
+    assert.equal(hooks.resolveAutoLimit(snap), expected[i], `panel: ${label}`);
+    assert.equal(ext.resolveAutoLimit(snap), expected[i], `status bar: ${label}`);
+  });
 });

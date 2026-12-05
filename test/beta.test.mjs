@@ -1,0 +1,573 @@
+// Opt-in Beta features: the shared config file, the lifecycle hooks behind
+// five of them, the gated self-inspection CLI, and the side-pane checkboxes.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { repoDir } from './helpers/zip.mjs';
+import { bootApp, flush } from './helpers/dom.mjs';
+import {
+  BETA_FLAGS,
+  BETA_HOOK_FLAGS,
+  analyzeTranscriptSteps,
+  betaConfigPath,
+  describeSystemMessage,
+  loadBetaConfig,
+  normalizeBetaConfig,
+  normalizeFilePath,
+  saveBetaConfig,
+} from '../sidecars/context_monitor/parser.mjs';
+import {
+  HEAVY_CONTEXT_TOKENS,
+  NUDGE_PREFIX,
+  PASS_THROUGH,
+  QUOTA_PRESSURE_REMAINING,
+  RETRY_WINDOW_MS,
+  RUNAWAY_OUTPUT_TOKENS,
+  compactionCycle,
+  evaluatePreInvocation,
+  evaluatePreToolUse,
+  loadHookState,
+  pendingToolOutputs,
+  runHook,
+} from '../hooks/context-hooks.mjs';
+import { DISABLED_MESSAGE, main as inspectMain } from '../skills/context-intelligence/scripts/inspect.mjs';
+
+const HOOK_SCRIPT = join(repoDir, 'hooks', 'context-hooks.mjs');
+const INSPECT_SCRIPT = join(repoDir, 'skills', 'context-intelligence', 'scripts', 'inspect.mjs');
+const CONV = 'bbbbbbbb-1111-2222-3333-444444444444';
+const NOW = Date.parse('2026-12-03T16:00:00Z');
+const ALL_OFF = normalizeBetaConfig(null);
+const only = (...flags) => normalizeBetaConfig(Object.fromEntries(flags.map((f) => [f, true])));
+
+function tempRoot(t, prefix = 'agy-beta-') {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function envFor(root, cfg) {
+  const file = join(root, 'beta.json');
+  if (cfg) writeFileSync(file, JSON.stringify(cfg));
+  return {
+    ...process.env,
+    AGY_CTX_BETA_CONFIG: file,
+    PLUGIN_DATA: join(root, 'plugin-data'),
+    AGY_CTX_DISABLE_USAGE: '1',
+    ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+    HOME: join(root, 'home'),
+    USERPROFILE: join(root, 'home'),
+  };
+}
+
+function writeTranscript(appData, id, steps) {
+  const logs = join(appData, 'brain', id, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const path = join(logs, 'transcript.jsonl');
+  writeFileSync(path, steps.map((s) => JSON.stringify(s)).join('\n') + '\n');
+  return path;
+}
+
+function planner(i, at, input, cacheRead, toolCalls = []) {
+  return {
+    step_index: i,
+    type: 'PLANNER_RESPONSE',
+    source: 'MODEL',
+    created_at: at,
+    model: 'gemini-4-hydrogen-high',
+    input_tokens: input,
+    cache_read_tokens: cacheRead,
+    output_tokens: 20,
+    tool_calls: toolCalls,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Config
+
+test('BETA_FLAGS lists the six features, and the hook events cover exactly the five hook-backed ones', () => {
+  assert.deepEqual(BETA_FLAGS, [
+    'compactionNudge',
+    'duplicateReadGuard',
+    'runawayOutputAlert',
+    'heavyContextSubagentNudge',
+    'quotaPressureNudge',
+    'selfInspectionSkill',
+  ]);
+  const hooked = Object.values(BETA_HOOK_FLAGS).flat().sort();
+  assert.deepEqual(hooked, BETA_FLAGS.filter((f) => f !== 'selfInspectionSkill').sort());
+});
+
+test('beta config defaults to all off, honours AGY_CTX_BETA_CONFIG, and tolerates bad files', (t) => {
+  const root = tempRoot(t);
+  const home = join(root, 'home');
+  assert.equal(betaConfigPath({ env: {}, home }), join(home, '.gemini', 'context-monitor-beta.json'));
+  assert.equal(betaConfigPath({ env: { AGY_CTX_BETA_CONFIG: '/x/y.json' }, home }), '/x/y.json');
+
+  // Missing file: everything off.
+  assert.deepEqual(loadBetaConfig({ env: {}, home }), ALL_OFF);
+  for (const flag of BETA_FLAGS) assert.equal(ALL_OFF[flag], false);
+
+  const file = join(root, 'beta.json');
+  const env = { AGY_CTX_BETA_CONFIG: file };
+  writeFileSync(file, '{not json');
+  assert.deepEqual(loadBetaConfig({ env, home }), ALL_OFF);
+  writeFileSync(file, JSON.stringify([true]));
+  assert.deepEqual(loadBetaConfig({ env, home }), ALL_OFF);
+  // Only literal `true` turns a flag on; unknown keys are dropped.
+  writeFileSync(file, JSON.stringify({ compactionNudge: true, duplicateReadGuard: 'yes', bogus: true }));
+  assert.deepEqual(loadBetaConfig({ env, home }), { ...ALL_OFF, compactionNudge: true });
+});
+
+test('saveBetaConfig merges known boolean flags, writes the file and creates its directory', (t) => {
+  const root = tempRoot(t);
+  const file = join(root, 'nested', 'dir', 'beta.json');
+  const env = { AGY_CTX_BETA_CONFIG: file };
+  const a = saveBetaConfig({ compactionNudge: true, selfInspectionSkill: true }, { env });
+  assert.deepEqual(a, { ...ALL_OFF, compactionNudge: true, selfInspectionSkill: true });
+  // Patches merge; non-boolean values and unknown flags are ignored.
+  const b = saveBetaConfig({ compactionNudge: false, quotaPressureNudge: 1, evil: true }, { env });
+  assert.deepEqual(b, { ...ALL_OFF, selfInspectionSkill: true });
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf-8')), b);
+  assert.deepEqual(saveBetaConfig(null, { env }), b);
+  assert.deepEqual(saveBetaConfig([true], { env }), b);
+});
+
+// ---------------------------------------------------------------------------
+// Hook entry point
+
+test('with no flag for the event on, the hook answers {} without reading any transcript', (t) => {
+  const root = tempRoot(t);
+  const env = envFor(root, { selfInspectionSkill: true, duplicateReadGuard: true });
+  const missing = join(root, 'nope', 'transcript.jsonl');
+  // PreInvocation serves none of the enabled flags: short-circuit before any lookup or state write.
+  const out = runHook({ conversationId: CONV, transcriptPath: missing, hookEventName: 'PreInvocation' }, { env });
+  assert.deepEqual(out, {});
+  assert.equal(existsSync(env.PLUGIN_DATA), false, 'no state written');
+  // Unknown events and missing payloads are no-ops too.
+  assert.deepEqual(runHook({ conversationId: CONV, hookEventName: 'PostToolUse' }, { env }), {});
+  assert.deepEqual(runHook(null, { env }), {});
+
+  // As a process: valid JSON out, exit 0, also on garbage stdin.
+  const offEnv = envFor(root, {});
+  const res = spawnSync(process.execPath, [HOOK_SCRIPT, 'PreInvocation'], {
+    input: JSON.stringify({ conversationId: CONV, transcriptPath: missing }),
+    env: offEnv,
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 0);
+  assert.deepEqual(JSON.parse(res.stdout), {});
+  // PreToolUse always answers with a decision: `allow` defers to the next hook
+  // and the user's own permission policy.
+  assert.deepEqual(PASS_THROUGH, { decision: 'allow' });
+  assert.deepEqual(runHook({ conversationId: CONV, transcriptPath: missing, hookEventName: 'PreToolUse', toolCall: { name: 'view_file', args: {} } }, { env: offEnv }), PASS_THROUGH);
+  const junk = spawnSync(process.execPath, [HOOK_SCRIPT, 'PreToolUse'], { input: '<<<', env: offEnv, encoding: 'utf8' });
+  assert.equal(junk.status, 0);
+  assert.deepEqual(JSON.parse(junk.stdout), PASS_THROUGH);
+});
+
+test('hooks.json registers PreInvocation and a read_file|view_file PreToolUse on the hook script', () => {
+  const spec = JSON.parse(readFileSync(join(repoDir, 'hooks.json'), 'utf8'));
+  const hooks = Object.values(spec);
+  assert.equal(hooks.length, 1);
+  const [h] = hooks;
+  assert.deepEqual(Object.keys(h).sort(), ['PreInvocation', 'PreToolUse']);
+  assert.equal(h.PreInvocation.length, 1);
+  assert.match(h.PreInvocation[0].command, /^node \.\/hooks\/context-hooks\.mjs PreInvocation$/);
+  const [group] = h.PreToolUse;
+  assert.equal(group.matcher, 'read_file|view_file');
+  assert.match(group.hooks[0].command, /^node \.\/hooks\/context-hooks\.mjs PreToolUse$/);
+  for (const handler of [h.PreInvocation[0], group.hooks[0]]) {
+    assert.ok(handler.timeout > 0 && handler.timeout <= 30);
+  }
+  assert.ok(existsSync(HOOK_SCRIPT));
+});
+
+// ---------------------------------------------------------------------------
+// PreInvocation nudges
+
+const plan = { target: 250_000, lo: 200_000, hi: 300_000, floor: 120_000, params: { source: 'learned' } };
+
+function snapFor({ ctx = 100_000, perTurn = 1_000, checkpoints = 0, quota = null, lastTurnMs = NOW - 30_000 } = {}) {
+  const turns = [{ turn: 1, contextTokens: ctx }];
+  for (let i = 0; i < checkpoints; i++) turns.push({ turn: 2 + i, isCheckpoint: true });
+  return {
+    hasData: true,
+    currentContext: ctx,
+    modelContextLimit: 1_000_000,
+    turnCount: 5,
+    turns,
+    compactionPlan: plan,
+    cache: { lastTurnMs, cachedPrefix: 50_000, ttl: { regime: 'fixed', ttlMs: 300_000 } },
+    growth: { models: [{ perTurn }] },
+    cost: quota ? { quota } : {},
+  };
+}
+
+function bigOutputSteps(chars) {
+  return [
+    planner(1, '2026-12-03T15:00:00Z', 9_000, 0, [{ name: 'run_command', args: { CommandLine: 'cat huge.log' } }]),
+    { step_index: 2, type: 'RUN_COMMAND', content: 'x'.repeat(chars) },
+  ];
+}
+
+test('each PreInvocation nudge fires only when its own flag is on', () => {
+  const ready = snapFor({ ctx: 260_000 });
+  const heavy = snapFor({ ctx: HEAVY_CONTEXT_TOKENS + 10_000, perTurn: 8_000 });
+  const lowQuota = snapFor({ quota: { groupName: 'Gemini Models', fiveHour: { remainingFraction: 0.1 }, weekly: { remainingFraction: 0.9 } } });
+  const steps = bigOutputSteps(RUNAWAY_OUTPUT_TOKENS * 3.2 + 100);
+
+  const cases = [
+    ['compactionNudge', ready, [], /Context is at 260K of 1M, past the planned compaction point \(250K\).*\/compact/],
+    ['runawayOutputAlert', snapFor(), steps, /last tool step added ~25K tokens from a run_command call\. .*head, tail or grep.*StartLine\/EndLine/],
+    ['heavyContextSubagentNudge', heavy, [], /Context is 160K and growing ~8K per turn.*`research` subagent/],
+    ['quotaPressureNudge', lowQuota, [], /Gemini Models quota is low \(5h window 10% left\)/],
+  ];
+  for (const [flag, snapshot, stp, re] of cases) {
+    const off = evaluatePreInvocation({ cfg: ALL_OFF, snapshot, steps: stp, state: {}, nowMs: NOW });
+    assert.deepEqual(off.messages, [], `${flag}: silent when off`);
+    const others = evaluatePreInvocation({
+      cfg: normalizeBetaConfig(Object.fromEntries(BETA_FLAGS.filter((f) => f !== flag).map((f) => [f, true]))),
+      snapshot: snapFor(),
+      steps: [],
+      state: {},
+      nowMs: NOW,
+    });
+    assert.deepEqual(others.messages, [], `${flag}: baseline snapshot triggers nothing`);
+    const on = evaluatePreInvocation({ cfg: only(flag), snapshot, steps: stp, state: {}, nowMs: NOW });
+    assert.equal(on.messages.length, 1, `${flag}: fires when on`);
+    assert.equal(on.messages[0].flag, flag);
+    assert.match(on.messages[0].text, re);
+  }
+});
+
+test('compaction nudge fires when it is cheap to compact but not in band with a warm cache or below band', () => {
+  const cfg = only('compactionNudge');
+  const run = (snapshot) => evaluatePreInvocation({ cfg, snapshot, state: {}, nowMs: NOW }).messages;
+  assert.equal(run(snapFor({ ctx: 150_000 })).length, 0, 'below band');
+  assert.equal(run(snapFor({ ctx: 220_000 })).length, 0, 'in band, warm, nothing reclaimable');
+  const cold = run(snapFor({ ctx: 220_000, lastTurnMs: NOW - 3_600_000 }));
+  assert.match(cold[0].text, /a cheap time to compact \(cache is already cold\)/);
+});
+
+test('heavy-context and quota nudges respect their thresholds', () => {
+  const heavy = (ctx, perTurn) =>
+    evaluatePreInvocation({ cfg: only('heavyContextSubagentNudge'), snapshot: snapFor({ ctx, perTurn }), state: {}, nowMs: NOW }).messages.length;
+  assert.equal(heavy(HEAVY_CONTEXT_TOKENS - 1, 50_000), 0, 'not heavy yet');
+  assert.equal(heavy(HEAVY_CONTEXT_TOKENS, 1_000), 0, 'heavy but barely growing');
+  assert.equal(heavy(HEAVY_CONTEXT_TOKENS, 5_000), 1);
+
+  const quota = (five, week) =>
+    evaluatePreInvocation({
+      cfg: only('quotaPressureNudge'),
+      snapshot: snapFor({ quota: { groupName: 'Claude and GPT models', fiveHour: { remainingFraction: five }, weekly: { remainingFraction: week } } }),
+      state: {},
+      nowMs: NOW,
+    }).messages;
+  assert.equal(quota(0.5, 0.21).length, 0);
+  assert.match(quota(0.5, QUOTA_PRESSURE_REMAINING)[0].text, /weekly 20% left/);
+  assert.equal(quota(null, null).length, 0, 'no quota data');
+  assert.equal(evaluatePreInvocation({ cfg: only('quotaPressureNudge'), snapshot: snapFor(), state: {}, nowMs: NOW }).messages.length, 0);
+});
+
+test('nudges fire once per compaction cycle and again after the next compaction', () => {
+  const cfg = only('compactionNudge', 'heavyContextSubagentNudge');
+  const snapshot = snapFor({ ctx: 260_000, perTurn: 9_000 });
+  const first = evaluatePreInvocation({ cfg, snapshot, state: {}, nowMs: NOW });
+  assert.deepEqual(first.messages.map((m) => m.flag), ['compactionNudge', 'heavyContextSubagentNudge']);
+  const again = evaluatePreInvocation({ cfg, snapshot, state: first.state, nowMs: NOW + 60_000 });
+  assert.deepEqual(again.messages, [], 'deduped within the cycle');
+  const nextCycle = evaluatePreInvocation({ cfg, snapshot: snapFor({ ctx: 260_000, perTurn: 9_000, checkpoints: 1 }), state: again.state, nowMs: NOW + 120_000 });
+  assert.equal(nextCycle.messages.length, 2, 'a compaction starts a new cycle');
+  assert.equal(nextCycle.state.cycle, 1);
+});
+
+test('pendingToolOutputs sizes only results logged after the last model request', () => {
+  const steps = [
+    planner(1, '2026-12-03T15:00:00Z', 9_000, 0, [{ name: 'run_command', args: { CommandLine: 'old' } }]),
+    { step_index: 2, type: 'RUN_COMMAND', content: 'y'.repeat(200_000) },
+    planner(3, '2026-12-03T15:00:10Z', 70_000, 9_000, [
+      { name: 'view_file', args: { AbsolutePath: '/r/a.js' } },
+      { name: 'run_command', args: { CommandLine: 'ls' } },
+    ]),
+    { step_index: 4, type: 'SYSTEM_MESSAGE', content: 'note' },
+    { step_index: 5, type: 'VIEW_FILE', content: 'a'.repeat(320) },
+    { step_index: 6, type: 'RUN_COMMAND', content: 'b'.repeat(32) },
+  ];
+  const out = pendingToolOutputs(steps);
+  assert.deepEqual(out.map((o) => [o.name, o.tokens]), [['view_file', 100], ['run_command', 10]]);
+  assert.deepEqual(pendingToolOutputs([]), []);
+  // Below the threshold: no alert.
+  const small = evaluatePreInvocation({ cfg: only('runawayOutputAlert'), snapshot: snapFor(), steps, state: {}, nowMs: NOW });
+  assert.deepEqual(small.messages, []);
+});
+
+test('PreInvocation end to end: a runaway tool output injects one prefixed system message, then stays quiet', (t) => {
+  const root = tempRoot(t);
+  const appData = join(root, 'appdata');
+  const path = writeTranscript(appData, CONV, [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' },
+    ...bigOutputSteps(120_000),
+  ]);
+  const env = envFor(root, { runawayOutputAlert: true });
+  const payload = { conversationId: CONV, transcriptPath: path, hookEventName: 'PreInvocation', invocationNum: 2 };
+  const res = spawnSync(process.execPath, [HOOK_SCRIPT, 'PreInvocation'], { input: JSON.stringify(payload), env, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.injectSteps.length, 1);
+  const text = out.injectSteps[0].systemMessage.systemMessage;
+  assert.ok(text.startsWith(`${NUDGE_PREFIX} The last tool step added ~37.5K tokens from a run_command call.`), text);
+  // Workspace-controlled arguments never reach the injected instruction.
+  assert.ok(!text.includes('huge.log'), text);
+  // The monitor names its own injection instead of a generic harness message.
+  assert.equal(describeSystemMessage(`<SYSTEM_MESSAGE>${text}</SYSTEM_MESSAGE>`), 'Context Intelligence nudge');
+  assert.equal(loadHookState(CONV, { env }).fired.runawayOutputAlert > 0, true);
+
+  const again = spawnSync(process.execPath, [HOOK_SCRIPT, 'PreInvocation'], { input: JSON.stringify(payload), env, encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(again.stdout), {});
+});
+
+// ---------------------------------------------------------------------------
+// Duplicate read guard
+
+function readSnap(path, { range = { start: 1, end: 50 }, turn = 2, createdAt = '2026-12-03T15:00:10Z' } = {}) {
+  return {
+    // Keyed like the parser keys it: on Windows that is lowercased with forward slashes.
+    liveReads: [{ key: normalizeFilePath(path), path, range, label: 'a.js', tokens: 1_962, turn }],
+    turns: [{ turn, createdAt, contextTokens: 12_000 }],
+  };
+}
+
+const view = (path, args = {}) => ({ name: 'view_file', args: { AbsolutePath: path, ...args } });
+
+test('duplicate read guard blocks a covered live read once, then lets the retry through', () => {
+  const cfg = only('duplicateReadGuard');
+  const snapshot = readSnap('/r/a.js');
+  const first = evaluatePreToolUse({ cfg, toolCall: view('/r/a.js', { StartLine: 10, EndLine: 40 }), snapshot, state: {}, nowMs: NOW, checkDisk: false });
+  assert.equal(first.output.decision, 'deny');
+  assert.match(first.output.reason, /^\[Context Intelligence\] a\.js lines 10-40 is already in your context from turn 2 \(~2K tokens\)/);
+  assert.match(first.output.reason, /make the same call again and it will go through/);
+  assert.deepEqual(Object.keys(first.state.retries), ['/r/a.js#10-40']);
+
+  const retry = evaluatePreToolUse({ cfg, toolCall: view('/r/a.js', { StartLine: 10, EndLine: 40 }), snapshot, state: first.state, nowMs: NOW + 5_000, checkDisk: false });
+  assert.deepEqual(retry.output, PASS_THROUGH);
+  assert.deepEqual(retry.state.retries, {});
+
+  // A retry long after the block is a new decision.
+  const stale = evaluatePreToolUse({ cfg, toolCall: view('/r/a.js', { StartLine: 10, EndLine: 40 }), snapshot, state: first.state, nowMs: NOW + RETRY_WINDOW_MS + 1, checkDisk: false });
+  assert.equal(stale.output.decision, 'deny');
+});
+
+test('duplicate read guard allows reads that are not already live and unchanged', (t) => {
+  const cfg = only('duplicateReadGuard');
+  const snapshot = readSnap('/r/a.js');
+  const allow = (toolCall, opts = {}) =>
+    evaluatePreToolUse({ cfg, toolCall, snapshot: opts.snapshot || snapshot, state: {}, nowMs: NOW, checkDisk: opts.checkDisk ?? false }).output;
+
+  assert.deepEqual(allow(view('/r/a.js')), PASS_THROUGH, 'whole file is wider than the live range');
+  assert.deepEqual(allow(view('/r/a.js', { StartLine: 40, EndLine: 80 })), PASS_THROUGH, 'range runs past the live one');
+  assert.deepEqual(allow(view('/r/b.js', { StartLine: 1, EndLine: 10 })), PASS_THROUGH, 'different file');
+  assert.deepEqual(allow({ name: 'run_command', args: { CommandLine: 'cat /r/a.js' } }), PASS_THROUGH, 'not a read tool');
+  assert.deepEqual(allow(view('/r/a.js', { StartLine: 1, EndLine: 10 }), { snapshot: { liveReads: [], turns: [] } }), PASS_THROUGH, 'edited or re-read since');
+  assert.deepEqual(
+    evaluatePreToolUse({ cfg: ALL_OFF, toolCall: view('/r/a.js', { StartLine: 1, EndLine: 10 }), snapshot, state: {}, nowMs: NOW, checkDisk: false }).output,
+    PASS_THROUGH,
+    'flag off',
+  );
+
+  // On disk: a file modified after the read turn goes through; an untouched one is blocked.
+  const root = tempRoot(t);
+  const file = join(root, 'a.js');
+  writeFileSync(file, 'x');
+  const onDisk = readSnap(file);
+  const readAt = Date.parse('2026-12-03T15:00:10Z') / 1000;
+  utimesSync(file, readAt + 60, readAt + 60);
+  assert.deepEqual(allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: onDisk, checkDisk: true }), PASS_THROUGH);
+  utimesSync(file, readAt - 60, readAt - 60);
+  assert.equal(allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: onDisk, checkDisk: true }).decision, 'deny');
+});
+
+test('PreToolUse end to end: re-reading a live range is denied once, the retry passes', (t) => {
+  const root = tempRoot(t);
+  const appData = join(root, 'appdata');
+  const file = join(root, 'src', 'a.js');
+  mkdirSync(join(root, 'src'), { recursive: true });
+  writeFileSync(file, 'const a = 1;\n');
+  const readAt = Date.parse('2026-12-03T15:00:00Z') / 1000;
+  utimesSync(file, readAt - 3600, readAt - 3600);
+  const path = writeTranscript(appData, CONV, [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' },
+    planner(1, '2026-12-03T15:00:00Z', 10_000, 0, [{ name: 'view_file', args: { AbsolutePath: file, StartLine: 1, EndLine: 50 } }]),
+    { step_index: 2, type: 'VIEW_FILE', content: 'x'.repeat(4000) },
+    planner(3, '2026-12-03T15:00:10Z', 2_000, 10_000, []),
+  ]);
+  const env = envFor(root, { duplicateReadGuard: true });
+  const payload = {
+    conversationId: CONV,
+    transcriptPath: path,
+    hookEventName: 'PreToolUse',
+    toolCall: { id: 't1', name: 'view_file', args: { AbsolutePath: file, StartLine: 5, EndLine: 20 } },
+  };
+  const run = () => JSON.parse(execFileSync(process.execPath, [HOOK_SCRIPT, 'PreToolUse'], { input: JSON.stringify(payload), env, encoding: 'utf8' }));
+  const first = run();
+  assert.equal(first.decision, 'deny');
+  assert.match(first.reason, /a\.js lines 5-20 is already in your context from turn 2/);
+  assert.deepEqual(run(), PASS_THROUGH, 'retry goes through');
+
+  // Other read tools and other events are untouched.
+  assert.deepEqual(runHook({ ...payload, toolCall: { name: 'list_dir', args: {} } }, { env }), PASS_THROUGH);
+});
+
+test('duplicate read guard keeps a retry allowance per file range', () => {
+  const cfg = only('duplicateReadGuard');
+  const snapshot = {
+    liveReads: [
+      { key: '/r/a.js', path: '/r/a.js', range: null, label: 'a.js', tokens: 900, turn: 2 },
+      { key: '/r/b.js', path: '/r/b.js', range: null, label: 'b.js', tokens: 900, turn: 2 },
+    ],
+    turns: [{ turn: 2, createdAt: '2026-12-03T15:00:10Z' }],
+  };
+  let state = {};
+  const step = (path, at) => {
+    const r = evaluatePreToolUse({ cfg, toolCall: view(path), snapshot, state, nowMs: NOW + at, checkDisk: false });
+    state = r.state;
+    return r.output.decision;
+  };
+  // A batch of two duplicates, then the same batch retried in the same order.
+  assert.deepEqual([step('/r/a.js', 0), step('/r/b.js', 1), step('/r/a.js', 2), step('/r/b.js', 3)], ['deny', 'deny', 'allow', 'allow']);
+  // Expired allowances are dropped rather than kept forever.
+  step('/r/a.js', 4);
+  step('/r/b.js', RETRY_WINDOW_MS + 10);
+  assert.deepEqual(Object.keys(state.retries), ['/r/b.js#all']);
+});
+
+test('compaction cycles count /compact checkpoints and inferred context drops once each', () => {
+  const p = (i, input, model = 'gemini-4-hydrogen-high') => ({
+    step_index: i,
+    type: 'PLANNER_RESPONSE',
+    created_at: `2026-12-03T15:00:${String(i).padStart(2, '0')}Z`,
+    model,
+    input_tokens: input,
+    cache_read_tokens: 0,
+    output_tokens: 10,
+  });
+  const user = { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' };
+  const cycles = (steps) => compactionCycle(analyzeTranscriptSteps(steps));
+  assert.equal(cycles([user, p(1, 100_000), p(2, 120_000)]), 0);
+  // Context dropped with no checkpoint step: the parser infers a compaction.
+  assert.equal(cycles([user, p(1, 200_000), p(2, 40_000)]), 1);
+  const checkpoint = { step_index: 3, type: 'CHECKPOINT', status: 'DONE', output_tokens: 3_000, content: 'summary' };
+  // A /compact checkpoint the model has not answered yet counts already...
+  assert.equal(cycles([user, p(1, 200_000), p(2, 220_000), checkpoint]), 1);
+  // ...and its reconciliation turn does not count it twice.
+  assert.equal(cycles([user, p(1, 200_000), p(2, 220_000), checkpoint, p(4, 30_000)]), 1);
+  assert.equal(compactionCycle({ turns: [] }), 0);
+
+  // Fired advisories reset after an inferred compaction too.
+  const cfg = only('heavyContextSubagentNudge');
+  const heavy = { ...snapFor({ ctx: HEAVY_CONTEXT_TOKENS + 10_000, perTurn: 9_000 }) };
+  const first = evaluatePreInvocation({ cfg, snapshot: heavy, state: {}, nowMs: NOW });
+  const dropped = { ...heavy, turns: [{ turn: 1, contextTokens: 300_000 }, { turn: 2, contextTokens: 160_000, compacted: true }] };
+  assert.equal(evaluatePreInvocation({ cfg, snapshot: dropped, state: first.state, nowMs: NOW }).messages.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Self-inspection CLI gate
+
+test('inspect.mjs explains how to enable itself when selfInspectionSkill is off', (t) => {
+  const root = tempRoot(t);
+  const off = envFor(root, { compactionNudge: true });
+  const text = execFileSync(process.execPath, [INSPECT_SCRIPT, '--conversation', CONV], { env: off, encoding: 'utf8' });
+  assert.equal(text.trim(), DISABLED_MESSAGE);
+  assert.match(DISABLED_MESSAGE, /Beta/);
+  const json = JSON.parse(execFileSync(process.execPath, [INSPECT_SCRIPT, '--json'], { env: off, encoding: 'utf8' }));
+  assert.deepEqual(json, { disabled: true, message: DISABLED_MESSAGE });
+  // --help still works while disabled.
+  assert.match(execFileSync(process.execPath, [INSPECT_SCRIPT, '--help'], { env: off, encoding: 'utf8' }), /Usage: inspect\.mjs/);
+
+  // Turned on, it reads the session (here: a missing one, so a real lookup error).
+  const on = envFor(join(root), { selfInspectionSkill: true });
+  const res = spawnSync(process.execPath, [INSPECT_SCRIPT, '--conversation', CONV, '--app-data-dir', join(root, 'appdata')], { env: on, encoding: 'utf8' });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /Transcript not found/);
+  assert.equal(inspectMain(['--help'], { env: on }), 0);
+});
+
+// ---------------------------------------------------------------------------
+// Side-pane UI
+
+const SNAP = {
+  conversationId: 'aaaaaaaa-1111-2222-3333-444444444444',
+  hasData: true,
+  etag: 'e1',
+  currentContext: 40_000,
+  modelContextLimit: 1_000_000,
+  turnCount: 1,
+  turns: [{ turn: 1, contextTokens: 40_000, cacheReadTokens: 0, newInputTokens: 40_000, outputTokens: 10 }],
+  breakdown: {},
+  cache: {},
+};
+
+test('Beta tab: one checkbox and tooltip per flag, loaded from and saved to the config', async () => {
+  const app = await bootApp({ snapshot: SNAP, beta: { compactionNudge: true, selfInspectionSkill: true } });
+  assert.ok(app.$('tab-beta').classList.contains('hidden'));
+  app.$('tabbtn-beta').dispatchEvent({ type: 'click' });
+  assert.ok(!app.$('tab-beta').classList.contains('hidden'));
+  assert.ok(app.$('tab-overview').classList.contains('hidden'));
+  assert.equal(app.$('tabbtn-beta').getAttribute('aria-selected'), 'true');
+  const section = app.$('sec-beta');
+  const boxes = section.querySelectorAll('.beta-check');
+  assert.deepEqual(boxes.map((b) => b.dataset.flag), BETA_FLAGS);
+  for (const b of boxes) {
+    const tip = app.$(b.getAttribute('aria-describedby'));
+    assert.ok(tip && tip.getAttribute('role') === 'tooltip' && tip.textContent.length > 40, `${b.dataset.flag} has a tooltip`);
+  }
+  // No standing subtext: the status line is empty until something fails.
+  assert.equal(app.$('beta-status').textContent, '');
+  assert.deepEqual(app.betaRequests, [{ method: 'GET', body: null }]);
+  assert.deepEqual(boxes.filter((b) => b.checked).map((b) => b.dataset.flag), ['compactionNudge', 'selfInspectionSkill']);
+  assert.equal(app.$('beta-meta').textContent, '2/6');
+  // Loading the config is not a context poll.
+  assert.equal(app.requests.length, 1);
+
+  const guard = boxes.find((b) => b.dataset.flag === 'duplicateReadGuard');
+  guard.checked = true;
+  guard.dispatchEvent({ type: 'change' });
+  await flush();
+  assert.deepEqual(app.betaRequests.at(-1), { method: 'POST', body: { duplicateReadGuard: true } });
+  assert.equal(app.betaStore.duplicateReadGuard, true);
+  assert.equal(app.$('beta-meta').textContent, '3/6');
+  assert.equal(guard.disabled, false);
+});
+
+test('Beta tab reverts a checkbox and says so when saving fails', async () => {
+  const app = await bootApp({ snapshot: SNAP, betaFails: true });
+  assert.match(app.$('beta-status').textContent, /unavailable/);
+  assert.ok(app.$('beta-status').classList.contains('is-failed'));
+  const box = app.$('sec-beta').querySelectorAll('.beta-check')[0];
+  box.checked = true;
+  box.dispatchEvent({ type: 'change' });
+  await flush();
+  assert.equal(box.checked, false);
+  assert.match(app.$('beta-status').textContent, /Could not save/);
+});
+
+// ---------------------------------------------------------------------------
+// Bench A/B per flag
+
+test('bench --beta picks the treatment arm flags; control always runs with all off', async () => {
+  const { betaConfigForArm, parseBenchArgs, runBenchmark } = await import('../bench/run-bench.mjs');
+  assert.deepEqual(parseBenchArgs(['run']).beta, ['selfInspectionSkill']);
+  assert.deepEqual(parseBenchArgs(['run', '--beta', 'compactionNudge,duplicateReadGuard']).beta, ['compactionNudge', 'duplicateReadGuard']);
+  assert.deepEqual(parseBenchArgs(['run', '--beta=all']).beta, [...BETA_FLAGS]);
+  assert.deepEqual(parseBenchArgs(['run', '--beta', 'none']).beta, []);
+  assert.throws(() => parseBenchArgs(['run', '--beta', 'turbo']), /Unknown --beta flag "turbo"/);
+
+  assert.deepEqual(betaConfigForArm(false, ['compactionNudge']), ALL_OFF);
+  assert.deepEqual(betaConfigForArm(true, ['compactionNudge']), only('compactionNudge'));
+
+  const plan = runBenchmark(parseBenchArgs(['run', '--dry-run', '--beta', 'runawayOutputAlert'])).plan;
+  for (const p of plan) assert.deepEqual(p.beta, p.arm === 'control' ? ALL_OFF : only('runawayOutputAlert'));
+});

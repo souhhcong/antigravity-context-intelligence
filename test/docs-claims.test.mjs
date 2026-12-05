@@ -1,0 +1,204 @@
+// Pins the factual claims in README.md and vscode-extension/README.md to the
+// code, so prose that drifts from the implementation fails CI instead of
+// silently misleading users (and agents) who read it.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  BETA_FLAGS,
+  BETA_HOOK_FLAGS,
+  COMPACTION_ROI_WINDOW,
+  HEAVY_SUBAGENT_START,
+  LONG_SUBAGENT_TURNS,
+  betaConfigPath,
+} from '../sidecars/context_monitor/parser.mjs';
+import {
+  HEAVY_CONTEXT_TOKENS,
+  HEAVY_GROWTH_PER_TURN,
+  NUDGE_PREFIX,
+  QUOTA_PRESSURE_REMAINING,
+  RUNAWAY_OUTPUT_TOKENS,
+} from '../hooks/context-hooks.mjs';
+
+const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
+const read = (p) => readFileSync(join(repo, p), 'utf8');
+const json = (p) => JSON.parse(read(p));
+const READMES = ['README.md', 'vscode-extension/README.md'];
+const readme = read('README.md');
+const extReadme = read('vscode-extension/README.md');
+const appJs = read('sidecars/context_monitor/app.js');
+const extPkg = json('vscode-extension/package.json');
+
+const tok = (s) => {
+  const m = /^(\d+(?:\.\d+)?)([KM])$/.exec(s);
+  assert.ok(m, `not a token size: ${s}`);
+  return Number(m[1]) * (m[2] === 'M' ? 1_000_000 : 1_000);
+};
+const arrayConst = (name) => {
+  const m = new RegExp(`const ${name} = (?:new Set\\()?\\[([^\\]]*)\\]`).exec(appJs);
+  assert.ok(m, `app.js no longer declares ${name}`);
+  return m[1].split(',').map((s) => s.trim().replace(/^'|'$/g, '').replace(/_/g, '')).filter(Boolean);
+};
+
+test('repo paths referenced in the READMEs exist', () => {
+  for (const file of READMES) {
+    const base = dirname(join(repo, file));
+    const text = read(file);
+    const refs = new Set();
+    for (const [, p] of text.matchAll(/\]\((?!https?:|#)([^)\s]+)\)/g)) refs.add(join(base, p));
+    for (const [, p] of text.matchAll(/`((?:\.github|sidecars|skills|bench|hooks|vscode-extension|assets|test)\/[^`*\s]+)`/g)) refs.add(join(repo, p));
+    for (const [, p] of text.matchAll(/`(hooks\.json|plugin\.json)`/g)) refs.add(join(repo, p));
+    for (const [, p] of text.matchAll(/node ((?:vscode-extension|sidecars)\/\S+\.m?js)/g)) refs.add(join(repo, p));
+    assert.ok(refs.size > 0, `${file}: found no path references; did the extraction break?`);
+    for (const p of refs) assert.ok(existsSync(p), `${file} references missing path ${relative(repo, p)}`);
+  }
+});
+
+test('settings and commands named in the extension README are contributed by package.json', () => {
+  const props = Object.keys(extPkg.contributes.configuration.properties);
+  const mentioned = new Set([...extReadme.matchAll(/antigravityContextMonitor\.\w+/g)].map((m) => m[0]));
+  assert.ok(mentioned.size > 0);
+  for (const key of mentioned) assert.ok(props.includes(key), `README mentions unknown setting ${key}`);
+
+  const select = extPkg.contributes.commands.find((c) => c.command === 'antigravityContextMonitor.selectSession');
+  assert.ok(extReadme.includes(`**${select.title}** (\`${select.icon}\`)`), 'session switcher title/icon drifted');
+  assert.ok(readme.includes(`**${extPkg.displayName}**`), 'root README search name != extension displayName');
+  assert.ok(extReadme.includes(`# ${extPkg.displayName}`));
+  const id = `${extPkg.publisher}.${extPkg.name}`;
+  for (const text of [readme, extReadme]) {
+    for (const [, used] of text.matchAll(/--install-extension (\w[\w-]*\.[\w-]+)(?=\s)/g)) assert.equal(used, id);
+  }
+});
+
+test('release versions agree across manifests', () => {
+  const versions = {
+    'plugin.json': json('plugin.json').version,
+    'vscode-extension/package.json': extPkg.version,
+    'sidecars/context_monitor/package.json': json('sidecars/context_monitor/package.json').version,
+  };
+  assert.equal(new Set(Object.values(versions)).size, 1, `versions drifted: ${JSON.stringify(versions)}`);
+});
+
+test('"zero npm dependencies": no manifest declares any, and code imports only node: builtins or host APIs', () => {
+  for (const p of ['vscode-extension/package.json', 'sidecars/context_monitor/package.json']) {
+    const pkg = json(p);
+    for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+      assert.deepEqual(Object.keys(pkg[field] ?? {}), [], `${p} declares ${field}`);
+    }
+  }
+  const HOST_APIS = new Set(['sidecar_sdk', 'vscode']);
+  const walk = (dir) =>
+    readdirSync(join(repo, dir)).flatMap((n) => {
+      const p = join(dir, n);
+      if (n === 'node_modules') return [];
+      return statSync(join(repo, p)).isDirectory() ? walk(p) : /\.(m?js|cjs)$/.test(n) ? [p] : [];
+    });
+  for (const file of [...walk('sidecars'), ...walk('skills'), ...walk('bench'), ...walk('hooks'), ...walk('vscode-extension')]) {
+    const src = read(file);
+    const specs = [
+      ...src.matchAll(/^\s*import\s[^'"]*?from\s+['"]([^'"]+)['"]/gm),
+      ...src.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm),
+      ...src.matchAll(/require\(\s*['"]([^'"]+)['"]\s*\)/g),
+      ...src.matchAll(/import\(\s*['"]([^'"]+)['"]\s*\)/g),
+    ].map((m) => m[1]);
+    for (const s of specs) {
+      const ok = s.startsWith('node:') || s.startsWith('.') || HOST_APIS.has(s);
+      assert.ok(ok, `${file} imports non-builtin package "${s}" (README promises zero npm dependencies)`);
+    }
+  }
+});
+
+test('"zero outbound network requests": parser, sidecar and extension host load no network modules', () => {
+  const files = [
+    'sidecars/context_monitor/parser.mjs',
+    'sidecars/context_monitor/main.mjs',
+    'skills/context-intelligence/scripts/inspect.mjs',
+    'bench/run-bench.mjs',
+    'hooks/context-hooks.mjs',
+    'vscode-extension/extension.cjs',
+  ];
+  const NET = /['"]node:(?:https?|http2|net|tls|dgram|dns)['"]|\bglobalThis\.fetch\b|\bnew WebSocket\b|\bXMLHttpRequest\b/;
+  for (const f of files) assert.doesNotMatch(read(f), NET, `${f} reaches for the network`);
+  // The webview's only fetch() is served by the extension host over postMessage.
+  assert.doesNotMatch(read('sidecars/context_monitor/parser.mjs'), /(?<![.\w])fetch\(/);
+});
+
+test('category list in the README matches the UI', () => {
+  const m = /across ((?:\*\*[^*]+\*\*[^*]*?)+)with linked/.exec(readme);
+  assert.ok(m, 'category sentence not found in README');
+  const named = [...m[1].matchAll(/\*\*([^*]+)\*\*/g)].map((x) => x[1]).sort();
+  const ui = [...appJs.matchAll(/cat: '\w+', label: '([^']+)'/g)].map((x) => x[1]);
+  assert.deepEqual(named, [...ui, 'Free space'].sort());
+  assert.match(extReadme, new RegExp(`\\b${ui.length}-category breakdown`));
+});
+
+test('context ceiling and Compact alert presets in the README match app.js', () => {
+  const ceilings = /fixed ceilings \(([^)]*)\)/.exec(readme)[1].match(/`([^`]+)`/g).map((s) => tok(s.slice(1, -1)));
+  assert.deepEqual(ceilings, arrayConst('LIMIT_PRESETS').map(Number));
+
+  const presets = arrayConst('COMPACT_PRESETS');
+  const tokens = presets.filter((p) => /^\d+$/.test(p)).map(Number);
+  const pcts = presets.filter((p) => p.startsWith('pct:')).map((p) => Number(p.slice(4)));
+  const [, tLo, tHi, pLo, pHi] = /token \(`(\w+)`–`(\w+)`\) or percentage \(`(\d+)%`–`(\d+)%`\)/.exec(readme);
+  assert.equal(tok(tLo), Math.min(...tokens));
+  assert.equal(tok(tHi), Math.max(...tokens));
+  assert.equal(Number(pLo), Math.min(...pcts));
+  assert.equal(Number(pHi), Math.max(...pcts));
+});
+
+test('numeric thresholds quoted in the README match parser constants', () => {
+  assert.match(readme, new RegExp(`in the ${COMPACTION_ROI_WINDOW} turns after compacting`));
+  assert.match(readme, new RegExp(`inherited context of ${HEAVY_SUBAGENT_START / 1000}K\\+ or run ${LONG_SUBAGENT_TURNS}\\+ turns`));
+  const parser = read('sidecars/context_monitor/parser.mjs');
+  const maxSub = /const MAX_SUBAGENTS = (\d+);/.exec(parser)?.[1];
+  assert.ok(maxSub && readme.includes(`Rollups past ${maxSub} children`));
+  const cap = /const MAX_TARGET_SHARE = ([\d.]+);/.exec(parser)?.[1];
+  assert.ok(cap && readme.includes(`capped at ${Math.round(Number(cap) * 100)}% of the window`));
+});
+
+test('the README Beta table matches the flags, UI labels, hook events and thresholds', () => {
+  const section = /## Beta Features \(opt-in\)([\s\S]*?)\n## /.exec(readme)?.[1];
+  assert.ok(section, 'Beta section not found in README');
+  const rows = [...section.matchAll(/^\| ([^|]+?) \| `(\w+)` \| (.+?) \| (.+?) \|$/gm)].map((m) => ({
+    label: m[1],
+    flag: m[2],
+    hook: m[3],
+    what: m[4],
+  }));
+  assert.deepEqual(rows.map((r) => r.flag), [...BETA_FLAGS]);
+  assert.match(section, new RegExp(`All ${['zero', 'one', 'two', 'three', 'four', 'five', 'six'][BETA_FLAGS.length]} are \\*\\*off by default`));
+
+  // Labels are the checkbox labels in the side pane, in the same order.
+  const html = read('sidecars/context_monitor/index.html');
+  const ui = [...html.matchAll(/data-flag="(\w+)">\s*<span class="beta-name">([^<]+)<\/span>/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(ui, rows.map((r) => [r.flag, r.label]));
+  assert.match(html, new RegExp(`id="beta-meta"[^>]*>0/${BETA_FLAGS.length}<`));
+  assert.ok(html.includes('id="tabbtn-beta"'), 'Beta has its own tab');
+
+  for (const r of rows) {
+    const event = Object.entries(BETA_HOOK_FLAGS).find(([, flags]) => flags.includes(r.flag))?.[0];
+    if (event) assert.ok(r.hook.startsWith(`\`${event}\``), `${r.flag} runs on ${event}`);
+    else assert.equal(r.hook, '—');
+  }
+  const hooks = JSON.parse(read('hooks.json'));
+  const spec = Object.values(hooks)[0];
+  const matcher = spec.PreToolUse[0].matcher;
+  assert.ok(rows.find((r) => r.flag === 'duplicateReadGuard').hook.includes(`(\`${matcher.replace('|', '\\|')}\`)`));
+
+  const what = Object.fromEntries(rows.map((r) => [r.flag, r.what]));
+  assert.match(what.runawayOutputAlert, new RegExp(`${RUNAWAY_OUTPUT_TOKENS / 1000}K\\+ tokens`));
+  assert.match(what.heavyContextSubagentNudge, new RegExp(`${HEAVY_CONTEXT_TOKENS / 1000}K\\+ context growing ${HEAVY_GROWTH_PER_TURN / 1000}K\\+ per turn`));
+  assert.match(what.quotaPressureNudge, new RegExp(`${Math.round(QUOTA_PRESSURE_REMAINING * 100)}% or less`));
+  assert.ok(section.includes(`\`${NUDGE_PREFIX}\``));
+
+  // The tooltips quote the same thresholds.
+  assert.ok(html.includes(`adds ${RUNAWAY_OUTPUT_TOKENS / 1000}K+ tokens`));
+  assert.ok(html.includes(`context is ${HEAVY_CONTEXT_TOKENS / 1000}K+`));
+  assert.ok(html.includes(`${Math.round(QUOTA_PRESSURE_REMAINING * 100)}% or less`));
+
+  // Config location and override.
+  assert.equal(betaConfigPath({ env: {}, home: '~' }).replace(/\\/g, '/'), '~/.gemini/context-monitor-beta.json');
+  assert.ok(section.includes('`~/.gemini/context-monitor-beta.json`') && section.includes('`AGY_CTX_BETA_CONFIG`'));
+});

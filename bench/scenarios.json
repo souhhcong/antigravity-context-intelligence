@@ -1,0 +1,34 @@
+[
+  {
+    "id": "tier-a-quick-lookup",
+    "tier": "A",
+    "suites": ["smoke", "full"],
+    "description": "Short 1-turn codebase lookup testing zero false-positive skill activation.",
+    "turns": [
+      "In one short paragraph, explain what clampCompactionPlan in sidecars/context_monitor/parser.mjs does and what 85% cap it enforces."
+    ],
+    "verify": null
+  },
+  {
+    "id": "tier-b-context-audit",
+    "tier": "B",
+    "suites": ["smoke", "full"],
+    "description": "Explicit context and compaction audit testing token savings vs reading raw transcripts.",
+    "turns": [
+      "Inspect this session's current context usage, cache hit rate, and optimal compaction target, then summarize in 3 bullet points."
+    ],
+    "verify": null
+  },
+  {
+    "id": "tier-c-multi-turn-explore",
+    "tier": "C",
+    "suites": ["full"],
+    "description": "Multi-turn exploration testing growth, duplicate reads, and spontaneous self-inspection.",
+    "turns": [
+      "Read the compaction planning logic in sidecars/context_monitor/parser.mjs and list the exported compaction functions.",
+      "Inspect skills/context-intelligence/scripts/inspect.mjs and compare its compaction status logic against sidecars/context_monitor/app.js.",
+      "Check whether this session should compact or delegate before doing a full repository audit, and propose a short plan."
+    ],
+    "verify": null
+  }
+]

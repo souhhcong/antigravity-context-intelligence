@@ -15,7 +15,11 @@ import {
   extractModelEffort,
   formatHeaderModelName,
   formatModelName,
+  effectiveContextLimit,
+  inferAutoCompactLimit,
   inferModelContextLimit,
+  parseAutoCompactOverride,
+  selectLearningCandidates,
   listRecentConversations,
   normalizeModelKey,
   parseTranscript,
@@ -266,6 +270,10 @@ test('parseTranscript sets modelContextLimit for single and mixed orchestrator m
     100,
   );
   assert.equal(geminiOnly.modelContextLimit, 1_000_000);
+  // Antigravity compacts Gemini 4 at 512K, so that is the room in use.
+  assert.equal(geminiOnly.autoCompactLimit, 512_000);
+  assert.equal(geminiOnly.autoCompactSource, 'default');
+  assert.equal(effectiveContextLimit(geminiOnly), 512_000);
 
   const mixed = parseTranscript(
     [
@@ -290,6 +298,31 @@ test('parseTranscript sets modelContextLimit for single and mixed orchestrator m
     200,
   );
   assert.equal(mixed.modelContextLimit, 200_000);
+  // The Claude executor's 200K window is below Gemini's 512K threshold: the window wins.
+  assert.equal(mixed.autoCompactLimit, 200_000);
+  assert.equal(effectiveContextLimit(mixed), 200_000);
+});
+
+test('auto-compact threshold: Gemini 4 defaults to 512K, AGY_CLI_AUTO_COMPACT_OVERRIDE wins', () => {
+  assert.deepEqual(inferAutoCompactLimit('gemini-4-neon-high', { env: {} }), { tokens: 512_000, source: 'default' });
+  assert.deepEqual(inferAutoCompactLimit('gemini-4-hydrogen-high', { env: {} }), { tokens: 512_000, source: 'default' });
+  assert.equal(inferAutoCompactLimit('claude-sonnet-4-5', { env: {} }), null);
+  assert.equal(inferAutoCompactLimit('', { env: {} }), null);
+  const env = (v) => ({ env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: v } });
+  assert.deepEqual(inferAutoCompactLimit('gemini-4-neon-high', env('80%')), { tokens: 800_000, source: 'override' });
+  assert.deepEqual(inferAutoCompactLimit('claude-sonnet-4-5', env('150K')), { tokens: 150_000, source: 'override' });
+  assert.deepEqual(inferAutoCompactLimit('gemini-4-neon-high', env('nonsense')), { tokens: 512_000, source: 'default' });
+
+  // The same forms the CLI accepts, capped at the model's window.
+  assert.equal(parseAutoCompactOverride('700000', 1_000_000), 700_000);
+  assert.equal(parseAutoCompactOverride('800K', 1_000_000), 800_000);
+  assert.equal(parseAutoCompactOverride('0.5M', 1_000_000), 500_000);
+  assert.equal(parseAutoCompactOverride('80%', 1_000_000), 800_000);
+  assert.equal(parseAutoCompactOverride('2M', 1_000_000), 1_000_000);
+  for (const bad of ['', '  ', 'x', '-5', '0', '12 tokens']) assert.equal(parseAutoCompactOverride(bad, 1_000_000), null, bad);
+
+  assert.equal(effectiveContextLimit({ modelContextLimit: 1_000_000, autoCompactLimit: null }), 1_000_000);
+  assert.equal(effectiveContextLimit({}), 200_000, 'the panel default');
 });
 
 test('parseTranscript handles CHECKPOINT immediately and reconciles cleanly on next turn', () => {
@@ -1711,4 +1744,18 @@ test('an idle session picks up new and grown sibling sessions on a forced refres
     clearParserCaches();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('cross-session learning keeps older long sessions when short runs fill the recent window', () => {
+  const KB = 1024;
+  // Newest first: 6 short one-shot runs, then long sessions that compacted.
+  const c = (id, kb) => ({ id, size: kb * KB });
+  const list = [c('s1', 2), c('s2', 50), c('L1', 900), c('s3', 1), c('s4', 120), c('s5', 60), c('L2', 700), c('s6', 3), c('L3', 2000), c('s7', 1)];
+  const ids = (opts) => selectLearningCandidates(list, { largeBytes: 256 * KB, ...opts }).map((x) => x.id);
+  // The 4 most recent of any size, plus older large ones until 4 large are in.
+  assert.deepEqual(ids({ limit: 4 }), ['s1', 's2', 'L1', 's3', 'L2', 'L3']);
+  // Enough room: everything recent is kept, in order.
+  assert.deepEqual(ids({ limit: 20 }), list.map((x) => x.id));
+  assert.deepEqual(ids({ limit: 2 }), ['s1', 's2', 'L1', 'L2'], 'stops once 2 large ones are in');
+  assert.deepEqual(selectLearningCandidates([]), []);
 });

@@ -70,4 +70,8 @@ app.api(
   'GET',
 );
 
+// Opt-in Beta features: the same file the plugin's hooks and the VS Code extension read.
+app.api('/api/beta-config', () => parserMod.loadBetaConfig(), 'GET');
+app.api('/api/beta-config', (data) => parserMod.saveBetaConfig(data), 'POST');
+
 app.run();

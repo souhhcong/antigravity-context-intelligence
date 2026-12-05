@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -12,6 +12,11 @@ const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
 const CANDIDATE_SHARPNESS = [2, 4, 8, 16];
 const CROSS_SESSION_LIMIT = 40;
+// Transcripts at least this large are also learned from beyond the most recent
+// CROSS_SESSION_LIMIT, up to that many of them. Compactions only happen in
+// long sessions (well over this size), and without it a burst of short
+// one-shot runs (`agy -p`) pushes every compaction out of the window.
+const CROSS_SESSION_LARGE_BYTES = 256 * 1024;
 const CROSS_SESSION_SCAN_TTL_MS = 60_000;
 
 const snapshotCache = new Map();
@@ -154,6 +159,12 @@ function createDeadWeightTracker() {
           r.supersededTurn = turn;
         }
       }
+    },
+    /** Reads whose result is still in context unchanged: not edited since, not re-read by a covering read. */
+    live() {
+      return reads
+        .filter((r) => r.status === 'live')
+        .map(({ key, path, range, label, tokens, turn }) => ({ key, path, range, label, tokens, turn }));
     },
     summarize(cap) {
       let live = 0;
@@ -772,6 +783,7 @@ function systemMessageInner(content) {
 /** A short name for what a harness SYSTEM_MESSAGE injected. */
 export function describeSystemMessage(content) {
   const inner = systemMessageInner(content);
+  if (/^\[Context Intelligence\]/.test(inner)) return 'Context Intelligence nudge';
   if (/^Reminder: work efficiently/i.test(inner)) return 'efficiency reminder';
   if (/plan mode is (on|off)|\[plan review/i.test(inner)) return 'plan-mode notice';
   if (/BROWSER_HOST_FACTS/.test(inner)) return 'browser host facts';
@@ -1617,6 +1629,71 @@ export function inferModelContextLimit(rawModel) {
 }
 
 /**
+ * Antigravity compacts a conversation on its own once context passes a
+ * per-model threshold, well before some models' full window: Gemini 4 models
+ * have a 1M window but compact at 512K. First match wins; models not listed
+ * compact only near their window.
+ */
+export const AUTO_COMPACT_DEFAULTS = [[/gemini-4/, 512_000]];
+
+/**
+ * `AGY_CLI_AUTO_COMPACT_OVERRIDE` as Antigravity reads it: a token count
+ * (`700000`), `K`/`M` shorthand (`800K`, `0.5M`) or a percentage of the
+ * model's window (`80%`), capped at the window. Null when unset or invalid.
+ */
+export function parseAutoCompactOverride(raw, windowTokens = 0) {
+  const v = String(raw ?? '').trim();
+  if (!v) return null;
+  const m = /^(\d+(?:\.\d+)?)\s*([kKmM%]?)$/.exec(v);
+  if (!m) return null;
+  const n = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  let tokens;
+  if (unit === '%') tokens = windowTokens > 0 ? (windowTokens * n) / 100 : 0;
+  else tokens = n * (unit === 'k' ? 1_000 : unit === 'm' ? 1_000_000 : 1);
+  tokens = Math.round(tokens);
+  if (!(tokens > 0)) return null;
+  return windowTokens > 0 ? Math.min(tokens, windowTokens) : tokens;
+}
+
+/**
+ * The context size at which Antigravity compacts `rawModel` on its own:
+ * `{ tokens, source }` with source `override` or `default`, or null when it
+ * only compacts near the full window.
+ */
+export function inferAutoCompactLimit(rawModel, { env = typeof process !== 'undefined' ? process.env : {} } = {}) {
+  const windowTokens = inferModelContextLimit(rawModel);
+  const override = parseAutoCompactOverride(env?.AGY_CLI_AUTO_COMPACT_OVERRIDE, windowTokens);
+  if (override) return { tokens: override, source: 'override' };
+  const m = String(rawModel || '').toLowerCase();
+  const hit = m ? AUTO_COMPACT_DEFAULTS.find(([re]) => re.test(m)) : null;
+  return hit && hit[1] < windowTokens ? { tokens: hit[1], source: 'default' } : null;
+}
+
+/**
+ * How far past the auto-compact point context may run before that point is
+ * taken not to apply to the session (an override set elsewhere, an older
+ * transcript). Observed compactions land within ~2% of it.
+ */
+export const AUTO_COMPACT_SLACK = 1.1;
+const AUTO_LIMIT_TIERS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
+
+/**
+ * The window context is measured against (the panel's and status bar's
+ * `Auto`): the auto-compact point while context stays near it, else the
+ * model's window, rounded up to a standard tier if context ran past even that.
+ * app.js and extension.cjs carry copies of this rule; a test keeps them equal.
+ */
+export function effectiveContextLimit(snapshot) {
+  const autoCompact = Number(snapshot?.autoCompactLimit) || 0;
+  const peak = Number(snapshot?.cache?.peakContext) || Number(snapshot?.currentContext) || 0;
+  if (autoCompact > 0 && peak <= autoCompact * AUTO_COMPACT_SLACK) return autoCompact;
+  const base = Number(snapshot?.modelContextLimit) || 200_000;
+  if (peak <= base) return base;
+  return AUTO_LIMIT_TIERS.find((tier) => peak <= tier) || AUTO_LIMIT_TIERS[AUTO_LIMIT_TIERS.length - 1];
+}
+
+/**
  * Built-in USD prices per million tokens, first match wins (tested against the
  * model id without its effort suffix). Claude rates are Anthropic's list
  * prices; `estimated` rows are placeholders for models without a published
@@ -1830,6 +1907,63 @@ export function loadPricingOverrides({ env = process.env, home = homedir() } = {
   }
   pricingFileCache = { path, sig, overrides };
   return overrides;
+}
+
+/**
+ * Opt-in beta features. Every flag defaults to off: until one is turned on the
+ * plugin's hooks inject nothing and return before reading any transcript.
+ */
+export const BETA_FLAGS = Object.freeze([
+  'compactionNudge',
+  'duplicateReadGuard',
+  'runawayOutputAlert',
+  'heavyContextSubagentNudge',
+  'quotaPressureNudge',
+  'selfInspectionSkill',
+]);
+
+/** Which beta flags each lifecycle hook event serves. */
+export const BETA_HOOK_FLAGS = Object.freeze({
+  PreInvocation: Object.freeze(['compactionNudge', 'runawayOutputAlert', 'heavyContextSubagentNudge', 'quotaPressureNudge']),
+  PreToolUse: Object.freeze(['duplicateReadGuard']),
+});
+
+/** `$AGY_CTX_BETA_CONFIG`, else `~/.gemini/context-monitor-beta.json`. */
+export function betaConfigPath({ env = process.env, home = homedir() } = {}) {
+  return env.AGY_CTX_BETA_CONFIG || join(home, '.gemini', 'context-monitor-beta.json');
+}
+
+/** Keeps only known flags, as booleans; anything missing or malformed is off. */
+export function normalizeBetaConfig(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  for (const flag of BETA_FLAGS) out[flag] = src[flag] === true;
+  return out;
+}
+
+/** The saved beta flags (all off when the file is absent or unreadable). */
+export function loadBetaConfig({ env = process.env, home = homedir() } = {}) {
+  try {
+    return normalizeBetaConfig(JSON.parse(readFileSync(betaConfigPath({ env, home }), 'utf-8')));
+  } catch {
+    return normalizeBetaConfig(null);
+  }
+}
+
+/** Merges `patch` (known boolean flags only) into the saved config and writes it atomically. */
+export function saveBetaConfig(patch, { env = process.env, home = homedir() } = {}) {
+  const next = loadBetaConfig({ env, home });
+  if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
+    for (const flag of BETA_FLAGS) {
+      if (typeof patch[flag] === 'boolean') next[flag] = patch[flag];
+    }
+  }
+  const path = betaConfigPath({ env, home });
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`);
+  renameSync(tmp, path);
+  return next;
 }
 
 export const QUOTA_GROUP_NAMES = {
@@ -3287,6 +3421,9 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     usedPlanExecute && plannerModel && executorModel
       ? Math.min(inferModelContextLimit(plannerModel), inferModelContextLimit(executorModel))
       : inferModelContextLimit(rawModel);
+  const autoCompactModels = usedPlanExecute && plannerModel && executorModel ? [plannerModel, executorModel] : [rawModel];
+  const autoCompacts = autoCompactModels.map((m) => inferAutoCompactLimit(m)).filter(Boolean);
+  const autoCompact = autoCompacts.length ? autoCompacts.reduce((a, b) => (b.tokens < a.tokens ? b : a)) : null;
 
   const lastTurnAt = lastTurn?.createdAt || null;
   const parsedLastMs = lastTurnAt ? Date.parse(lastTurnAt) : NaN;
@@ -3379,6 +3516,8 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     plannerModelName,
     executorModelName,
     modelContextLimit,
+    autoCompactLimit: autoCompact ? Math.min(autoCompact.tokens, modelContextLimit) : null,
+    autoCompactSource: autoCompact?.source || null,
     currentContext,
     compactedPending,
     breakdown: { ...buckets },
@@ -3407,6 +3546,7 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     compactionCount,
     growth: computeContextGrowth(turns),
     deadWeight: deadWeight.summarize(buckets.files),
+    liveReads: deadWeight.live(),
     cost,
     subagentLinks: findSubagentLinks(steps),
     compactionLearning,
@@ -3534,6 +3674,26 @@ function learningEntry(key, snap, id = '') {
  * is older than CROSS_SESSION_SCAN_TTL_MS, a brain directory changed (a session
  * was added or removed), or `force` (a client's forced refresh).
  */
+/**
+ * The sibling transcripts cross-session learning reads, from candidates sorted
+ * newest first: the CROSS_SESSION_LIMIT most recent of any size, plus older
+ * ones of at least CROSS_SESSION_LARGE_BYTES until that many large ones are in.
+ */
+export function selectLearningCandidates(candidates, { limit = CROSS_SESSION_LIMIT, largeBytes = CROSS_SESSION_LARGE_BYTES } = {}) {
+  const out = [];
+  let large = 0;
+  for (const c of candidates) {
+    const isLarge = (Number(c.size) || 0) >= largeBytes;
+    if (out.length < limit || (isLarge && large < limit)) {
+      out.push(c);
+      if (isLarge) large += 1;
+    } else if (large >= limit) {
+      break;
+    }
+  }
+  return out;
+}
+
 function getCrossSessionScan(dirs, { nowMs = Date.now(), force = false } = {}) {
   const dirKey = dirs.join('\0');
   let scanEntry = force ? null : crossSessionScanCache.get(dirKey);
@@ -3559,7 +3719,7 @@ function getCrossSessionScan(dirs, { nowMs = Date.now(), force = false } = {}) {
 
   if (!scanEntry) {
     const { candidates, brainSig } = collectTranscriptCandidates(dirs);
-    const files = candidates.slice(0, CROSS_SESSION_LIMIT);
+    const files = selectLearningCandidates(candidates);
     scanEntry = {
       scannedAtMs: nowMs,
       brainSig,
@@ -3698,7 +3858,7 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
 }
 
 function enrichSnapshotTtl(snapshot, activePath, activeKey, dirs, { planPricing = null, scanOpts = {} } = {}) {
-  const { ttlObservations, survivalEvents, compactionCount, compactionLearning, ...publicSnap } = snapshot;
+  const { ttlObservations, survivalEvents, compactionCount, compactionLearning, liveReads, ...publicSnap } = snapshot;
   const { profileForKey, survivalForKey, compactionParams, turnUsages } = getCrossSessionCacheLearning(dirs, activePath, activeKey, snapshot, scanOpts);
   const ownPlan = publicSnap.compactionPlan || {};
   const compactionPlan = {
