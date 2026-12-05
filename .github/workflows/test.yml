@@ -1,9 +1,28 @@
 name: Tests
 
+# Files no test reads. Not *.md (docs-claims checks the READMEs), LICENSE (the
+# .vsix test packages it) or assets/logo.svg (mirrored into the extension).
+# The README screenshots, .gitignore and the other workflows are safe to skip.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'assets/*.png'
+      - '.gitignore'
+      - '.github/workflows/wsl.yml'
+      - '.github/workflows/publish-extension.yml'
   pull_request:
+    paths-ignore:
+      - 'assets/*.png'
+      - '.gitignore'
+      - '.github/workflows/wsl.yml'
+      - '.github/workflows/publish-extension.yml'
+  workflow_dispatch:
+
+# A new push to a PR cancels that PR's older run. On main every commit keeps its run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -15,9 +34,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # PRs: both Node versions on Linux, plus Windows (path handling and WSL
+      # detection). main and manual runs: all 3 OSes x Node 22 and 24.
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        node-version: [22, 24]
+        include: ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"os":"ubuntu-latest","node-version":22},{"os":"ubuntu-latest","node-version":24},{"os":"windows-latest","node-version":24}]'
+          || '[{"os":"ubuntu-latest","node-version":22},{"os":"ubuntu-latest","node-version":24},{"os":"windows-latest","node-version":22},{"os":"windows-latest","node-version":24},{"os":"macos-latest","node-version":22},{"os":"macos-latest","node-version":24}]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

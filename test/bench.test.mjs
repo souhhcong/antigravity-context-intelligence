@@ -203,7 +203,7 @@ test('runBenchmark drives mock agy with control/treatment settings, multi-turn r
           tier: 'B',
           suites: ['smoke'],
           turns: ['turn 1', 'turn 2'],
-          verify: 'node -e "process.exit(0)"',
+          verify: `${JSON.stringify(process.execPath)} -e "process.exit(0)"`, // not bare `node`: WSL CI keeps it off PATH
         },
         {
           id: 's2',
@@ -427,7 +427,7 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
     writeFileSync(
       twoScenarioPath,
       JSON.stringify([
-        { id: 'p1', tier: 'A', suites: ['smoke'], turns: ['one'], verify: 'node -e "process.exit(require(\'fs\').existsSync(\'notes.txt\') ? 0 : 1)"' },
+        { id: 'p1', tier: 'A', suites: ['smoke'], turns: ['one'], verify: `${JSON.stringify(process.execPath)} -e "process.exit(require('fs').existsSync('notes.txt') ? 0 : 1)"` },
         { id: 'p2', tier: 'A', suites: ['smoke'], turns: ['two'], verify: null },
       ]),
     );
