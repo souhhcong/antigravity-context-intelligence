@@ -174,7 +174,8 @@ test('the README Beta table matches the flags, UI labels, hook events and thresh
   const html = read('sidecars/context_monitor/index.html');
   const ui = [...html.matchAll(/data-flag="(\w+)">\s*<span class="beta-name">([^<]+)<\/span>/g)].map((m) => [m[1], m[2]]);
   assert.deepEqual(ui, rows.map((r) => [r.flag, r.label]));
-  assert.match(html, new RegExp(`id="beta-meta"[^>]*>0/${BETA_FLAGS.length} on<`));
+  assert.match(html, new RegExp(`id="beta-meta"[^>]*>0/${BETA_FLAGS.length}<`));
+  assert.ok(html.includes('id="tabbtn-beta"'), 'Beta has its own tab');
 
   for (const r of rows) {
     const event = Object.entries(BETA_HOOK_FLAGS).find(([, flags]) => flags.includes(r.flag))?.[0];

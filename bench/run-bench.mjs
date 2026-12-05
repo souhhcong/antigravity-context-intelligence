@@ -143,7 +143,7 @@ export function benchUsageText() {
     '',
     'Subcommands:',
     '  score   Compare existing transcripts/conversations (0% extra LLM quota)',
-    '  run     Run headless A/B scenarios via `agy -p` in isolated git worktrees',
+    '  run     Run headless A/B scenarios via `agy -p` in isolated git worktrees (temp copies outside git)',
     '',
     'Run options (conservative defaults to protect quota):',
     '  --suite smoke|full         Scenario suite to run (default: smoke)',
@@ -419,13 +419,20 @@ function isGitWorkTree(dir) {
   return res.status === 0 && res.stdout.trim() === 'true';
 }
 
+/**
+ * Runs `fn` in a throwaway copy of `baseDir`: a detached git worktree when it
+ * is a repo, otherwise a plain copy. Every run starts from the same files, and
+ * nothing staged or written by one arm reaches the next.
+ */
 function withIsolatedWorkDir(baseDir, fn) {
   const tempRoot = mkdtempSync(join(tmpdir(), 'agy-bench-'));
   const useWorktree = isGitWorkTree(baseDir);
-  const workDir = useWorktree ? join(tempRoot, 'wt') : baseDir;
+  const workDir = join(tempRoot, 'wt');
   try {
     if (useWorktree) {
       execFileSync('git', ['worktree', 'add', '--detach', workDir, 'HEAD'], { cwd: baseDir, stdio: 'pipe' });
+    } else {
+      cpSync(baseDir, workDir, { recursive: true });
     }
     return fn(workDir);
   } finally {
@@ -525,6 +532,9 @@ export function runBenchmark(opts) {
         let runRecord;
         try {
           runRecord = withIsolatedWorkDir(opts.worktreeBase, (workDir) => {
+            // A copy already in the workspace (committed, or left in a plain
+            // folder) would load in the control arm too: start every arm clean.
+            rmSync(join(workDir, '.agents', 'plugins', opts.pluginName), { recursive: true, force: true });
             if (enabled) stagePlugin(opts.pluginSource, workDir, opts.pluginName);
             let conversationId = '';
             let agyError = '';
@@ -534,12 +544,14 @@ export function runBenchmark(opts) {
               if (opts.effort) args.push('--effort', opts.effort);
               if (tIdx > 0 && conversationId) args.push('--conversation', conversationId);
               const res = invokeAgy(opts.agyBin, args, workDir, armEnv);
+              // Read the ID before the exit status: a turn that fails after the
+              // model ran still spent quota, and --max-usd has to count it.
+              const extracted = extractConversationId(res.stdout) || extractConversationId(res.stderr);
+              if (extracted) conversationId = extracted;
               if (res.status !== 0) {
                 agyError = (res.stderr || res.stdout || `agy exited ${res.status}`).trim();
                 break;
               }
-              const extracted = extractConversationId(res.stdout);
-              if (extracted) conversationId = extracted;
             }
 
             const pluginLoaded = existsSync(probeFile);

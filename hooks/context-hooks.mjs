@@ -12,6 +12,7 @@ import {
   BETA_HOOK_FLAGS,
   ID_RE,
   analyzeTranscriptSteps,
+  effectiveContextLimit,
   findAppDataDirs,
   findTranscriptFile,
   loadBetaConfig,
@@ -234,7 +235,7 @@ export function evaluatePreInvocation({ cfg, snapshot, steps = [], state, nowMs 
     messages.push({ flag, text });
   };
   const ctx = Number(snapshot?.currentContext) || 0;
-  const limit = Number(snapshot?.modelContextLimit) || 0;
+  const limit = effectiveContextLimit(snapshot);
 
   if (cfg.compactionNudge && snapshot?.hasData !== false) {
     const { status, reasons, plan } = evaluateCompactionStatus(snapshot, limit, nowMs);
@@ -243,7 +244,7 @@ export function evaluatePreInvocation({ cfg, snapshot, steps = [], state, nowMs 
       const why =
         status === 'compact_ready'
           ? `past the planned compaction point (${fmtTok(plan?.target)})`
-          : `a good window to compact (${reasons.join('; ')})`;
+          : `a cheap time to compact (${reasons.join('; ')})`;
       fire(
         'compactionNudge',
         `${where}, ${why}. Finish the current small step, note any state worth keeping, avoid starting broad new exploration, and suggest the user run /compact.`,

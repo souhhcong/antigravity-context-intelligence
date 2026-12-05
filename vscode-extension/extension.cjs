@@ -27,8 +27,12 @@ function fmtLimit(n) {
 }
 
 function resolveAutoLimit(snap) {
-  const base = snap?.modelContextLimit || 200_000;
+  // Same as the panel: Antigravity compacts on its own at this point, unless
+  // context ran well past it (then it did not apply to this session).
+  const autoCompact = Number(snap?.autoCompactLimit) || 0;
   const peak = snap?.cache?.peakContext || snap?.currentContext || 0;
+  if (autoCompact > 0 && peak <= autoCompact * 1.1) return autoCompact;
+  const base = snap?.modelContextLimit || 200_000;
   if (peak <= base) return base;
   for (const tier of AUTO_TIERS) {
     if (peak <= tier) return tier;

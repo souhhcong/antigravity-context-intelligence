@@ -194,7 +194,7 @@ test('CLI --help, --transcript, --conversation, sandbox fallback, and error exit
     writeFileSync(file, sampleTranscriptLines());
 
     const textOut = execFileSync(process.execPath, [INSPECT_SCRIPT, '--transcript', file], { encoding: 'utf8' });
-    assert.match(textOut, /152K \/ 1M/);
+    assert.match(textOut, /152K \/ 512K \(30%, Antigravity auto-compacts here\)/);
     assert.ok(textOut.length < 1600);
 
     const jsonDefault = JSON.parse(

@@ -156,7 +156,7 @@ test('installed extension activates and shows the latest session on this OS', as
 
   // 4. Status bar picks up the session (230K + 5.6K cached of a 1M window).
   await waitFor(() => calls.statusBar.text.includes('%'), 'status bar update');
-  assert.equal(calls.statusBar.text, '$(pulse) 24% · 235.6K/1M');
+  assert.equal(calls.statusBar.text, '$(pulse) 46% · 235.6K/512K');
   assert.equal(calls.statusBar.visible, true);
   assert.match(calls.statusBar.tooltip.value, /Port it to Windows/);
 

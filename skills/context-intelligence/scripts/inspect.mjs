@@ -7,6 +7,7 @@ import {
   analyzeTranscriptSteps,
   clampCompactionPlan,
   computeCostSummary,
+  effectiveContextLimit,
   estimateTurnsToTarget,
   findAppDataDirs,
   findSubagentLinks,
@@ -266,9 +267,12 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
 
   const resolvedAppDataDir = appDataDirFromTranscriptPath(found.path) || candidateDirs[0] || '';
   const siblingBudgetMs = !opts.noSiblings && canListBrainDir(resolvedAppDataDir) ? 1500 : 0;
+  // Learn from every app's sessions, as the side pane does (IDE and CLI
+  // sessions share models), so both suggest the same compaction point.
+  const learningDirs = [resolvedAppDataDir, ...candidateDirs].filter((d, i, all) => d && all.indexOf(d) === i && canListBrainDir(d));
   const snapshot = readContextSnapshot(conversationId, {
     etag: '',
-    appDataDirs: resolvedAppDataDir ? [resolvedAppDataDir] : candidateDirs,
+    appDataDirs: learningDirs.length ? learningDirs : candidateDirs,
     siblingBudgetMs,
     nowMs,
   });
@@ -365,7 +369,7 @@ export function buildContextReport(
   { conversationId = '', nowMs = Date.now(), limitOverride = null, section = 'summary', recentTurns = 0 } = {},
 ) {
   const currentTokens = Number(snapshot?.currentContext) || 0;
-  const limitTokens = Number(limitOverride) > 0 ? Number(limitOverride) : Number(snapshot?.modelContextLimit) || 0;
+  const limitTokens = Number(limitOverride) > 0 ? Number(limitOverride) : effectiveContextLimit(snapshot);
   const usedPct = limitTokens > 0 ? currentTokens / limitTokens : 0;
   const freeTokens = Math.max(0, limitTokens - currentTokens);
 
@@ -462,6 +466,10 @@ export function buildContextReport(
     window: {
       currentTokens,
       limitTokens,
+      // The model's full window; limitTokens is lower when Antigravity
+      // compacts on its own before it (Gemini 4: 512K of 1M).
+      modelWindowTokens: Number(snapshot?.modelContextLimit) || limitTokens,
+      autoCompactTokens: Number(snapshot?.autoCompactLimit) || null,
       usedPct: Number(usedPct.toFixed(4)),
       freeTokens,
       growthPerTurn: activeGrowth ? activeGrowth.perTurn : 0,
@@ -552,8 +560,9 @@ function formatSummaryLines(r) {
   const idPart = s.conversationId ? ` [${s.conversationId.slice(0, 8)}]` : '';
   const growthPart = w.growthPerTurn > 0 ? ` · +${fmtTok(w.growthPerTurn)}/turn` : '';
   const etaPart = w.turnsToTarget != null ? ` · ~${w.turnsToTarget}t to target` : '';
+  const autoPart = w.autoCompactTokens && w.autoCompactTokens === w.limitTokens ? ', Antigravity auto-compacts here' : '';
   lines.push(
-    `Context${idPart}: ${fmtTok(w.currentTokens)} / ${fmtTok(w.limitTokens)} (${fmtPct(w.usedPct)}) · ${s.turnCount} turns${growthPart}${etaPart} · ${modelPart} (${w.taskKind})`,
+    `Context${idPart}: ${fmtTok(w.currentTokens)} / ${fmtTok(w.limitTokens)} (${fmtPct(w.usedPct)}${autoPart}) · ${s.turnCount} turns${growthPart}${etaPart} · ${modelPart} (${w.taskKind})`,
   );
 
   if (c.status !== 'unknown') {

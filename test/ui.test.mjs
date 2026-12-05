@@ -309,7 +309,7 @@ test('survival chart: bins report "x hits, y misses" on hover and empty bins say
   const svg = app.$('curve-chart');
   const geom = app.hooks.state.curvePlotGeom;
   assert.deepEqual({ ...geom }, { plotLeft: 30, plotRight: 314, plotW: 284, padTop: 14, baseY: 128, usableH: 114 });
-  assert.equal(app.$('curve-meta').textContent, '6 calls');
+  assert.equal(app.$('curve-stat-calls').textContent, '6');
 
   // Middle of the 2–3m band, between the hit row and the miss row (no dot there).
   const xBin = geom.plotLeft + ((0.23 + 0.345) / 2) * geom.plotW;
@@ -368,7 +368,7 @@ test('survival chart: idle detail shows the live "Now" warm probability', async 
 
 test('survival chart: prior and compacted states', async () => {
   const app = await bootApp({ snapshot: snap({ compacted: true }), search: cacheQuery });
-  assert.equal(app.$('curve-meta').textContent, 'Prior · 5m');
+  assert.equal(app.$('curve-stat-calls').textContent, '—');
   assert.equal(app.$('curve-stat-ttl').textContent, 'Default 5m');
   assert.equal(app.$('curve-stat-range').textContent, '—');
   assert.equal(app.$('curve-detail-title').textContent, 'Cache reset after compact');
@@ -382,7 +382,7 @@ test('survival chart: prior and compacted states', async () => {
   delete bare.cache.survival;
   delete bare.cache.ttl;
   const app2 = await bootApp({ snapshot: bare, search: cacheQuery });
-  assert.equal(app2.$('curve-meta').textContent, 'Prior · 5m');
+  assert.equal(app2.$('curve-stat-calls').textContent, '—');
   assert.equal(app2.$('curve-stat-ttl').textContent, 'Default 5m');
 });
 
@@ -1525,13 +1525,13 @@ test('the Auto tooltip says it is a heuristic and how it weighs cost', async () 
   assert.match(dollar.$('compact-btn').title, /Dollar-weighted \(estimated prices\): cached re-reads \$0\.125 vs fresh input \$1\.25 \(10×\) and output \$10 \(80×\) per MTok/);
 });
 
-test('inside the band, a cold cache or heavy dead weight makes it a Good window', async () => {
+test('inside the band, a cold cache or heavy dead weight makes it Cheap to compact', async () => {
   const cold = await bootApp({
     snapshot: autoSnap(200_000, { lastTurnMs: Date.now() - 2 * 60 * 60_000 }),
     storage: { 'agy-ctx-compact-at': 'auto' },
   });
   const status = cold.$('compact-status');
-  assert.equal(status.textContent, 'Good window');
+  assert.equal(status.textContent, 'Cheap to compact');
   assert.ok(status.classList.contains('window'));
   assert.match(status.title, /cache is already cold/);
 
@@ -1539,7 +1539,7 @@ test('inside the band, a cold cache or heavy dead weight makes it a Good window'
     snapshot: autoSnap(200_000, { deadWeight: { totalTokens: 50_000, items: [] } }),
     storage: { 'agy-ctx-compact-at': 'auto' },
   });
-  assert.equal(dead.$('compact-status').textContent, 'Good window');
+  assert.equal(dead.$('compact-status').textContent, 'Cheap to compact');
   assert.match(dead.$('compact-status').title, /50\.0K of it is reclaimable/);
 
   // Below the band, or with a warm cache and little dead weight: no nudge.
@@ -1575,12 +1575,12 @@ test('subagents that start heavy or run long are flagged', async () => {
   assert.match(row.title, /inherited a large context/);
 });
 
-test('Good window appears while idle as the cache goes cold, without a new transcript', async () => {
+test('Cheap to compact appears while idle as the cache goes cold, without a new transcript', async () => {
   const app = await bootApp({ snapshot: autoSnap(200_000), storage: { 'agy-ctx-compact-at': 'auto' } });
   assert.equal(app.$('compact-status').classList.contains('hidden'), true);
   app.hooks.state.snapshot.cache.lastTurnMs = Date.now() - 2 * 60 * 60_000;
   app.tick();
-  assert.equal(app.$('compact-status').textContent, 'Good window');
+  assert.equal(app.$('compact-status').textContent, 'Cheap to compact');
 });
 
 test('variable LRU caches count as cold only when the TTL row says so', async () => {
@@ -1591,7 +1591,7 @@ test('variable LRU caches count as cold only when the TTL row says so', async ()
   assert.equal(expiring.$('compact-status').classList.contains('hidden'), true);
   // 20 minutes: ~20% warm → cold.
   const cold = await bootApp({ snapshot: at(20 * 60_000), storage: { 'agy-ctx-compact-at': 'auto' } });
-  assert.equal(cold.$('compact-status').textContent, 'Good window');
+  assert.equal(cold.$('compact-status').textContent, 'Cheap to compact');
 });
 
 test('the compact marker and band are labelled on the usage bar and in Turn history', async () => {
@@ -1603,7 +1603,7 @@ test('the compact marker and band are labelled on the usage bar and in Turn hist
 
   const chartLabel = app.$('chart-compact-label');
   assert.equal(chartLabel.classList.contains('hidden'), false);
-  assert.equal(chartLabel.textContent, 'compact 243K (best window shaded)');
+  assert.equal(chartLabel.textContent, 'compact 243K (cheapest range shaded)');
 
   // A fixed alert names just the threshold; Off removes the label row.
   const fixed = await bootApp({ snapshot: autoSnap(230_000), storage: { 'agy-ctx-compact-at': '200000' }, search: historyQuery });
@@ -1741,4 +1741,95 @@ test('Est. cost shows inline 5h/weekly quota percentages and rolling window deta
   assert.match(app.$('kv-cost').title, /This session: ~22% of 5h limit · ~6% of weekly limit/);
   assert.match(app.$('kv-cost').title, /5h window: 51% used \(49% left\) · resets in 2h 4\dm · \$21\.8 rolling spend · ~\$42\.0 cap/);
   assert.match(app.$('kv-cost').title, /Weekly window: 68% used \(33% left\) · resets in 5d 2[23]h · \$104 rolling spend · ~\$154 cap/);
+});
+
+// ---- Follow-ups: TTL estimate on Auto, hog ↔ chart link, export label ----------
+
+test('the multi-model TTL window shows the Auto estimate, one line per model when they differ', async () => {
+  const prior = { ttlMs: 300_000, source: 'prior', regime: 'fixed', sampleCount: 0 };
+  const learned = (ms) => ({ ttlMs: ms, source: 'learned', regime: 'fixed', sampleCount: 9, longestWarmMs: ms, coldCount: 1, shortestColdMs: ms + 1 });
+  const model = (name, ttl) => ({ modelName: name, cachedPrefix: 1_000, newInput: 100, cacheRate: 0.9, lastTurnMs: Date.now() - 1_000, turnCount: 3, ttl });
+
+  const same = await bootApp({ snapshot: snap({ models: [model('A', prior), model('B', prior)] }) });
+  assert.equal(same.$('ttl-multi-btn').textContent, 'Auto (Est. 5m)');
+
+  const one = await bootApp({ snapshot: snap({ models: [model('A', learned(600_000)), model('B', learned(600_000))] }) });
+  assert.equal(one.$('ttl-multi-btn').textContent, 'Auto (Learned ~10m)');
+
+  const mixed = await bootApp({ snapshot: snap({ models: [model('A', prior), model('B', learned(3_600_000))] }) });
+  const btn = mixed.$('ttl-multi-btn');
+  assert.ok(btn.classList.contains('ttl-multi-lines'));
+  const lines = btn.querySelectorAll('.ttl-line');
+  assert.deepEqual(lines.map((l) => l.textContent), ['Auto (Est. 5m)', 'Auto (Learned ~1h)']);
+  for (const l of lines) assert.ok(l.querySelector('.cache-model-dot').style.background, 'each line carries its model color');
+});
+
+test('hovering a context hog selects its turn in Turn history, and the chart marks the hog back', async () => {
+  const hogs = [
+    { label: 'big.log', tool: 'run_command', category: 'terminal', tokens: 12_000, turn: 2 },
+    { label: 'a.js', tool: 'view_file', category: 'files', tokens: 8_000, turn: 3 },
+  ];
+  const app = await bootApp({ snapshot: snap({ topHogs: hogs }), search: historyQuery });
+  const rows = app.doc.querySelectorAll('#hogs-list .hog-row');
+  assert.equal(rows.length, 2);
+
+  rows[0].dispatchEvent({ type: 'mouseenter' });
+  assert.equal(app.hooks.state.hoverTurnIdx, 1);
+  assert.equal(app.$('turn-detail-title').textContent, 'Turn 2 · Gemini 4 Hydrogen');
+  assert.ok(rows[0].classList.contains('is-linked'));
+  assert.ok(!rows[1].classList.contains('is-linked'));
+
+  rows[0].dispatchEvent({ type: 'mouseleave' });
+  assert.equal(app.hooks.state.hoverTurnIdx, null);
+  assert.equal(app.$('turn-detail-title').textContent, 'Hover a turn for details');
+  assert.ok(!rows[0].classList.contains('is-linked'));
+
+  // Orchestrator sessions open filtered to the Orchestrator: a hog from an
+  // executor turn selects the executor in the legend while hovered, then the
+  // filter comes back.
+  const orch = orchestratorSnap(6);
+  orch.topHogs = [{ label: 'x.py', tool: 'view_file', category: 'files', tokens: 9_000, turn: 2 }];
+  const app2 = await bootApp({ snapshot: orch, search: historyQuery });
+  assert.equal(app2.hooks.state.chartModelFilter, 'Orchestrator');
+  const row = app2.doc.querySelector('#hogs-list .hog-row');
+  row.dispatchEvent({ type: 'mouseenter' });
+  assert.equal(app2.hooks.state.hoverTurnIdx, 1);
+  assert.equal(app2.hooks.state.chartModelFilter, 'Gemini 4 Hydrogen');
+  const legend = app2.$('chart-legend').children;
+  assert.deepEqual(legend.map((c) => c.classList.contains('is-dimmed')), [true, false], 'Orchestrator dimmed, executor selected');
+  assert.ok(row.classList.contains('is-linked'));
+  row.dispatchEvent({ type: 'mouseleave' });
+  assert.equal(app2.hooks.state.hoverTurnIdx, null);
+  assert.equal(app2.hooks.state.chartModelFilter, 'Orchestrator');
+});
+
+test('the chart export button says what it does', async () => {
+  const html = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'index.html'), 'utf-8');
+  const buttons = [...html.matchAll(/<button type="button" class="sec-export"[\s\S]*?<\/button>/g)].map((m) => m[0]);
+  assert.equal(buttons.length, 2);
+  for (const b of buttons) {
+    assert.match(b, /<span class="sec-export-label" aria-hidden="true">Copy image<\/span>/);
+    assert.match(b, /aria-label="Copy [a-z ]+ chart as image"/);
+    assert.match(b, /title="[^"]*session titles, IDs, paths and file names/);
+  }
+});
+
+test('Auto limit is the point Antigravity auto-compacts at, not the full window', async () => {
+  const app = await bootApp({ snapshot: snap({ autoCompactLimit: 512_000, autoCompactSource: 'default' }) });
+  assert.equal(app.$('limit-btn').textContent, '512K');
+  assert.match(app.$('limit-btn').title, /^Auto \(512K\): Antigravity compacts on its own here, Antigravity's default \(the model's window is 1M\)/);
+  const auto = app.$('limit-menu').querySelector('[data-limit="auto"]');
+  assert.equal(auto.textContent, 'Auto (512K)');
+
+  const override = await bootApp({ snapshot: snap({ autoCompactLimit: 800_000, autoCompactSource: 'override' }) });
+  assert.equal(override.$('limit-btn').textContent, '800K');
+  assert.match(override.$('limit-btn').title, /AGY_CLI_AUTO_COMPACT_OVERRIDE/);
+
+  // Context well past the point means it did not apply to this session.
+  const past = await bootApp({ snapshot: snap({ autoCompactLimit: 512_000, turns: [turn(1, 300_000), turn(2, 700_000)] }) });
+  assert.equal(past.$('limit-btn').textContent, '1M');
+
+  const none = await bootApp({ snapshot: snap() });
+  assert.equal(none.$('limit-btn').textContent, '1M');
+  assert.match(none.$('limit-btn').title, /^Auto \(1M model max\)/);
 });

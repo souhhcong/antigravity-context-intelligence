@@ -96,6 +96,16 @@ function snap(over = {}) {
 const ext = loadExtension(makeVscode({}).vscode);
 const view = (s, config = {}, opts = {}) => ext.buildStatusBarView(s, { nowMs: NOW, config, ...opts });
 
+test('status bar measures against the auto-compact point like the panel', () => {
+  assert.equal(view(snap({ autoCompactLimit: 512_000 })).text, '$(pulse) 47% · 240.0K/512K');
+  // A turn past the point (the compaction lands next turn) still counts against it.
+  assert.equal(view(snap({ autoCompactLimit: 512_000, currentContext: 520_000 })).text.split(' · ')[1], '520.0K/512K');
+  // Well past it, the session did not compact there: the model's window applies.
+  assert.equal(view(snap({ autoCompactLimit: 512_000, currentContext: 870_000 })).text, '$(warning) 87% · 870.0K/1M');
+  // A custom limit still wins.
+  assert.equal(view(snap({ autoCompactLimit: 512_000 }), {}, { uiSettings: { 'agy-ctx-limit': '1000000' } }).text, '$(pulse) 24% · 240.0K/1M');
+});
+
 test('status bar text: plain by default, cache indicator when opted in', () => {
   assert.equal(view(snap()).text, '$(pulse) 24% · 240.0K/1M');
   assert.equal(view(snap()).warning, false);

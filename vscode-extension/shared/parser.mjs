@@ -12,6 +12,11 @@ const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
 const CANDIDATE_SHARPNESS = [2, 4, 8, 16];
 const CROSS_SESSION_LIMIT = 40;
+// Transcripts at least this large are also learned from beyond the most recent
+// CROSS_SESSION_LIMIT, up to that many of them. Compactions only happen in
+// long sessions (well over this size), and without it a burst of short
+// one-shot runs (`agy -p`) pushes every compaction out of the window.
+const CROSS_SESSION_LARGE_BYTES = 256 * 1024;
 const CROSS_SESSION_SCAN_TTL_MS = 60_000;
 
 const snapshotCache = new Map();
@@ -1621,6 +1626,54 @@ export function inferModelContextLimit(rawModel) {
   if (/\bo[134](?:-|$)/.test(m)) return 200_000;
   if (/gpt-4o/.test(m)) return 128_000;
   return 200_000;
+}
+
+/**
+ * Antigravity compacts a conversation on its own once context passes a
+ * per-model threshold, well before some models' full window: Gemini 4 models
+ * have a 1M window but compact at 512K. First match wins; models not listed
+ * compact only near their window.
+ */
+export const AUTO_COMPACT_DEFAULTS = [[/gemini-4/, 512_000]];
+
+/**
+ * `AGY_CLI_AUTO_COMPACT_OVERRIDE` as Antigravity reads it: a token count
+ * (`700000`), `K`/`M` shorthand (`800K`, `0.5M`) or a percentage of the
+ * model's window (`80%`), capped at the window. Null when unset or invalid.
+ */
+export function parseAutoCompactOverride(raw, windowTokens = 0) {
+  const v = String(raw ?? '').trim();
+  if (!v) return null;
+  const m = /^(\d+(?:\.\d+)?)\s*([kKmM%]?)$/.exec(v);
+  if (!m) return null;
+  const n = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  let tokens;
+  if (unit === '%') tokens = windowTokens > 0 ? (windowTokens * n) / 100 : 0;
+  else tokens = n * (unit === 'k' ? 1_000 : unit === 'm' ? 1_000_000 : 1);
+  tokens = Math.round(tokens);
+  if (!(tokens > 0)) return null;
+  return windowTokens > 0 ? Math.min(tokens, windowTokens) : tokens;
+}
+
+/**
+ * The context size at which Antigravity compacts `rawModel` on its own:
+ * `{ tokens, source }` with source `override` or `default`, or null when it
+ * only compacts near the full window.
+ */
+export function inferAutoCompactLimit(rawModel, { env = typeof process !== 'undefined' ? process.env : {} } = {}) {
+  const windowTokens = inferModelContextLimit(rawModel);
+  const override = parseAutoCompactOverride(env?.AGY_CLI_AUTO_COMPACT_OVERRIDE, windowTokens);
+  if (override) return { tokens: override, source: 'override' };
+  const m = String(rawModel || '').toLowerCase();
+  const hit = m ? AUTO_COMPACT_DEFAULTS.find(([re]) => re.test(m)) : null;
+  return hit && hit[1] < windowTokens ? { tokens: hit[1], source: 'default' } : null;
+}
+
+/** The window context is measured against: the auto-compact point when there is one. */
+export function effectiveContextLimit(snapshot) {
+  const auto = Number(snapshot?.autoCompactLimit) || 0;
+  return auto > 0 ? auto : Number(snapshot?.modelContextLimit) || 0;
 }
 
 /**
@@ -3351,6 +3404,9 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     usedPlanExecute && plannerModel && executorModel
       ? Math.min(inferModelContextLimit(plannerModel), inferModelContextLimit(executorModel))
       : inferModelContextLimit(rawModel);
+  const autoCompactModels = usedPlanExecute && plannerModel && executorModel ? [plannerModel, executorModel] : [rawModel];
+  const autoCompacts = autoCompactModels.map((m) => inferAutoCompactLimit(m)).filter(Boolean);
+  const autoCompact = autoCompacts.length ? autoCompacts.reduce((a, b) => (b.tokens < a.tokens ? b : a)) : null;
 
   const lastTurnAt = lastTurn?.createdAt || null;
   const parsedLastMs = lastTurnAt ? Date.parse(lastTurnAt) : NaN;
@@ -3443,6 +3499,8 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     plannerModelName,
     executorModelName,
     modelContextLimit,
+    autoCompactLimit: autoCompact ? Math.min(autoCompact.tokens, modelContextLimit) : null,
+    autoCompactSource: autoCompact?.source || null,
     currentContext,
     compactedPending,
     breakdown: { ...buckets },
@@ -3599,6 +3657,26 @@ function learningEntry(key, snap, id = '') {
  * is older than CROSS_SESSION_SCAN_TTL_MS, a brain directory changed (a session
  * was added or removed), or `force` (a client's forced refresh).
  */
+/**
+ * The sibling transcripts cross-session learning reads, from candidates sorted
+ * newest first: the CROSS_SESSION_LIMIT most recent of any size, plus older
+ * ones of at least CROSS_SESSION_LARGE_BYTES until that many large ones are in.
+ */
+export function selectLearningCandidates(candidates, { limit = CROSS_SESSION_LIMIT, largeBytes = CROSS_SESSION_LARGE_BYTES } = {}) {
+  const out = [];
+  let large = 0;
+  for (const c of candidates) {
+    const isLarge = (Number(c.size) || 0) >= largeBytes;
+    if (out.length < limit || (isLarge && large < limit)) {
+      out.push(c);
+      if (isLarge) large += 1;
+    } else if (large >= limit) {
+      break;
+    }
+  }
+  return out;
+}
+
 function getCrossSessionScan(dirs, { nowMs = Date.now(), force = false } = {}) {
   const dirKey = dirs.join('\0');
   let scanEntry = force ? null : crossSessionScanCache.get(dirKey);
@@ -3624,7 +3702,7 @@ function getCrossSessionScan(dirs, { nowMs = Date.now(), force = false } = {}) {
 
   if (!scanEntry) {
     const { candidates, brainSig } = collectTranscriptCandidates(dirs);
-    const files = candidates.slice(0, CROSS_SESSION_LIMIT);
+    const files = selectLearningCandidates(candidates);
     scanEntry = {
       scannedAtMs: nowMs,
       brainSig,

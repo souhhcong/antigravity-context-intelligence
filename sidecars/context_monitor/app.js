@@ -6,6 +6,9 @@
   const COMPACT_STORAGE_KEY = 'agy-ctx-compact-at';
   const TTL_STORAGE_KEY = 'agy-ctx-ttl';
   const LIMIT_PRESETS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
+  // How far past the auto-compact point context may run before that point is
+  // taken not to apply (observed compactions land within ~2% of it).
+  const AUTO_COMPACT_SLACK = 1.1;
   const AUTO_TIERS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
   const TTL_PRESETS = new Set(['auto', '300000', '600000', '900000', '1800000', '3600000']);
   const COMPACT_PRESETS = new Set([
@@ -44,7 +47,7 @@
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
   const tabParam = params.get('tab');
-  const initialTab = tabParam === 'history' ? 'history' : tabParam === 'cache' ? 'cache' : 'overview';
+  const initialTab = tabParam === 'history' ? 'history' : tabParam === 'cache' ? 'cache' : tabParam === 'beta' ? 'beta' : 'overview';
 
   const SURVIVAL_BANDS = [
     { id: '0-1m', label: '0–1m', minMs: 0, maxMs: 60_000, startFrac: 0, endFrac: 0.115 },
@@ -237,8 +240,15 @@
   }
 
   function resolveAutoLimit(snap) {
-    const base = snap?.modelContextLimit || 200_000;
+    // Antigravity compacts on its own at this point (512K for Gemini 4, whose
+    // window is 1M), so it is the room actually available. Context runs a turn
+    // past it before the compaction lands; well past it, the session did not
+    // compact there (an override set elsewhere, an older transcript), so the
+    // model's window applies.
+    const autoCompact = Number(snap?.autoCompactLimit) || 0;
     const peak = snap?.cache?.peakContext || snap?.currentContext || 0;
+    if (autoCompact > 0 && peak <= autoCompact * AUTO_COMPACT_SLACK) return autoCompact;
+    const base = snap?.modelContextLimit || 200_000;
     if (peak <= base) return base;
     for (const tier of AUTO_TIERS) {
       if (peak <= tier) return tier;
@@ -384,8 +394,8 @@
   }
 
   function switchTab(tabName) {
-    state.tab = tabName === 'history' ? 'history' : tabName === 'cache' ? 'cache' : 'overview';
-    const tabs = ['overview', 'history', 'cache'];
+    state.tab = ['history', 'cache', 'beta'].includes(tabName) ? tabName : 'overview';
+    const tabs = ['overview', 'history', 'cache', 'beta'];
     for (const name of tabs) {
       const active = state.tab === name;
       $(`tabbtn-${name}`).classList.toggle('active', active);
@@ -402,12 +412,27 @@
     }
   }
 
+  /** Where the Auto limit comes from, for its tooltips. */
+  function autoLimitText(snap, limit) {
+    const auto = Number(snap?.autoCompactLimit) || 0;
+    if (auto > 0 && auto === limit) {
+      const windowTokens = Number(snap?.modelContextLimit) || 0;
+      const why =
+        snap?.autoCompactSource === 'override'
+          ? 'set by AGY_CLI_AUTO_COMPACT_OVERRIDE'
+          : `Antigravity's default${windowTokens > auto ? ` (the model's window is ${fmtLimit(windowTokens)})` : ''}`;
+      return `Auto (${fmtLimit(limit)}): Antigravity compacts on its own here, ${why}`;
+    }
+    return `Auto (${fmtLimit(limit)} model max)`;
+  }
+
   function updateLimitMenuUI(snap = state.snapshot) {
     const menu = $('limit-menu');
     const autoLimit = resolveAutoLimit(snap);
     for (const opt of menu.querySelectorAll('.limit-opt')) {
       if (opt.dataset.limit === 'auto') {
         opt.textContent = `Auto (${fmtLimit(autoLimit)})`;
+        opt.title = autoLimitText(snap, autoLimit);
       }
       opt.classList.toggle('active', opt.dataset.limit === state.limitSetting);
     }
@@ -496,7 +521,7 @@
       statusEl.classList.remove('hidden');
       statusEl.classList.add('reached');
     } else if (reasons.length) {
-      statusEl.textContent = 'Good window';
+      statusEl.textContent = 'Cheap to compact';
       statusEl.title = `Inside the near-optimal band and ${reasons.join(' and ')}: compacting now costs little`;
       statusEl.classList.remove('hidden', 'reached');
       statusEl.classList.add('window');
@@ -925,14 +950,47 @@
     return `Learned ~${fmtDurationShort(ttlProfile.ttlMs)} TTL${who} (${ttlProfile.sampleCount} gaps · warm up to ${fmtDurationShort(ttlProfile.longestWarmMs)}${coldPart})`;
   }
 
+  /** `Auto (…)` with the TTL Auto is estimating from one profile. */
+  function autoTtlLabel(ttl) {
+    if (ttl?.source === 'learned' && ttl?.regime === 'variable') return `Auto (LRU ~${fmtTtlCompact(ttl.ttlMs)})`;
+    if (ttl?.source === 'learned' || ttl?.source === 'lower-bound') return `Auto (Learned ~${fmtTtlCompact(ttl.ttlMs)})`;
+    return `Auto (Est. ${fmtTtlCompact(DEFAULT_TTL_MS)})`;
+  }
+
+  /**
+   * The multi-model `TTL window` button on Auto: one label when the models'
+   * estimates agree, otherwise one line per model, marked with its color.
+   */
+  function renderAutoTtlMulti(btn, snap) {
+    const models = Array.isArray(snap?.cache?.models) ? snap.cache.models : [];
+    const labels = models.map((m) => autoTtlLabel(m.ttl));
+    btn.innerHTML = '';
+    if (new Set(labels).size <= 1) {
+      btn.classList.remove('ttl-multi-lines');
+      btn.textContent = labels[0] || autoTtlLabel(snap?.cache?.ttl);
+      return;
+    }
+    btn.classList.add('ttl-multi-lines');
+    const colorMap = buildModelColorMap(snap);
+    const fallback = colorMap.values().next().value || '#4c8bf5';
+    models.forEach((m, i) => {
+      const line = document.createElement('span');
+      line.className = 'ttl-line';
+      line.title = `${m.modelName || 'Model'}: ${labels[i]}`;
+      const dot = document.createElement('span');
+      dot.className = 'cache-model-dot';
+      dot.style.background = colorMap.get(m.modelName) || fallback;
+      dot.setAttribute('aria-hidden', 'true');
+      const text = document.createElement('span');
+      text.textContent = labels[i];
+      line.append(dot, text);
+      btn.appendChild(line);
+    });
+  }
+
   function updateTtlMenuUI(snap = state.snapshot) {
     const ttl = snap?.cache?.ttl;
-    let autoLabel = 'Auto (Est. 5m)';
-    if (ttl?.source === 'learned' && ttl?.regime === 'variable') {
-      autoLabel = `Auto (LRU ~${fmtTtlCompact(ttl.ttlMs)})`;
-    } else if (ttl?.source === 'learned' || ttl?.source === 'lower-bound') {
-      autoLabel = `Auto (Learned ~${fmtTtlCompact(ttl.ttlMs)})`;
-    }
+    const autoLabel = autoTtlLabel(ttl);
     for (const menuId of ['ttl-menu', 'ttl-multi-menu']) {
       const menu = $(menuId);
       if (!menu) continue;
@@ -945,7 +1003,12 @@
     }
     const multiBtn = $('ttl-multi-btn');
     if (multiBtn) {
-      multiBtn.textContent = state.ttlSetting === 'auto' ? 'Auto' : fmtTtlCompact(Number(state.ttlSetting));
+      if (state.ttlSetting === 'auto') {
+        renderAutoTtlMulti(multiBtn, snap);
+      } else {
+        multiBtn.classList.remove('ttl-multi-lines');
+        multiBtn.textContent = fmtTtlCompact(Number(state.ttlSetting));
+      }
       multiBtn.title = formatTtlTooltip(ttl, state.ttlSetting !== 'auto' ? Number(state.ttlSetting) : 0, '');
     }
   }
@@ -1485,7 +1548,48 @@
       tok.textContent = fmtTok(h.tokens);
 
       row.append(dot, label, turn, tok);
+      row.dataset.turn = String(h.turn);
+      row.addEventListener('mouseenter', () => previewHogTurn(h.turn));
+      row.addEventListener('mouseleave', () => previewHogTurn(null));
       listEl.appendChild(row);
+    }
+    syncHogHighlight(snap);
+  }
+
+  /**
+   * Hovering a hog selects its turn in Turn history, as hovering the chart
+   * does. If the legend is filtered to another model (an Orchestrator session
+   * opens on the Orchestrator), it switches to the turn's model while the
+   * pointer stays on the hog, then goes back.
+   */
+  function previewHogTurn(n) {
+    const snap = state.snapshot;
+    if (!snap?.hasData) return;
+    const turns = snap.turns || [];
+    const i = n == null ? -1 : turns.findIndex((t) => t.turn === n && !t.isCheckpoint);
+    if (n != null && i < 0) return;
+    if (state.hogFilter) {
+      state.chartModelFilter = state.hogFilter.saved;
+      state.hogFilter = null;
+    }
+    if (i >= 0) {
+      const model = turns[i].modelName;
+      if (state.chartModelFilter !== null && model && model !== state.chartModelFilter) {
+        state.hogFilter = { saved: state.chartModelFilter };
+        state.chartModelFilter = model;
+      }
+    }
+    state.hoverTurnIdx = i >= 0 ? i : null;
+    renderTurnDetail(snap);
+    renderChart(snap);
+  }
+
+  /** Marks the hogs added by the turn selected in Turn history. */
+  function syncHogHighlight(snap) {
+    const t = state.hoverTurnIdx != null ? snap?.turns?.[state.hoverTurnIdx] : null;
+    const n = t && !t.isCheckpoint ? String(t.turn) : '';
+    for (const row of document.querySelectorAll('#hogs-list .hog-row')) {
+      row.classList.toggle('is-linked', n !== '' && row.dataset.turn === n);
     }
   }
 
@@ -1567,6 +1671,7 @@
 
   function renderTurnDetail(snap) {
     renderTurnDetailBox(snap);
+    syncHogHighlight(snap);
     const chartEl = $('history-chart');
     const turns = snap?.turns || [];
     const t = state.hoverTurnIdx != null ? turns[state.hoverTurnIdx] : null;
@@ -1891,7 +1996,7 @@
       const lineLabel = $('chart-compact-label');
       if (lineLabel) {
         const banded = bandEl && !bandEl.classList.contains('hidden');
-        lineLabel.textContent = `compact ${fmtAxisTok(compactTarget)}${banded ? ' (best window shaded)' : ''}`;
+        lineLabel.textContent = `compact ${fmtAxisTok(compactTarget)}${banded ? ' (cheapest range shaded)' : ''}`;
         // Left end: context usually starts low, so the curve rarely crosses here.
         lineLabel.setAttribute('x', String(plotLeft + 4));
         // Above the line, or below it when the line hugs the top of the plot.
@@ -2280,12 +2385,10 @@
     const ctx = resolveCurveContext(snap);
     const { survival, ttlProfile, manualMs, effectiveTtlMs, effectiveK } = ctx;
 
-    const metaEl = $('curve-meta');
-    if (metaEl) {
-      metaEl.textContent =
-        survival.totalCalls > 0
-          ? `${survival.totalCalls.toLocaleString()} call${survival.totalCalls === 1 ? '' : 's'}`
-          : 'Prior · 5m';
+    const callsEl = $('curve-stat-calls');
+    if (callsEl) {
+      callsEl.textContent = survival.totalCalls > 0 ? survival.totalCalls.toLocaleString() : '—';
+      callsEl.title = 'Model calls whose cache hit or miss this chart is fitted from';
     }
 
     const W = Math.max(200, Math.round(svg.clientWidth || state.curveWidth || 320));
@@ -2705,7 +2808,7 @@
     limitBtn.textContent = fmtLimit(limit);
     limitBtn.title =
       state.limitSetting === 'auto'
-        ? `Auto (${fmtLimit(limit)} model max) · Click to change`
+        ? `${autoLimitText(snap, limit)} · Click to change`
         : `Custom limit (${fmtLimit(limit)}) · Click to change`;
     updateLimitMenuUI(snap);
 
@@ -2720,7 +2823,6 @@
     renderHogs(snap);
 
     const turnStr = String(snap.turnCount || 0);
-    $('turn-count').textContent = turnStr;
     $('tab-turn-badge').textContent = turnStr;
 
     if (state.hoverTurnIdx != null && state.hoverTurnIdx >= (snap.turns?.length || 0)) {
@@ -2810,6 +2912,7 @@
   $('tabbtn-overview').addEventListener('click', () => switchTab('overview'));
   $('tabbtn-history').addEventListener('click', () => switchTab('history'));
   $('tabbtn-cache').addEventListener('click', () => switchTab('cache'));
+  $('tabbtn-beta').addEventListener('click', () => switchTab('beta'));
   switchTab(state.tab);
 
   // Collapsible sections
@@ -3656,7 +3759,7 @@
     curveChart.addEventListener('pointerleave', clearCurveHover);
   }
 
-  /** Time-dependent compact status (Good window turns on as the cache goes cold while idle). */
+  /** Time-dependent compact status (Cheap to compact turns on as the cache goes cold while idle). */
   function refreshCompactStatus() {
     const snap = state.snapshot;
     if (state.compactSetting !== 'auto' || !snap?.hasData) return;
@@ -3691,11 +3794,10 @@
   // Beta: opt-in agent features, stored in the file the plugin's hooks read.
   const betaChecks = [...document.querySelectorAll('.beta-check')];
   const betaStatus = $('beta-status');
-  const betaNote = betaStatus ? betaStatus.textContent : '';
 
   function setBetaStatus(text, failed = false) {
     if (!betaStatus) return;
-    betaStatus.textContent = text || betaNote;
+    betaStatus.textContent = text || '';
     betaStatus.classList.toggle('is-failed', Boolean(failed));
   }
 
@@ -3705,7 +3807,8 @@
       box.checked = cfg?.[box.dataset.flag] === true;
       if (box.checked) on += 1;
     }
-    $('beta-meta').textContent = `${on}/${betaChecks.length} on`;
+    $('beta-meta').textContent = `${on}/${betaChecks.length}`;
+    $('beta-meta').title = `${on} of ${betaChecks.length} Beta features on`;
   }
 
   async function betaRequest(method, body) {

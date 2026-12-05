@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
@@ -254,6 +254,10 @@ const lines = [
 ];
 writeFileSync(join(logsDir, 'transcript_full.jsonl'), lines.join('\\n'));
 process.stdout.write(JSON.stringify({ conversationId: convId }) + '\\n');
+if (process.env.MOCK_FAIL_FIRST && !val('--conversation')) {
+  process.stderr.write('stream reset');
+  process.exit(1);
+}
 if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
   process.stderr.write('model overloaded');
   process.exit(1);
@@ -373,6 +377,35 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
       assert.equal(failed.stoppedByBudget, true);
       assert.equal(failed.counts.treatment + failed.counts.treatmentErrors, 0, 'treatment never started');
     });
+
+    // So does a first turn that fails after the model ran and the CLI printed its ID.
+    withEnv({ MOCK_FAIL_FIRST: '1' }, () => {
+      const failed = runBenchmark(runArgs(['--max-usd', '0.01']));
+      assert.match(failed.controlRuns[0].error, /stream reset/);
+      assert.ok(failed.controlRuns[0].netCostUsd > 0.01, `counted ${failed.controlRuns[0].netCostUsd}`);
+      assert.equal(failed.stoppedByBudget, true);
+      assert.equal(failed.counts.treatment + failed.counts.treatmentErrors, 0, 'treatment never started');
+    });
+
+    // Outside git, each arm runs in its own copy: the treatment's staged plugin
+    // never reaches a later control, and the caller's folder is left untouched.
+    const plainDir = join(tempDir, 'plain');
+    mkdirSync(plainDir, { recursive: true });
+    writeFileSync(join(plainDir, 'notes.txt'), 'hi');
+    const twoScenarioPath = join(tempDir, 'two-scenarios.json');
+    writeFileSync(
+      twoScenarioPath,
+      JSON.stringify([
+        { id: 'p1', tier: 'A', suites: ['smoke'], turns: ['one'], verify: 'node -e "process.exit(require(\'fs\').existsSync(\'notes.txt\') ? 0 : 1)"' },
+        { id: 'p2', tier: 'A', suites: ['smoke'], turns: ['two'], verify: null },
+      ]),
+    );
+    const plain = runBenchmark(runArgs(['--scenarios', twoScenarioPath, '--worktree-base', plainDir, '--max-usd', '5']));
+    assert.equal(plain.counts.controlErrors + plain.counts.treatmentErrors, 0, JSON.stringify(plain.controlRuns));
+    assert.deepEqual(plain.controlRuns.map((r) => r.pluginLoaded), [false, false]);
+    assert.deepEqual(plain.treatmentRuns.map((r) => r.pluginLoaded), [true, true]);
+    assert.equal(plain.controlRuns[0].passed, true, 'the copy has the base folder\'s files');
+    assert.ok(!existsSync(join(plainDir, '.agents')), 'nothing staged in the caller\'s folder');
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

@@ -16,6 +16,7 @@ import {
   describeSystemMessage,
   loadBetaConfig,
   normalizeBetaConfig,
+  normalizeFilePath,
   saveBetaConfig,
 } from '../sidecars/context_monitor/parser.mjs';
 import {
@@ -242,13 +243,13 @@ test('each PreInvocation nudge fires only when its own flag is on', () => {
   }
 });
 
-test('compaction nudge fires in a good window but not in band with a warm cache or below band', () => {
+test('compaction nudge fires when it is cheap to compact but not in band with a warm cache or below band', () => {
   const cfg = only('compactionNudge');
   const run = (snapshot) => evaluatePreInvocation({ cfg, snapshot, state: {}, nowMs: NOW }).messages;
   assert.equal(run(snapFor({ ctx: 150_000 })).length, 0, 'below band');
   assert.equal(run(snapFor({ ctx: 220_000 })).length, 0, 'in band, warm, nothing reclaimable');
   const cold = run(snapFor({ ctx: 220_000, lastTurnMs: NOW - 3_600_000 }));
-  assert.match(cold[0].text, /a good window to compact \(cache is already cold\)/);
+  assert.match(cold[0].text, /a cheap time to compact \(cache is already cold\)/);
 });
 
 test('heavy-context and quota nudges respect their thresholds', () => {
@@ -333,7 +334,8 @@ test('PreInvocation end to end: a runaway tool output injects one prefixed syste
 
 function readSnap(path, { range = { start: 1, end: 50 }, turn = 2, createdAt = '2026-12-03T15:00:10Z' } = {}) {
   return {
-    liveReads: [{ key: path, path, range, label: 'a.js', tokens: 1_962, turn }],
+    // Keyed like the parser keys it: on Windows that is lowercased with forward slashes.
+    liveReads: [{ key: normalizeFilePath(path), path, range, label: 'a.js', tokens: 1_962, turn }],
     turns: [{ turn, createdAt, contextTokens: 12_000 }],
   };
 }
@@ -508,17 +510,25 @@ const SNAP = {
   cache: {},
 };
 
-test('Beta section: collapsed by default, one checkbox per flag, loaded from and saved to the config', async () => {
+test('Beta tab: one checkbox and tooltip per flag, loaded from and saved to the config', async () => {
   const app = await bootApp({ snapshot: SNAP, beta: { compactionNudge: true, selfInspectionSkill: true } });
+  assert.ok(app.$('tab-beta').classList.contains('hidden'));
+  app.$('tabbtn-beta').dispatchEvent({ type: 'click' });
+  assert.ok(!app.$('tab-beta').classList.contains('hidden'));
+  assert.ok(app.$('tab-overview').classList.contains('hidden'));
+  assert.equal(app.$('tabbtn-beta').getAttribute('aria-selected'), 'true');
   const section = app.$('sec-beta');
-  assert.ok(section.classList.contains('collapsed'));
-  assert.equal(section.querySelector('.sec-toggle').getAttribute('aria-expanded'), 'false');
   const boxes = section.querySelectorAll('.beta-check');
   assert.deepEqual(boxes.map((b) => b.dataset.flag), BETA_FLAGS);
-  for (const b of boxes) assert.ok(b.parentElement.title.length > 40, `${b.dataset.flag} has a tooltip`);
+  for (const b of boxes) {
+    const tip = app.$(b.getAttribute('aria-describedby'));
+    assert.ok(tip && tip.getAttribute('role') === 'tooltip' && tip.textContent.length > 40, `${b.dataset.flag} has a tooltip`);
+  }
+  // No standing subtext: the status line is empty until something fails.
+  assert.equal(app.$('beta-status').textContent, '');
   assert.deepEqual(app.betaRequests, [{ method: 'GET', body: null }]);
   assert.deepEqual(boxes.filter((b) => b.checked).map((b) => b.dataset.flag), ['compactionNudge', 'selfInspectionSkill']);
-  assert.equal(app.$('beta-meta').textContent, '2/6 on');
+  assert.equal(app.$('beta-meta').textContent, '2/6');
   // Loading the config is not a context poll.
   assert.equal(app.requests.length, 1);
 
@@ -528,11 +538,11 @@ test('Beta section: collapsed by default, one checkbox per flag, loaded from and
   await flush();
   assert.deepEqual(app.betaRequests.at(-1), { method: 'POST', body: { duplicateReadGuard: true } });
   assert.equal(app.betaStore.duplicateReadGuard, true);
-  assert.equal(app.$('beta-meta').textContent, '3/6 on');
+  assert.equal(app.$('beta-meta').textContent, '3/6');
   assert.equal(guard.disabled, false);
 });
 
-test('Beta section reverts a checkbox and says so when saving fails', async () => {
+test('Beta tab reverts a checkbox and says so when saving fails', async () => {
   const app = await bootApp({ snapshot: SNAP, betaFails: true });
   assert.match(app.$('beta-status').textContent, /unavailable/);
   assert.ok(app.$('beta-status').classList.contains('is-failed'));
