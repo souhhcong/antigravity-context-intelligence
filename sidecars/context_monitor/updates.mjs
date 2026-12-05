@@ -21,19 +21,30 @@ const INSTALL_TIMEOUT_MS = 180_000;
 
 const DEFAULT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-/** Numeric `major.minor.patch` from `v1.2.3` / `1.2.3-rc.1`, or null. */
+/** `[major, minor, patch, prerelease]` from `v1.2.3` / `1.2.3-rc.1`, or null. */
 export function parseVersion(v) {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(v || '').trim());
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(v || '').trim());
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] || ''] : null;
 }
 
-/** <0, 0 or >0 like a sort comparator; unparseable versions compare equal. */
+/**
+ * <0, 0 or >0 like a sort comparator, with SemVer precedence for
+ * prereleases (1.4.0-rc.1 < 1.4.0); unparseable versions compare equal.
+ */
 export function compareVersions(a, b) {
   const pa = parseVersion(a);
   const pb = parseVersion(b);
   if (!pa || !pb) return 0;
   for (let i = 0; i < 3; i += 1) if (pa[i] !== pb[i]) return pa[i] - pb[i];
-  return 0;
+  if (pa[3] === pb[3]) return 0;
+  if (!pa[3]) return 1;
+  if (!pb[3]) return -1;
+  return pa[3].localeCompare(pb[3], 'en', { numeric: true });
+}
+
+/** The same release, prerelease included: `v1.4.0` is `1.4.0`, `1.4.0-rc.1` isn't. */
+export function sameVersion(a, b) {
+  return Boolean(a && b) && String(a).trim().replace(/^v/, '') === String(b).trim().replace(/^v/, '');
 }
 
 /** The `version` in the plugin's own plugin.json. */
@@ -76,6 +87,7 @@ const NOT_UPDATABLE = {
 
 const state = { latest: null, tag: '', releaseUrl: '', checkedAtMs: 0, lastAttemptMs: 0, error: '', inFlight: null };
 let updateInFlight = null;
+let updateTarget = null; // the release updateInFlight is installing
 // How the last Update in this sidecar process ended: { ok, error, current }.
 // A restarted sidecar starts with none, which the pane reads as "restarted".
 let lastUpdate = null;
@@ -84,6 +96,7 @@ let lastUpdate = null;
 export function resetUpdateState() {
   Object.assign(state, { latest: null, tag: '', releaseUrl: '', checkedAtMs: 0, lastAttemptMs: 0, error: '', inFlight: null });
   updateInFlight = null;
+  updateTarget = null;
   lastUpdate = null;
 }
 
@@ -194,8 +207,12 @@ export function runUpdate({
   execFileImpl = execFile,
   requested,
 } = {}) {
-  // A second click for the same release joins the running install.
-  if (updateInFlight && requested && requested === state.latest) return updateInFlight;
+  // A second click for the release being installed joins that install; any
+  // other request waits for it to finish.
+  if (updateInFlight) {
+    if (requested && sameVersion(requested, updateTarget)) return updateInFlight;
+    return Promise.resolve({ ...statusFrom({ root, home }), ok: false, error: `An update to v${updateTarget} is already running.` });
+  }
   const kind = installKind({ root, home });
   if (kind !== 'managed') {
     return Promise.resolve({ ...statusFrom({ root, home }), ok: false, error: NOT_UPDATABLE[kind] });
@@ -226,7 +243,7 @@ export function runUpdate({
         if (err) outcome = { ok: false, error: installErrorText(err, output) };
         else if (!after || compareVersions(after, before) <= 0) {
           outcome = { ok: false, error: `agy finished, but the installed version is still v${after || before}. Try again.` };
-        } else if (compareVersions(after, expected) !== 0) {
+        } else if (!sameVersion(after, expected)) {
           outcome = { ok: false, error: `agy installed v${after} instead of v${expected}. Check for updates, then try again.` };
         } else outcome = { ok: true, error: null };
         lastUpdate = { ...outcome, current: after || before };
@@ -234,8 +251,10 @@ export function runUpdate({
       },
     );
   });
+  updateTarget = expected;
   updateInFlight = attempt.then((r) => {
     updateInFlight = null;
+    updateTarget = null;
     return { ...statusFrom({ root, home }), ...r };
   });
   return updateInFlight;

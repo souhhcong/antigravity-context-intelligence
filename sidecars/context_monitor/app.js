@@ -3859,12 +3859,19 @@
   const UPDATE_RESTART_POLL_MS = 1_000;
   const UPDATE_PROBE_TIMEOUT_MS = 4_000;
   const UPDATE_RESTART_DEADLINE_MS = 120_000;
+  // While the old sidecar says agy is still installing, keep waiting up to
+  // agy's own 180s limit plus a margin, however many probes that takes.
+  const UPDATE_INSTALL_DEADLINE_MS = 240_000;
+  const UPDATE_INSTALLING_TRIES = 240;
   const UPDATE_RESTART_TRIES = 60;
   // agy gets 180s to install; past this the POST is treated as lost.
   const UPDATE_POST_TIMEOUT_MS = 200_000;
   // A sidecar that is up, idle and still on the old version this many times
   // in a row restarted without the new release landing.
   const UPDATE_STALE_ANSWERS = 3;
+  // A sidecar that answers /api/context but not /api/update-status this many
+  // times in a row is an older build (one just starting may briefly 404).
+  const UPDATE_LEGACY_ANSWERS = 3;
   const updatesSupported = window.sidecar?.host !== 'vscode';
   const updateCheckBox = $('update-check');
   const updateStatusEl = $('update-status');
@@ -3911,13 +3918,9 @@
     return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
   }
 
-  /** `major.minor.patch` comparator, like the sidecar's; unparseable compares equal. */
-  function compareVersions(a, b) {
-    const pa = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(a || ''));
-    const pb = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(b || ''));
-    if (!pa || !pb) return 0;
-    for (let i = 1; i <= 3; i += 1) if (Number(pa[i]) !== Number(pb[i])) return Number(pa[i]) - Number(pb[i]);
-    return 0;
+  /** The same release, prerelease included (as the sidecar's sameVersion). */
+  function sameVersion(a, b) {
+    return Boolean(a && b) && String(a).trim().replace(/^v/, '') === String(b).trim().replace(/^v/, '');
   }
 
   // One probe while waiting for a restart, body included: never hangs longer
@@ -4038,9 +4041,13 @@
   // it which version is now installed. Each probe is bounded, and so is the
   // whole wait.
   async function awaitRestart(previous, target) {
-    const deadline = Date.now() + UPDATE_RESTART_DEADLINE_MS;
+    const start = Date.now();
+    let deadline = start + UPDATE_RESTART_DEADLINE_MS;
+    let tries = 0;
+    let installing = 0;
     let stale = 0;
-    for (let i = 0; i < UPDATE_RESTART_TRIES && Date.now() < deadline; i += 1) {
+    let legacy = 0;
+    while (tries < UPDATE_RESTART_TRIES && installing < UPDATE_INSTALLING_TRIES && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, UPDATE_RESTART_POLL_MS));
       let res;
       let info;
@@ -4048,35 +4055,48 @@
         // local=1: the installed version only, never a GitHub round trip.
         ({ res, info } = await probe('/api/update-status?local=1'));
       } catch (err) {
+        tries += 1;
         if (unreachable(err)) continue;
         return { ok: false, error: `Update failed: ${err?.message || err}` };
       }
-      if (sidecarDown(res)) continue;
+      if (sidecarDown(res)) {
+        tries += 1;
+        continue;
+      }
       if (res.status === 404) {
+        tries += 1;
         // Either the proxy has no sidecar to send to yet, or the sidecar is
         // back as a build without the update check: one older than the
-        // version this pane came from, so the update didn't land. Only the
-        // second answers /api/context, which every version serves.
+        // version this pane came from. Only a running sidecar answers
+        // /api/context, and a new one may answer it a moment before its
+        // update route, so ask a few times before calling it older.
         let up = false;
         try {
           up = (await probe('/api/context')).res.ok;
         } catch {
           up = false;
         }
-        if (up) return { ok: false, error: `Context Monitor came back on an older version, not v${target}. Try again.` };
+        legacy = up ? legacy + 1 : 0;
+        if (legacy >= UPDATE_LEGACY_ANSWERS) {
+          return { ok: false, error: `Context Monitor came back on an older version, not v${target}. Try again.` };
+        }
         continue;
       }
+      legacy = 0;
       if (!res.ok) return { ok: false, error: `Update failed: /api/update-status: ${res.status}` };
-      // Still installing in the old sidecar: keep waiting.
+      // Still installing in the old sidecar: keep waiting while agy may run.
       if (info?.updating) {
+        installing += 1;
         stale = 0;
+        deadline = Math.max(deadline, start + UPDATE_INSTALL_DEADLINE_MS);
         continue;
       }
+      tries += 1;
       // The old sidecar finished the attempt and said how it went.
       if (info?.lastUpdate && info.lastUpdate.ok === false) return { ...info, ok: false, error: info.lastUpdate.error };
       const now = info?.current;
       if (now && now !== previous) {
-        if (compareVersions(now, target) === 0) return { ...info, ok: true, current: now };
+        if (sameVersion(now, target)) return { ...info, ok: true, current: now };
         return { ...info, ok: false, error: `v${now} is installed instead of v${target}. Check for updates, then try again.` };
       }
       stale += 1;
@@ -4107,7 +4127,7 @@
     }
     updateBusy = false;
     // Success means the release the pane offered is what's installed now.
-    if (result.ok && compareVersions(result.current, target) === 0) {
+    if (result.ok && sameVersion(result.current, target)) {
       showBanner(`Updated to v${result.current}. Reloading…`, { button: false });
       setUpdateStatus(`v${result.current} · up to date`);
       if (updateSettingsBtn) updateSettingsBtn.hidden = true;
@@ -4116,7 +4136,9 @@
       const error = result.ok ? `v${result.current || '?'} is installed instead of v${target}. Check for updates, then try again.` : result.error;
       // The sidecar's reply carries its current view of the release (say, a
       // newer one appeared): adopt it, so the next click asks for that one.
-      if (result && 'current' in result && 'updateAvailable' in result) {
+      // A freshly restarted sidecar hasn't looked yet (latest null): keep the
+      // release the pane already knows, so Retry stays.
+      if (result && 'current' in result && 'updateAvailable' in result && result.latest) {
         updateInfo = { ...updateInfo, ...result };
         delete updateInfo.ok;
         delete updateInfo.error;
