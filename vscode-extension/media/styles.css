@@ -1703,3 +1703,33 @@ button.waste-row:focus-visible {
 #update-status.is-failed {
   color: var(--c-ttl-bust);
 }
+
+.update-actions {
+  padding: 6px 0 2px 8px;
+}
+
+.update-actions:has(.update-btn[hidden]) {
+  display: none;
+}
+
+.empty-settings {
+  margin-top: 10px;
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 10px;
+  border: 1px solid var(--cm-card-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--cm-fg-2);
+  cursor: pointer;
+}
+
+.empty-settings:hover {
+  background: var(--cm-hover);
+  color: var(--cm-fg);
+}
+
+.empty-settings:focus-visible {
+  outline: 1px solid var(--cm-ring);
+  outline-offset: 1px;
+}

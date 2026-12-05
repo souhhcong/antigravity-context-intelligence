@@ -45,9 +45,12 @@ export function installedVersion(root = DEFAULT_ROOT) {
   }
 }
 
-/** Where `agy plugin install` puts this plugin. */
-export function installPath({ env = process.env, home = homedir() } = {}) {
-  return env.AGY_CTX_PLUGIN_DIR || join(home, '.gemini', 'config', 'plugins', PLUGIN_NAME);
+/**
+ * Where `agy plugin install` puts this plugin for `home`. runUpdate runs agy
+ * with HOME=home, so this is exactly the path the install replaces.
+ */
+export function installPath({ home = homedir() } = {}) {
+  return join(home, '.gemini', 'config', 'plugins', PLUGIN_NAME);
 }
 
 /**
@@ -56,8 +59,8 @@ export function installPath({ env = process.env, home = homedir() } = {}) {
  * checkout (a developer setup that reinstalling would clobber); otherwise
  * 'unmanaged' (running from somewhere agy doesn't own).
  */
-export function installKind({ root = DEFAULT_ROOT, env = process.env, home = homedir() } = {}) {
-  const target = installPath({ env, home });
+export function installKind({ root = DEFAULT_ROOT, home = homedir() } = {}) {
+  const target = installPath({ home });
   try {
     if (lstatSync(target).isSymbolicLink()) return 'linked';
     return realpathSync(target) === realpathSync(root) ? 'managed' : 'unmanaged';
@@ -72,15 +75,21 @@ const NOT_UPDATABLE = {
 };
 
 const state = { latest: null, releaseUrl: '', checkedAtMs: 0, lastAttemptMs: 0, error: '', inFlight: null };
+let updateInFlight = null;
+// How the last Update in this sidecar process ended: { ok, error, current }.
+// A restarted sidecar starts with none, which the pane reads as "restarted".
+let lastUpdate = null;
 
-/** Test seam: forget the cached release. */
+/** Test seam: forget the cached release and any update attempt. */
 export function resetUpdateState() {
   Object.assign(state, { latest: null, releaseUrl: '', checkedAtMs: 0, lastAttemptMs: 0, error: '', inFlight: null });
+  updateInFlight = null;
+  lastUpdate = null;
 }
 
-function statusFrom({ root, env, home }) {
+function statusFrom({ root, home }) {
   const current = installedVersion(root);
-  const kind = installKind({ root, env, home });
+  const kind = installKind({ root, home });
   const updateAvailable = Boolean(state.latest && current && compareVersions(state.latest, current) > 0);
   return {
     current,
@@ -92,6 +101,8 @@ function statusFrom({ root, env, home }) {
     installKind: kind,
     canUpdate: kind === 'managed',
     reason: NOT_UPDATABLE[kind] || null,
+    updating: Boolean(updateInFlight),
+    lastUpdate,
   };
 }
 
@@ -133,7 +144,7 @@ export async function checkForUpdate({
     })();
   }
   if (state.inFlight) await state.inFlight;
-  return statusFrom({ root, env, home });
+  return statusFrom({ root, home });
 }
 
 /** A one-line, user-facing reason the release check failed. */
@@ -159,11 +170,12 @@ export function installErrorText(err, output = '') {
   return `Update failed: ${detail}`;
 }
 
-let updateInFlight = null;
-
 /**
  * Re-installs the plugin from GitHub with `agy plugin install`, which
- * replaces the installed copy. Refuses unless this copy is agy-managed.
+ * replaces the installed copy. Refuses unless this copy is agy-managed and a
+ * newer release has been seen, and only reports success once the installed
+ * plugin.json is newer than before: agy installs the repo's current release,
+ * not a pinned tag, so the version on disk is the proof.
  */
 export function runUpdate({
   root = DEFAULT_ROOT,
@@ -171,32 +183,45 @@ export function runUpdate({
   home = homedir(),
   agyBin,
   execFileImpl = execFile,
+  requested,
 } = {}) {
   if (updateInFlight) return updateInFlight;
-  const kind = installKind({ root, env, home });
+  const kind = installKind({ root, home });
   if (kind !== 'managed') {
-    return Promise.resolve({ ...statusFrom({ root, env, home }), ok: false, error: NOT_UPDATABLE[kind] });
+    return Promise.resolve({ ...statusFrom({ root, home }), ok: false, error: NOT_UPDATABLE[kind] });
   }
   const before = installedVersion(root);
+  const expected = state.latest;
+  if (!expected || !before || compareVersions(expected, before) <= 0) {
+    return Promise.resolve({ ...statusFrom({ root, home }), ok: false, error: 'No newer release to install. Check for updates first.' });
+  }
+  // The pane asks for the release it showed; if a newer one appeared since,
+  // make the user look at it before installing.
+  if (requested && requested !== expected) {
+    return Promise.resolve({ ...statusFrom({ root, home }), ok: false, error: `A different release (v${expected}) is now the latest. Check it, then update.` });
+  }
   const bin = agyBin || findAgyBinary({ env, home });
   const attempt = new Promise((resolve) => {
     execFileImpl(
       bin,
       ['plugin', 'install', REPO_URL],
-      { timeout: INSTALL_TIMEOUT_MS, maxBuffer: 1024 * 1024, env },
+      { timeout: INSTALL_TIMEOUT_MS, maxBuffer: 1024 * 1024, env: { ...env, HOME: home } },
       (err, stdout, stderr) => {
         const output = `${stdout || ''}${stderr || ''}`.trim();
         const after = installedVersion(root);
-        if (err) {
-          resolve({ ...statusFrom({ root, env, home }), ok: false, error: installErrorText(err, output), previous: before });
-          return;
-        }
-        resolve({ ...statusFrom({ root, env, home }), ok: true, previous: before, current: after, error: null });
+        let outcome;
+        if (err) outcome = { ok: false, error: installErrorText(err, output) };
+        else if (!after || compareVersions(after, before) <= 0) {
+          outcome = { ok: false, error: `agy finished, but the installed version is still v${after || before}. Try again.` };
+        } else outcome = { ok: true, error: null };
+        lastUpdate = { ...outcome, current: after || before };
+        resolve({ ...outcome, previous: before, expected, current: after || before });
       },
     );
   });
-  updateInFlight = attempt.finally(() => {
+  updateInFlight = attempt.then((r) => {
     updateInFlight = null;
+    return { ...statusFrom({ root, home }), ...r };
   });
   return updateInFlight;
 }

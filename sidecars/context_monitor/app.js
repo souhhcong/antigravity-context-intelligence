@@ -313,13 +313,21 @@
     if (!plan) return '';
     const p = plan.params || {};
     const plural = (n, w) => `${Number(n).toLocaleString('en-US')} ${w}${n === 1 ? '' : 's'}`;
-    const parts = [
-      `Compacting around ${fmtLimit(plan.target)} is cheapest for how you work: later, every turn re-reads more context; earlier, you pay to rebuild what the summary dropped.`,
-    ];
-    if (plan.lo > 0 && plan.hi > plan.lo) {
-      parts.push(`Anywhere in ${fmtLimit(plan.lo)}–${fmtLimit(plan.hi)} costs about the same.`);
+    const parts = [];
+    if (plan.floorAboveCap) {
+      // No point in this window pays off: say so rather than call it cheapest.
+      parts.push(
+        `This window is too small to compact profitably: even at 85% of it (${fmtLimit(plan.target)}) you're below ~${fmtLimit(plan.floor)}, where compacting starts to save more than it costs. Compact only to avoid running out.`,
+      );
+    } else {
+      parts.push(
+        `Compacting around ${fmtLimit(plan.target)} is cheapest for how you work: later, every turn re-reads more context; earlier, you pay to rebuild what the summary dropped.`,
+      );
+      if (plan.lo > 0 && plan.hi > plan.lo) {
+        parts.push(`Anywhere in ${fmtLimit(plan.lo)}–${fmtLimit(plan.hi)} costs about the same.`);
+      }
+      if (plan.capped) parts.push('Held at 85% of the window to leave room.');
     }
-    if (plan.capped) parts.push('Held at 85% of the window to leave room.');
     if (p.source === 'prior') {
       parts.push("Based on typical sessions until you've compacted a few times.");
     } else {
@@ -369,6 +377,8 @@
     if (!res.ok) throw new Error(`/api/context: ${res.status}`);
     return res.json();
   }
+
+  const DATA_TABS = ['overview', 'history', 'cache'];
 
   function switchTab(tabName) {
     state.tab = ['history', 'cache', 'settings'].includes(tabName) ? tabName : 'overview';
@@ -2760,13 +2770,18 @@
     if (!snap || !snap.hasData) {
       modelEl.textContent = '';
       modelEl.title = '';
-      $('empty-state').classList.remove('hidden');
-      $('content').classList.add('hidden');
+      // Settings (the update check's opt-out, Beta) needs no transcript, so it
+      // stays reachable; the data tabs wait for the first turn.
+      const settingsOnly = state.tab === 'settings';
+      $('empty-state').classList.toggle('hidden', settingsOnly);
+      $('content').classList.toggle('hidden', !settingsOnly);
+      for (const name of DATA_TABS) $(`tabbtn-${name}`).classList.add('hidden');
       return;
     }
 
     $('empty-state').classList.add('hidden');
     $('content').classList.remove('hidden');
+    for (const name of DATA_TABS) $(`tabbtn-${name}`).classList.remove('hidden');
 
     const limit = resolveLimit(snap);
     const ctx = snap.currentContext || 0;
@@ -2894,6 +2909,10 @@
   $('tabbtn-history').addEventListener('click', () => switchTab('history'));
   $('tabbtn-cache').addEventListener('click', () => switchTab('cache'));
   $('tabbtn-settings').addEventListener('click', () => switchTab('settings'));
+  $('empty-settings')?.addEventListener('click', () => {
+    switchTab('settings');
+    render(state.rawSnapshot);
+  });
   switchTab(state.tab);
 
   // Collapsible sections
@@ -3836,16 +3855,25 @@
   const UPDATE_RECHECK_MS = 6 * 3_600_000;
   const UPDATE_RELOAD_MS = 1_200;
   const UPDATE_RESTART_POLL_MS = 1_000;
-  const UPDATE_RESTART_TRIES = 30;
+  const UPDATE_PROBE_TIMEOUT_MS = 4_000;
+  const UPDATE_RESTART_DEADLINE_MS = 120_000;
+  const UPDATE_RESTART_TRIES = 60;
+  // A sidecar that is up, idle and still on the old version this many times
+  // in a row restarted without the new release landing.
+  const UPDATE_STALE_ANSWERS = 3;
   const updatesSupported = window.sidecar?.host !== 'vscode';
   const updateCheckBox = $('update-check');
   const updateStatusEl = $('update-status');
   const updateBanner = $('update-banner');
   const updateBannerText = $('update-banner-text');
   const updateBtn = $('update-btn');
+  const updateSettingsBtn = $('update-settings-btn');
   let updateInfo = null;
   let updateBusy = false;
   let updateTimer = 0;
+  // Bumped whenever the check is turned off or on, so a check that was in
+  // flight at the time can't render over the newer state.
+  let updateCheckGen = 0;
 
   function updateCheckOn() {
     return storageGet(UPDATE_CHECK_KEY) !== '0';
@@ -3865,18 +3893,27 @@
     return Boolean(res) && res.status >= 500;
   }
 
-  function updateFetch(path, method = 'GET') {
+  function updateFetch(path, method = 'GET', body = {}) {
     const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
-    return f(path, method === 'GET' ? { method } : { method, headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    return f(path, method === 'GET' ? { method } : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   }
 
-  async function updateRequest(path, method = 'GET') {
-    const res = await updateFetch(path, method);
+  // One probe while waiting for a restart: never hangs longer than the timeout.
+  function probe(path) {
+    let timer = 0;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new TypeError('probe timed out')), UPDATE_PROBE_TIMEOUT_MS);
+    });
+    return Promise.race([updateFetch(path), timeout]).finally(() => clearTimeout(timer));
+  }
+
+  async function updateRequest(path, method = 'GET', body) {
+    const res = await updateFetch(path, method, body);
     if (sidecarDown(res)) throw Object.assign(new Error(`${path}: ${res.status}`), { sidecarDown: true });
     if (!res.ok) throw new Error(`${path}: ${res.status}`);
-    const body = await res.json();
-    if (!body || typeof body !== 'object' || !('current' in body)) throw new Error(`${path}: unexpected reply`);
-    return body;
+    const json = await res.json();
+    if (!json || typeof json !== 'object' || !('current' in json)) throw new Error(`${path}: unexpected reply`);
+    return json;
   }
 
   function setUpdateStatus(text, failed = false) {
@@ -3900,23 +3937,39 @@
     updateBanner?.classList.add('hidden');
   }
 
+  // The Settings row keeps the release actionable after the banner is
+  // dismissed, and spells out why a linked install can't update itself.
+  function renderSettingsUpdate(info) {
+    if (!updateSettingsBtn) return;
+    const show = Boolean(info?.updateAvailable) && updateCheckOn();
+    updateSettingsBtn.hidden = !show;
+    if (!show) return;
+    updateSettingsBtn.textContent = `Update to v${info.latest}`;
+    updateSettingsBtn.disabled = !info.canUpdate || updateBusy;
+  }
+
   function renderUpdate(info) {
     updateInfo = info;
+    renderSettingsUpdate(info);
     if (!info || !updateCheckOn()) {
-      hideBanner();
+      if (!updateBusy) hideBanner();
       setUpdateStatus('');
       return;
     }
     if (info.error) setUpdateStatus(info.error, true);
-    else if (info.updateAvailable) setUpdateStatus(`v${info.current} installed · v${info.latest} available`);
-    else if (info.latest) setUpdateStatus(`v${info.current} · up to date`);
+    else if (info.updateAvailable) {
+      const why = info.canUpdate ? '' : ` ${info.reason || 'This copy can’t update itself.'}`;
+      setUpdateStatus(`v${info.current} installed · v${info.latest} available.${why}`);
+    } else if (info.latest) setUpdateStatus(`v${info.current} · up to date`);
     else setUpdateStatus(`v${info.current}`);
+    // An update in progress owns the banner until it settles.
+    if (updateBusy) return;
     if (info.updateAvailable && storageGet(UPDATE_DISMISS_KEY) !== info.latest) {
       showBanner(`Context Monitor v${info.latest} is available`, {
         canUpdate: info.canUpdate,
         title: info.canUpdate ? `Runs agy plugin install to update from v${info.current}` : info.reason || '',
       });
-    } else if (!updateBusy) {
+    } else {
       hideBanner();
     }
   }
@@ -3924,11 +3977,23 @@
   async function checkUpdates(force = false) {
     clearTimeout(updateTimer);
     if (!updatesSupported || !updateCheckOn()) return null;
+    const gen = updateCheckGen;
+    let info = null;
+    let failure = '';
     try {
-      renderUpdate(await updateRequest(`/api/update-status${force ? '?force=1' : ''}`));
+      info = await updateRequest(`/api/update-status${force ? '?force=1' : ''}`);
     } catch (err) {
-      renderUpdate(null);
-      setUpdateStatus(unreachable(err) || err?.sidecarDown ? SIDECAR_GONE : 'Update check is unavailable in this host.', true);
+      failure = unreachable(err) || err?.sidecarDown ? SIDECAR_GONE : 'Update check is unavailable in this host.';
+    }
+    // Turned off (or on again) while this was in flight: a newer state owns the UI.
+    if (gen !== updateCheckGen || !updateCheckOn()) return updateInfo;
+    if (failure) {
+      if (!updateBusy) {
+        renderUpdate(null);
+        setUpdateStatus(failure, true);
+      }
+    } else if (!updateBusy) {
+      renderUpdate(info);
     }
     updateTimer = setTimeout(() => checkUpdates(false), UPDATE_RECHECK_MS);
     return updateInfo;
@@ -3937,13 +4002,16 @@
   // Antigravity restarts the sidecar as soon as agy replaces the plugin, which
   // can drop the /api/update request before it answers. So a lost connection
   // mid-update means "restarting": wait for the sidecar to come back and ask
-  // it which version is now installed.
-  async function awaitRestart(previous, target) {
-    for (let i = 0; i < UPDATE_RESTART_TRIES; i += 1) {
+  // it which version is now installed. Each probe is bounded, and so is the
+  // whole wait.
+  async function awaitRestart(previous) {
+    const deadline = Date.now() + UPDATE_RESTART_DEADLINE_MS;
+    let stale = 0;
+    for (let i = 0; i < UPDATE_RESTART_TRIES && Date.now() < deadline; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, UPDATE_RESTART_POLL_MS));
       let res;
       try {
-        res = await updateFetch('/api/update-status?force=1');
+        res = await probe('/api/update-status?force=1');
       } catch (err) {
         if (unreachable(err)) continue;
         return { ok: false, error: `Update failed: ${err?.message || err}` };
@@ -3951,15 +4019,16 @@
       if (sidecarDown(res)) continue;
       if (res.status === 404) {
         // Either the proxy has no sidecar to send to yet, or the sidecar is
-        // back as a build without the update check (an older release). Only
-        // the second answers /api/context, which every version serves.
+        // back as a build without the update check (an older release), which
+        // can't say its version. Only the second answers /api/context, which
+        // every version serves.
         let up = false;
         try {
-          up = (await updateFetch('/api/context')).ok;
+          up = (await probe('/api/context')).ok;
         } catch {
           up = false;
         }
-        if (up) return { ok: true, current: target };
+        if (up) return { ok: true, current: null };
         continue;
       }
       if (!res.ok) return { ok: false, error: `Update failed: /api/update-status: ${res.status}` };
@@ -3971,36 +4040,50 @@
       }
       const now = info?.current;
       if (now && now !== previous) return { ...info, ok: true, current: now };
-      return { ...(info || {}), ok: false, error: `The update didn’t install. Still on v${previous}.` };
+      // Still installing in the old sidecar: keep waiting.
+      if (info?.updating) {
+        stale = 0;
+        continue;
+      }
+      // The old sidecar finished the attempt and said how it went.
+      if (info?.lastUpdate && info.lastUpdate.ok === false) return { ...info, ok: false, error: info.lastUpdate.error };
+      stale += 1;
+      if (stale >= UPDATE_STALE_ANSWERS) {
+        return { ...(info || {}), ok: false, error: `The update didn’t install. Still on v${previous}.` };
+      }
     }
     return { ok: false, restartLost: true, error: 'Context Monitor didn’t come back after updating. Reopen the pane.' };
   }
 
   async function runPluginUpdate() {
-    if (updateBusy || !updateInfo?.canUpdate) return null;
+    if (updateBusy || !updateInfo?.canUpdate || !updateInfo?.updateAvailable) return null;
     updateBusy = true;
+    renderSettingsUpdate(updateInfo);
     const previous = updateInfo.current;
     const target = updateInfo.latest;
     showBanner(`Updating to v${target}…`, { button: true, canUpdate: false });
     let result = null;
     try {
-      result = await updateRequest('/api/update', 'POST');
+      result = await updateRequest('/api/update', 'POST', { expected: target });
     } catch {
       // Our sidecar always answers /api/update with a 200 and a JSON result, so
       // anything else (a dropped connection, a proxy error page) means it went
       // away mid-request: Antigravity restarts it as soon as agy replaces the
       // plugin. The version it comes back with says whether the update landed.
       showBanner(`Installing v${target}… Context Monitor is restarting.`, { button: false });
-      result = await awaitRestart(previous, target);
+      result = await awaitRestart(previous);
     }
     updateBusy = false;
     if (result.ok) {
-      showBanner(`Updated to v${result.current}. Reloading…`, { button: false });
-      setUpdateStatus(`v${result.current} · up to date`);
+      const done = result.current ? `Updated to v${result.current}.` : 'Update installed.';
+      showBanner(`${done} Reloading…`, { button: false });
+      if (result.current) setUpdateStatus(`v${result.current} · up to date`);
+      if (updateSettingsBtn) updateSettingsBtn.hidden = true;
       setTimeout(() => window.location?.reload?.(), UPDATE_RELOAD_MS);
     } else {
       showBanner(result.error || 'Update failed.', { failed: true, button: !result.restartLost, canUpdate: Boolean(result.canUpdate ?? true) });
       updateBtn.textContent = 'Retry';
+      renderSettingsUpdate(updateInfo);
     }
     return result;
   }
@@ -4013,6 +4096,7 @@
     if (updateCheckBox) {
       updateCheckBox.checked = updateCheckOn();
       updateCheckBox.addEventListener('change', () => {
+        updateCheckGen += 1;
         storageSet(UPDATE_CHECK_KEY, updateCheckBox.checked ? '1' : '0');
         if (updateCheckBox.checked) {
           setUpdateStatus('Checking…');
@@ -4023,10 +4107,12 @@
         }
       });
     }
-    updateBtn?.addEventListener('click', () => {
+    const startUpdate = () => {
       updateBtn.textContent = 'Update';
       runPluginUpdate();
-    });
+    };
+    updateBtn?.addEventListener('click', startUpdate);
+    updateSettingsBtn?.addEventListener('click', startUpdate);
     $('update-dismiss')?.addEventListener('click', () => {
       if (updateInfo?.latest) storageSet(UPDATE_DISMISS_KEY, updateInfo.latest);
       hideBanner();

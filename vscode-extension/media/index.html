@@ -26,6 +26,7 @@
     <div id="empty-state" class="empty-state">
       <div class="empty-title">Waiting for session data…</div>
       <div class="empty-sub">Context usage appears after the first model turn.</div>
+      <button type="button" id="empty-settings" class="empty-settings">Settings</button>
     </div>
 
     <div id="content" class="content hidden">
@@ -380,6 +381,7 @@
             </li>
           </ul>
           <div id="update-status" class="sub-note" role="status" aria-live="polite"></div>
+          <div class="update-actions"><button type="button" id="update-settings-btn" class="update-btn" hidden>Update</button></div>
         </section>
         <section id="sec-beta" class="settings-group beta-panel" data-section="beta">
           <div class="settings-head"><span class="sec-title">Beta</span><span id="beta-meta" class="sec-meta num">0/6</span></div>

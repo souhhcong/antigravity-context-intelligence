@@ -75,8 +75,8 @@ app.api(
 app.api('/api/beta-config', () => parserMod.loadBetaConfig(), 'GET');
 app.api('/api/beta-config', (data) => parserMod.saveBetaConfig(data), 'POST');
 
-// Opt-in update check: the pane only calls this after "Check for updates" is on.
+// Update check (on by default; the pane stops calling it once "Check for updates" is off).
 app.api('/api/update-status', (data) => checkForUpdate({ force: data?.force === '1' || data?.force === true }), 'GET');
-app.api('/api/update', () => runUpdate(), 'POST');
+app.api('/api/update', (data) => runUpdate({ requested: typeof data?.expected === 'string' ? data.expected : undefined }), 'POST');
 
 app.run();

@@ -1509,6 +1509,11 @@ test('a window below the floor never shows Compact ready, and says why', async (
   assert.match(status.title, /below the learned floor \(~113\.0K\): compacting costs more than it saves/);
   assert.equal(app.$('compact-marker').classList.contains('reached'), false);
   assert.match(app.$('compact-marker').title, /^Safety cap at 108\.8K/);
+  // The Auto tooltip agrees with the status: no point here is "cheapest".
+  const tip = app.$('compact-btn').title;
+  assert.match(tip, /^This window is too small to compact profitably: even at 85% of it \(109K\) you're below ~113K/);
+  assert.match(tip, /Compact only to avoid running out\./);
+  assert.doesNotMatch(tip, /cheapest|costs about the same/);
 
   // Below the cap: nothing to say yet, and the countdown is to full, not to compact.
   const growth = { turnsSinceCompact: 6, models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 100_000, perTurn: 5_000, sampleTurns: 5 }] };

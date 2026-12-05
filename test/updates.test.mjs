@@ -21,19 +21,32 @@ import {
   runUpdate,
 } from '../sidecars/context_monitor/updates.mjs';
 
-function pluginDir(t, version = '1.3.1') {
-  const root = mkdtempSync(join(tmpdir(), 'agy-upd-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const plugin = join(root, 'plugins', 'context-monitor');
+// A throwaway HOME with this plugin installed where agy puts it:
+// <home>/.gemini/config/plugins/context-monitor.
+function pluginHome(t, version = '1.3.1') {
+  const home = mkdtempSync(join(tmpdir(), 'agy-upd-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const plugin = join(home, '.gemini', 'config', 'plugins', 'context-monitor');
   mkdirSync(plugin, { recursive: true });
   writeFileSync(join(plugin, 'plugin.json'), JSON.stringify({ name: 'context-monitor', version }));
-  return { root, plugin, env: { AGY_CTX_PLUGIN_DIR: plugin } };
+  return { home, plugin };
 }
 
 const release = (tag) => async (url) => {
   assert.equal(url, LATEST_RELEASE_API);
   return { ok: true, status: 200, json: async () => ({ tag_name: tag, html_url: `${REPO_URL}/releases/tag/${tag}` }) };
 };
+
+// agy stand-in: records the call and leaves `version` (or nothing) on disk.
+function fakeAgy(plugin, { version, err = null, stderr = '' } = {}) {
+  const runs = [];
+  const execFileImpl = (bin, args, opts, cb) => {
+    runs.push({ bin, args, home: opts.env.HOME });
+    if (version) writeFileSync(join(plugin, 'plugin.json'), JSON.stringify({ version }));
+    cb(err, err ? '' : 'Installed to … (replaced existing installation)\n', stderr);
+  };
+  return { runs, execFileImpl };
+}
 
 test('parseVersion and compareVersions read v-prefixed and pre-release tags', () => {
   assert.deepEqual(parseVersion('v1.4.0'), [1, 4, 0]);
@@ -45,46 +58,51 @@ test('parseVersion and compareVersions read v-prefixed and pre-release tags', ()
   assert.equal(compareVersions('nope', '1.0.0'), 0);
 });
 
-test('installKind: only the copy agy installed can update itself; a symlinked checkout is left alone', (t) => {
-  const { root, plugin, env } = pluginDir(t);
-  assert.equal(installKind({ root: plugin, env }), 'managed');
+test('installKind checks the path agy installs to: managed copy, symlinked checkout, or elsewhere', (t) => {
+  const { home, plugin } = pluginHome(t);
+  assert.equal(installKind({ root: plugin, home }), 'managed');
 
-  const checkout = join(root, 'checkout');
+  // The install path is a symlink to a checkout: a dev setup reinstalling would clobber.
+  const linkedHome = pluginHome(t);
+  const checkout = join(linkedHome.home, 'checkout');
   mkdirSync(checkout);
-  const link = join(root, 'linked');
-  symlinkSync(checkout, link);
-  assert.equal(installKind({ root: checkout, env: { AGY_CTX_PLUGIN_DIR: link } }), 'linked');
+  rmSync(linkedHome.plugin, { recursive: true });
+  symlinkSync(checkout, linkedHome.plugin);
+  assert.equal(installKind({ root: checkout, home: linkedHome.home }), 'linked');
 
-  assert.equal(installKind({ root: checkout, env }), 'unmanaged');
-  assert.equal(installKind({ root: plugin, env: { AGY_CTX_PLUGIN_DIR: join(root, 'missing') } }), 'unmanaged');
+  // Running from somewhere agy doesn't own, or nothing installed at all.
+  assert.equal(installKind({ root: checkout, home }), 'unmanaged');
+  assert.equal(installKind({ root: plugin, home: join(home, 'nowhere') }), 'unmanaged');
 });
 
 test('checkForUpdate reports a newer release and asks GitHub at most once per TTL', async (t) => {
   resetUpdateState();
-  const { plugin, env } = pluginDir(t);
+  const { home, plugin } = pluginHome(t);
   let calls = 0;
   const fetchImpl = async (...a) => {
     calls += 1;
     return release('v1.4.0')(...a);
   };
-  const s = await checkForUpdate({ root: plugin, env, fetchImpl, nowMs: 1_000 });
+  const s = await checkForUpdate({ root: plugin, home, fetchImpl, nowMs: 1_000 });
   assert.equal(s.current, '1.3.1');
   assert.equal(s.latest, '1.4.0');
   assert.equal(s.updateAvailable, true);
   assert.equal(s.canUpdate, true);
   assert.equal(s.error, null);
+  assert.equal(s.updating, false);
+  assert.equal(s.lastUpdate, null);
 
-  await checkForUpdate({ root: plugin, env, fetchImpl, nowMs: 1_000 + CHECK_TTL_MS - 1 });
-  await checkForUpdate({ root: plugin, env, fetchImpl, force: true, nowMs: 2_000 });
+  await checkForUpdate({ root: plugin, home, fetchImpl, nowMs: 1_000 + CHECK_TTL_MS - 1 });
+  await checkForUpdate({ root: plugin, home, fetchImpl, force: true, nowMs: 2_000 });
   assert.equal(calls, 1, 'cached within the TTL, and a force right after a check is throttled');
-  await checkForUpdate({ root: plugin, env, fetchImpl, nowMs: 1_000 + CHECK_TTL_MS });
+  await checkForUpdate({ root: plugin, home, fetchImpl, nowMs: 1_000 + CHECK_TTL_MS });
   assert.equal(calls, 2);
 });
 
 test('checkForUpdate: up to date, and errors are reported then backed off', async (t) => {
   resetUpdateState();
-  const { plugin, env } = pluginDir(t, '1.4.0');
-  const same = await checkForUpdate({ root: plugin, env, fetchImpl: release('v1.4.0'), nowMs: 0 });
+  const { home, plugin } = pluginHome(t, '1.4.0');
+  const same = await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
   assert.equal(same.updateAvailable, false);
 
   resetUpdateState();
@@ -93,44 +111,106 @@ test('checkForUpdate: up to date, and errors are reported then backed off', asyn
     calls += 1;
     return { ok: false, status: 503, json: async () => ({}) };
   };
-  const failed = await checkForUpdate({ root: plugin, env, fetchImpl: down, nowMs: 0 });
+  const failed = await checkForUpdate({ root: plugin, home, fetchImpl: down, nowMs: 1_000 });
   assert.match(failed.error, /503/);
   assert.equal(failed.updateAvailable, false);
-  await checkForUpdate({ root: plugin, env, fetchImpl: down, nowMs: 60_000 });
+  await checkForUpdate({ root: plugin, home, fetchImpl: down, nowMs: 60_000 });
   assert.equal(calls, 1, 'backs off after an error');
 });
 
-test('runUpdate re-runs agy plugin install from the repo and reports the new version', async (t) => {
+test('runUpdate runs agy with the HOME it checked, and succeeds only once a newer version is on disk', async (t) => {
   resetUpdateState();
-  const { plugin, env } = pluginDir(t);
-  const runs = [];
-  const execFileImpl = (bin, args, opts, cb) => {
-    runs.push({ bin, args });
-    writeFileSync(join(plugin, 'plugin.json'), JSON.stringify({ version: '1.4.0' }));
-    cb(null, 'Installed to … (replaced existing installation)\n', '');
-  };
-  const r = await runUpdate({ root: plugin, env, agyBin: '/bin/agy', execFileImpl });
-  assert.deepEqual(runs, [{ bin: '/bin/agy', args: ['plugin', 'install', REPO_URL] }]);
+  const { home, plugin } = pluginHome(t);
+  await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
+  const agy = fakeAgy(plugin, { version: '1.4.0' });
+  const pending = runUpdate({ root: plugin, home, agyBin: '/bin/agy', execFileImpl: agy.execFileImpl, requested: '1.4.0' });
+  const r = await pending;
+  assert.deepEqual(agy.runs, [{ bin: '/bin/agy', args: ['plugin', 'install', REPO_URL], home }]);
   assert.equal(r.ok, true);
   assert.equal(r.previous, '1.3.1');
   assert.equal(r.current, '1.4.0');
+  assert.equal(r.expected, '1.4.0');
+  assert.deepEqual(r.lastUpdate, { ok: true, error: null, current: '1.4.0' });
+  assert.equal(r.updating, false);
 });
 
-test('runUpdate surfaces agy errors and refuses to clobber a symlinked checkout', async (t) => {
-  const { root, plugin, env } = pluginDir(t);
-  const fail = (bin, args, opts, cb) => cb(new Error('exit 1'), '', 'Error: could not clone repository\n');
-  const r = await runUpdate({ root: plugin, env, agyBin: 'agy', execFileImpl: fail });
+test('runUpdate: a zero-exit agy that leaves the old version is a failure, not "Updated"', async (t) => {
+  resetUpdateState();
+  const { home, plugin } = pluginHome(t);
+  await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
+  const noop = fakeAgy(plugin);
+  const r = await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: noop.execFileImpl });
+  assert.equal(noop.runs.length, 1);
+  assert.equal(r.ok, false);
+  assert.equal(r.error, 'agy finished, but the installed version is still v1.3.1. Try again.');
+  assert.deepEqual(r.lastUpdate, { ok: false, error: r.error, current: '1.3.1' });
+
+  // A downgrade is not an update either.
+  resetUpdateState();
+  await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
+  const older = fakeAgy(plugin, { version: '1.2.0' });
+  assert.equal((await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: older.execFileImpl })).ok, false);
+});
+
+test('runUpdate reports while it runs, so a restarting pane can tell "installing" from "didn\'t install"', async (t) => {
+  resetUpdateState();
+  const { home, plugin } = pluginHome(t);
+  await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
+  let finish;
+  const slow = (bin, args, opts, cb) => {
+    finish = () => {
+      writeFileSync(join(plugin, 'plugin.json'), JSON.stringify({ version: '1.4.0' }));
+      cb(null, '', '');
+    };
+  };
+  const pending = runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: slow });
+  const during = await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 2_000 });
+  assert.equal(during.updating, true);
+  assert.equal(during.current, '1.3.1');
+  finish();
+  assert.equal((await pending).ok, true);
+  assert.equal((await checkForUpdate({ root: plugin, home, nowMs: 3_000 })).updating, false);
+});
+
+test('runUpdate refuses without a pending newer release, or when the release changed since the pane looked', async (t) => {
+  resetUpdateState();
+  const { home, plugin } = pluginHome(t);
+  const agy = fakeAgy(plugin, { version: '1.4.0' });
+  const unchecked = await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: agy.execFileImpl });
+  assert.equal(unchecked.ok, false);
+  assert.match(unchecked.error, /No newer release to install/);
+
+  await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.3.1'), nowMs: 1_000 });
+  assert.match((await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: agy.execFileImpl })).error, /No newer release/);
+
+  resetUpdateState();
+  await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.5.0'), nowMs: 1_000 });
+  const moved = await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: agy.execFileImpl, requested: '1.4.0' });
+  assert.equal(moved.ok, false);
+  assert.match(moved.error, /v1\.5\.0\) is now the latest/);
+  assert.equal(agy.runs.length, 0, 'agy never ran');
+});
+
+test('runUpdate surfaces agy errors and never runs agy over a symlinked checkout', async (t) => {
+  resetUpdateState();
+  const { home, plugin } = pluginHome(t);
+  await checkForUpdate({ root: plugin, home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
+  const fail = fakeAgy(plugin, { err: new Error('exit 1'), stderr: 'Error: could not clone repository\n' });
+  const r = await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: fail.execFileImpl });
   assert.equal(r.ok, false);
   assert.equal(r.error, 'Update failed: could not clone repository');
 
-  const link = join(root, 'linked');
-  symlinkSync(plugin, link);
-  let ran = false;
-  const never = () => {
-    ran = true;
-  };
-  const refused = await runUpdate({ root: plugin, env: { AGY_CTX_PLUGIN_DIR: link }, execFileImpl: never });
-  assert.equal(ran, false);
+  resetUpdateState();
+  const linkedHome = pluginHome(t);
+  const checkout = join(linkedHome.home, 'checkout');
+  mkdirSync(checkout);
+  writeFileSync(join(checkout, 'plugin.json'), JSON.stringify({ version: '1.3.1' }));
+  rmSync(linkedHome.plugin, { recursive: true });
+  symlinkSync(checkout, linkedHome.plugin);
+  await checkForUpdate({ root: checkout, home: linkedHome.home, fetchImpl: release('v1.4.0'), nowMs: 1_000 });
+  const never = fakeAgy(checkout, { version: '1.4.0' });
+  const refused = await runUpdate({ root: checkout, home: linkedHome.home, execFileImpl: never.execFileImpl });
+  assert.equal(never.runs.length, 0);
   assert.equal(refused.ok, false);
   assert.match(refused.error, /git pull/);
 });
@@ -293,7 +373,7 @@ function restartingSidecar(app, statusReplies, { down = 'drop', contextReplies =
 }
 
 // Runs the restart wait's 1s timers one at a time, as the clock would.
-async function runRestartWaits(app, max = 40) {
+async function runRestartWaits(app, max = 80) {
   const done = new Set();
   for (let i = 0; i < max; i += 1) {
     await flush();
@@ -364,7 +444,7 @@ test('a 404 while the sidecar is still gone is not mistaken for an older build',
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
   assert.equal(app.timeouts.filter((x) => x.ms === 1_000).length, 2, 'kept waiting after the first 404');
-  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
+  assert.equal(app.$('update-banner-text').textContent, 'Update installed. Reloading…');
 });
 
 test('a sidecar that comes back without the update check is the new install: reload', async () => {
@@ -372,13 +452,67 @@ test('a sidecar that comes back without the update check is the new install: rel
   restartingSidecar(app, ['down', 404]);
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
-  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
+  // An older build can't say its version, so the pane doesn't claim one.
+  assert.equal(app.$('update-banner-text').textContent, 'Update installed. Reloading…');
   assert.ok(reloadTimer(app));
 });
 
-test('a sidecar that comes back on the old version says the update did not install', async () => {
+test('an old-version answer while agy is still installing keeps waiting (504, then installing, then done)', async () => {
   const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
-  restartingSidecar(app, [AVAILABLE]);
+  restartingSidecar(app, [{ ...AVAILABLE, updating: true }, { ...AVAILABLE, updating: true }, { ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down: 504 });
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await runRestartWaits(app);
+  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
+});
+
+test('one idle old-version answer is not yet a failure: the new version can still land', async () => {
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  restartingSidecar(app, [AVAILABLE, { ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down: 504 });
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await runRestartWaits(app);
+  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
+});
+
+test('the old sidecar reporting a failed attempt ends the wait with its reason', async () => {
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  const lastUpdate = { ok: false, error: 'agy finished, but the installed version is still v1.3.1. Try again.', current: '1.3.1' };
+  restartingSidecar(app, [{ ...AVAILABLE, lastUpdate }], { down: 504 });
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await runRestartWaits(app);
+  assert.equal(app.$('update-banner-text').textContent, lastUpdate.error);
+  assert.equal(app.$('update-btn').textContent, 'Retry');
+  assert.equal(app.$('update-btn').hidden, false);
+});
+
+test('a stalled probe times out instead of hanging the wait', async () => {
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  const realFetch = app.win.sidecar.fetch;
+  let probes = 0;
+  app.win.sidecar.fetch = async (url, init) => {
+    const path = String(url);
+    if (path === '/api/update') throw new TypeError('Failed to fetch');
+    if (path.startsWith('/api/update-status')) {
+      probes += 1;
+      if (probes === 1) return new Promise(() => {}); // never answers
+      return { ok: true, status: 200, json: async () => ({ ...AVAILABLE, current: '1.4.0', updateAvailable: false }) };
+    }
+    return realFetch(url, init);
+  };
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await flush();
+  app.timeouts.find((x) => x.ms === 1_000).fn();
+  await flush();
+  const timeout = app.timeouts.find((x) => x.ms === 4_000);
+  assert.ok(timeout, 'each probe has a 4s timeout');
+  timeout.fn();
+  await runRestartWaits(app);
+  assert.equal(probes, 2);
+  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
+});
+
+test('a sidecar that comes back idle on the old version, three times running, says the update did not install', async () => {
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  restartingSidecar(app, [AVAILABLE, AVAILABLE, AVAILABLE]);
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
   assert.ok(app.$('update-banner').classList.contains('is-failed'));
@@ -392,7 +526,7 @@ test('a sidecar that never comes back says to reopen the pane, and offers no Ret
   restartingSidecar(app, []);
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
-  assert.equal(app.timeouts.filter((x) => x.ms === 1_000).length, 30, 'gives up after 30 tries');
+  assert.equal(app.timeouts.filter((x) => x.ms === 1_000).length, 60, 'gives up after 60 tries');
   assert.equal(app.$('update-banner-text').textContent, 'Context Monitor didn’t come back after updating. Reopen the pane.');
   assert.ok(app.$('update-btn').hidden);
   assert.equal(reloadTimer(app), undefined);
@@ -405,6 +539,95 @@ test('an update check that can’t reach the sidecar says so, not "Failed to fet
     await app.hooks.checkUpdates(true);
     assert.equal(app.$('update-status').textContent, 'Couldn’t reach the Context sidecar. Reopen the pane, then retry.');
   }
+});
+
+test('a release check finishing mid-update does not overwrite the progress banner', async () => {
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  const realFetch = app.win.sidecar.fetch;
+  app.win.sidecar.fetch = async (url, init) => (String(url) === '/api/update' ? new Promise(() => {}) : realFetch(url, init));
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(app.$('update-banner-text').textContent, 'Updating to v1.4.0…');
+  await app.hooks.checkUpdates(true);
+  assert.equal(app.$('update-banner-text').textContent, 'Updating to v1.4.0…');
+  assert.equal(app.$('update-btn').disabled, true);
+});
+
+test('a check still in flight when the user turns checking off is ignored', async () => {
+  const app = await bootApp({ snapshot: SNAP, storage: { 'agy-ctx-update-check': '0' }, updateStatus: AVAILABLE });
+  const realFetch = app.win.sidecar.fetch;
+  let answer;
+  app.win.sidecar.fetch = async (url, init) => {
+    if (String(url).startsWith('/api/update-status')) {
+      return new Promise((resolve) => {
+        answer = () => resolve({ ok: true, status: 200, json: async () => structuredClone(AVAILABLE) });
+      });
+    }
+    return realFetch(url, init);
+  };
+  const box = app.$('update-check');
+  box.checked = true;
+  box.dispatchEvent({ type: 'change' });
+  await flush();
+  box.checked = false;
+  box.dispatchEvent({ type: 'change' });
+  answer();
+  await flush();
+  assert.ok(app.$('update-banner').classList.contains('hidden'));
+  assert.equal(app.$('update-status').textContent, '');
+  assert.equal(app.$('update-settings-btn').hidden, true);
+});
+
+test('after dismissing the banner, Settings still offers the update', async () => {
+  const app = await bootApp({
+    snapshot: SNAP,
+    updateStatus: AVAILABLE,
+    updateResult: { ...AVAILABLE, ok: true, previous: '1.3.1', current: '1.4.0', updateAvailable: false },
+  });
+  const btn = app.$('update-settings-btn');
+  assert.equal(btn.hidden, false);
+  assert.equal(btn.textContent, 'Update to v1.4.0');
+  app.$('update-dismiss').dispatchEvent({ type: 'click' });
+  assert.ok(app.$('update-banner').classList.contains('hidden'));
+  assert.equal(btn.hidden, false, 'still in Settings');
+
+  btn.dispatchEvent({ type: 'click' });
+  await flush();
+  assert.deepEqual(app.updateRequests.at(-1), { path: '/api/update', method: 'POST', force: null });
+  assert.ok(!app.$('update-banner').classList.contains('hidden'), 'progress shows even after a dismiss');
+  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
+});
+
+test('a linked install says why in Settings, where the keyboard can reach it', async () => {
+  const reason = 'This plugin is a symlinked checkout. Update it with git pull.';
+  const app = await bootApp({ snapshot: SNAP, updateStatus: { ...AVAILABLE, canUpdate: false, installKind: 'linked', reason } });
+  assert.equal(app.$('update-status').textContent, `v1.3.1 installed · v1.4.0 available. ${reason}`);
+  assert.equal(app.$('update-settings-btn').disabled, true);
+});
+
+test('with no session data yet, Settings stays reachable from the empty state', async () => {
+  const empty = { conversationId: SNAP.conversationId, hasData: false, etag: 'empty' };
+  const app = await bootApp({ snapshot: empty, updateStatus: AVAILABLE });
+  assert.ok(!app.$('empty-state').classList.contains('hidden'));
+  assert.ok(app.$('content').classList.contains('hidden'));
+  assert.ok(!app.$('update-banner').classList.contains('hidden'), 'the check still runs');
+
+  app.$('empty-settings').dispatchEvent({ type: 'click' });
+  assert.ok(app.$('empty-state').classList.contains('hidden'));
+  assert.ok(!app.$('content').classList.contains('hidden'));
+  assert.ok(!app.$('tab-settings').classList.contains('hidden'));
+  for (const t of ['overview', 'history', 'cache']) assert.ok(app.$(`tabbtn-${t}`).classList.contains('hidden'), `${t} waits for data`);
+  const box = app.$('update-check');
+  box.checked = false;
+  box.dispatchEvent({ type: 'change' });
+  assert.ok(app.$('update-banner').classList.contains('hidden'), 'the opt-out works without data');
+
+  // Linking straight to Settings works too, and the data tabs come back with data.
+  const direct = await bootApp({ snapshot: empty, search: `?conversationId=${SNAP.conversationId}&tab=settings` });
+  assert.ok(!direct.$('content').classList.contains('hidden'));
+  direct.setSnapshot(SNAP);
+  await direct.pollNow();
+  assert.ok(!direct.$('tabbtn-overview').classList.contains('hidden'));
 });
 
 test('the IDE extension host hides the update check entirely', async () => {
