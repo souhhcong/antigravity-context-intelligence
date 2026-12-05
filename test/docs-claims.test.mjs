@@ -125,6 +125,35 @@ test('"zero outbound network requests": parser, sidecar and extension host load 
   assert.doesNotMatch(read('sidecars/context_monitor/parser.mjs'), /(?<![.\w])fetch\(/);
 });
 
+test('the opt-in update check is the one network request, and the README says how it works', () => {
+  const sidecarDir = 'sidecars/context_monitor';
+  const NET = /(?<![.\w])fetch\(|\bglobalThis\.fetch\b|['"]node:(?:https?|http2|net|tls|dgram|dns)['"]/;
+  const netFiles = readdirSync(join(repo, sidecarDir))
+    .filter((f) => /\.m?js$/.test(f) && f !== 'app.js')
+    .filter((f) => NET.test(read(`${sidecarDir}/${f}`)));
+  assert.deepEqual(netFiles, ['updates.mjs'], 'only updates.mjs may reach the network');
+  const updates = read(`${sidecarDir}/updates.mjs`);
+  const section = /### Updating\r?\n([\s\S]*?)\r?\n## /.exec(readme)?.[1] || '';
+  assert.match(updates, /LATEST_RELEASE_API = 'https:\/\/api\.github\.com\/repos\/[^']+\/releases\/latest'/);
+  // On by default; unchecking stores '0' and the pane stops asking the sidecar.
+  assert.match(appJs, /storageGet\(UPDATE_CHECK_KEY\) !== '0'/);
+  assert.ok(section.includes('on by default') && section.includes('Uncheck it'), 'README says the check is on by default');
+  assert.match(appJs, /if \(!updatesSupported \|\| !updateCheckOn\(\)\) return null;/);
+
+  const hours = Number(/CHECK_TTL_MS = (\d+) \* 3_600_000/.exec(updates)?.[1]);
+  const app = Number(/UPDATE_RECHECK_MS = (\d+) \* 3_600_000/.exec(appJs)?.[1]);
+  assert.equal(app, hours, 'pane re-check interval matches the sidecar cache');
+  assert.ok(section.includes(`every ${hours} hours`), 'README states the check interval');
+  assert.ok(section.includes('**Check for updates**') && read(`${sidecarDir}/index.html`).includes('>Check for updates<'));
+  assert.ok(updates.includes("['plugin', 'install', releaseInstallUrl(") && section.includes('re-runs `agy plugin install`'));
+  assert.ok(section.includes('`git pull`') && updates.includes('git pull'));
+  // Versions before the updater can't learn about it; the README tells them to reinstall once.
+  const firstUpdaterBelow = /\*\*On v(\d+\.\d+\.\d+) or earlier\?\*\* Those versions have no update check/.exec(section)?.[1];
+  assert.ok(firstUpdaterBelow, 'README has the one-time manual update note');
+  assert.ok(section.includes('running the install command above again'));
+  assert.ok(readme.includes(`plugin install ${/REPO_URL = '([^']+)'/.exec(updates)[1]}`), 'README install command matches REPO_URL');
+});
+
 test('category list in the README matches the UI', () => {
   const m = /across ((?:\*\*[^*]+\*\*[^*]*?)+)with linked/.exec(readme);
   assert.ok(m, 'category sentence not found in README');
@@ -175,7 +204,9 @@ test('the README Beta table matches the flags, UI labels, hook events and thresh
   const ui = [...html.matchAll(/data-flag="(\w+)">\s*<span class="beta-name">([^<]+)<\/span>/g)].map((m) => [m[1], m[2]]);
   assert.deepEqual(ui, rows.map((r) => [r.flag, r.label]));
   assert.match(html, new RegExp(`id="beta-meta"[^>]*>0/${BETA_FLAGS.length}<`));
-  assert.ok(html.includes('id="tabbtn-beta"'), 'Beta has its own tab');
+  assert.ok(/id="tabbtn-settings"[^>]*>Settings</.test(html), 'Settings has its own tab');
+  assert.ok(/<span class="sec-title">Beta<\/span><span id="beta-meta"/.test(html), 'Beta is a group under Settings');
+  assert.ok(section.includes('**Settings → Beta**'), 'README points to Settings → Beta');
 
   for (const r of rows) {
     const event = Object.entries(BETA_HOOK_FLAGS).find(([, flags]) => flags.includes(r.flag))?.[0];

@@ -3,3 +3,5 @@ node_modules/
 *.log
 *.vsix
 .claude/worktrees/
+.claude/launch.json
+.claude/preview-server.mjs

@@ -510,13 +510,13 @@ const SNAP = {
   cache: {},
 };
 
-test('Beta tab: one checkbox and tooltip per flag, loaded from and saved to the config', async () => {
+test('Settings → Beta: one checkbox and tooltip per flag, loaded from and saved to the config', async () => {
   const app = await bootApp({ snapshot: SNAP, beta: { compactionNudge: true, selfInspectionSkill: true } });
-  assert.ok(app.$('tab-beta').classList.contains('hidden'));
-  app.$('tabbtn-beta').dispatchEvent({ type: 'click' });
-  assert.ok(!app.$('tab-beta').classList.contains('hidden'));
+  assert.ok(app.$('tab-settings').classList.contains('hidden'));
+  app.$('tabbtn-settings').dispatchEvent({ type: 'click' });
+  assert.ok(!app.$('tab-settings').classList.contains('hidden'));
   assert.ok(app.$('tab-overview').classList.contains('hidden'));
-  assert.equal(app.$('tabbtn-beta').getAttribute('aria-selected'), 'true');
+  assert.equal(app.$('tabbtn-settings').getAttribute('aria-selected'), 'true');
   const section = app.$('sec-beta');
   const boxes = section.querySelectorAll('.beta-check');
   assert.deepEqual(boxes.map((b) => b.dataset.flag), BETA_FLAGS);
@@ -542,7 +542,7 @@ test('Beta tab: one checkbox and tooltip per flag, loaded from and saved to the 
   assert.equal(guard.disabled, false);
 });
 
-test('Beta tab reverts a checkbox and says so when saving fails', async () => {
+test('Settings → Beta reverts a checkbox and says so when saving fails', async () => {
   const app = await bootApp({ snapshot: SNAP, betaFails: true });
   assert.match(app.$('beta-status').textContent, /unavailable/);
   assert.ok(app.$('beta-status').classList.contains('is-failed'));

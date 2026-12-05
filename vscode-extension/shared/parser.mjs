@@ -2101,7 +2101,7 @@ export function parseAgyUsageOutput(text, nowMs = Date.now()) {
   return Object.keys(groups).length ? { fetchedAtMs: nowMs, groups } : null;
 }
 
-function findAgyBinary({ env = process.env, home = homedir(), platform = process.platform } = {}) {
+export function findAgyBinary({ env = process.env, home = homedir(), platform = process.platform } = {}) {
   if (env.AGY_BIN) return env.AGY_BIN;
   const exe = platform === 'win32' ? 'agy.exe' : 'agy';
   const candidates = [

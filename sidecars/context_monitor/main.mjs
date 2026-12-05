@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import * as initialParser from './parser.mjs';
+import { checkForUpdate, runUpdate } from './updates.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const parserPath = join(__dirname, 'parser.mjs');
@@ -73,5 +74,9 @@ app.api(
 // Opt-in Beta features: the same file the plugin's hooks and the VS Code extension read.
 app.api('/api/beta-config', () => parserMod.loadBetaConfig(), 'GET');
 app.api('/api/beta-config', (data) => parserMod.saveBetaConfig(data), 'POST');
+
+// Update check (on by default; the pane stops calling it once "Check for updates" is off).
+app.api('/api/update-status', (data) => checkForUpdate({ force: data?.force === '1' || data?.force === true, local: data?.local === '1' || data?.local === true }), 'GET');
+app.api('/api/update', (data) => runUpdate({ requested: typeof data?.expected === 'string' ? data.expected : undefined }), 'POST');
 
 app.run();

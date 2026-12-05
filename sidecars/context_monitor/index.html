@@ -15,9 +15,18 @@
       <span id="model-name" class="model-name"></span>
     </header>
 
+    <div id="update-banner" class="update-banner hidden" role="status" aria-live="polite">
+      <span id="update-banner-text" class="update-banner-text"></span>
+      <button type="button" id="update-btn" class="update-btn">Update</button>
+      <button type="button" id="update-dismiss" class="update-dismiss" aria-label="Dismiss" title="Hide until the next release">
+        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 2l6 6M8 2l-6 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+
     <div id="empty-state" class="empty-state">
       <div class="empty-title">Waiting for session data…</div>
       <div class="empty-sub">Context usage appears after the first model turn.</div>
+      <button type="button" id="empty-settings" class="empty-settings">Settings</button>
     </div>
 
     <div id="content" class="content hidden">
@@ -25,7 +34,7 @@
         <button type="button" role="tab" id="tabbtn-overview" data-tab="overview" aria-controls="tab-overview" aria-selected="true" class="tab active">Overview</button>
         <button type="button" role="tab" id="tabbtn-history" data-tab="history" aria-controls="tab-history" aria-selected="false" class="tab">History <span id="tab-turn-badge" class="tab-badge num">0</span></button>
         <button type="button" role="tab" id="tabbtn-cache" data-tab="cache" aria-controls="tab-cache" aria-selected="false" class="tab">Cache</button>
-        <button type="button" role="tab" id="tabbtn-beta" data-tab="beta" aria-controls="tab-beta" aria-selected="false" class="tab">Beta <span id="beta-meta" class="tab-badge num">0/6</span></button>
+        <button type="button" role="tab" id="tabbtn-settings" data-tab="settings" aria-controls="tab-settings" aria-selected="false" class="tab">Settings</button>
       </nav>
 
       <div id="tab-overview" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-overview">
@@ -356,8 +365,26 @@
         </section>
       </div>
 
-      <div id="tab-beta" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabbtn-beta">
-        <section id="sec-beta" class="beta-panel" data-section="beta">
+      <div id="tab-settings" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabbtn-settings">
+        <section id="sec-updates" class="settings-group beta-panel hidden" data-section="updates">
+          <div class="settings-head"><span class="sec-title">Updates</span></div>
+          <ul class="beta-list">
+            <li class="beta-row">
+              <label class="beta-label">
+                <input type="checkbox" id="update-check" class="update-check" aria-describedby="update-check-tip">
+                <span class="beta-name">Check for updates</span>
+              </label>
+              <span class="beta-info" aria-hidden="true">
+                <svg width="13" height="13" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 7.2v4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".9" fill="currentColor"/></svg>
+                <span id="update-check-tip" class="beta-tip" role="tooltip">Asks GitHub for the latest release every 6 hours and offers a one-click update. This is the only network request the plugin makes; uncheck it to stop it.</span>
+              </span>
+            </li>
+          </ul>
+          <div id="update-status" class="sub-note" role="status" aria-live="polite"></div>
+          <div class="update-actions"><button type="button" id="update-settings-btn" class="update-btn" hidden>Update</button></div>
+        </section>
+        <section id="sec-beta" class="settings-group beta-panel" data-section="beta">
+          <div class="settings-head"><span class="sec-title">Beta</span><span id="beta-meta" class="sec-meta num">0/6</span></div>
           <ul class="beta-list">
             <li class="beta-row">
               <label class="beta-label">
