@@ -3,7 +3,7 @@
   "displayName": "Antigravity Context Intelligence",
   "description": "Live context window breakdown, prompt cache survival & TTLs, compaction timing, cost, subagents, and agent telemetry for Google Antigravity — zero extra LLM tokens by default.",
   "publisher": "souhhcong",
-  "version": "1.3.3",
+  "version": "1.4.0",
   "license": "MIT",
   "icon": "media/icon.png",
   "galleryBanner": {
