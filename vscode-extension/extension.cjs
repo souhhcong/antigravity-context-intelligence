@@ -298,7 +298,7 @@ function buildStatusBarView(
     text += ` · ${CACHE_ICONS[warmth.state]} ${warmth.short}`;
   }
 
-  const lines = [`**Antigravity Context & Cache Monitor**${pinned ? ' *(pinned)*' : ''}`];
+  const lines = [`**Antigravity Context Intelligence**${pinned ? ' *(pinned)*' : ''}`];
   if (title) lines.push(`Session: \`${title.replace(/`/g, '')}\``);
   if (snap.modelName) lines.push(`Model: ${snap.modelName}`);
   let ctxLine = `Context: **${fmtTok(ctx)} / ${fmtLimit(limit)}** (${pct}%)`;
@@ -343,7 +343,7 @@ function buildStatusBarView(
     }
     lines.push(dropLine);
   }
-  lines.push('*Click to open Context Monitor*');
+  lines.push('*Click to open Context Intelligence*');
   return { text, tooltip: lines.join('\n\n'), warning };
 }
 
@@ -566,7 +566,7 @@ function activate(context) {
   const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = 'antigravityContextMonitor.open';
   statusBarItem.text = '$(pulse) Context';
-  statusBarItem.tooltip = 'Open Antigravity Context & Cache Monitor';
+  statusBarItem.tooltip = 'Open Antigravity Context Intelligence';
   context.subscriptions.push(statusBarItem);
 
   function getConfig() {
@@ -817,7 +817,7 @@ function activate(context) {
         })),
       ];
       const picked = await vscode.window.showQuickPick(items, {
-        placeHolder: 'Select an Antigravity conversation to monitor',
+        placeHolder: 'Select an Antigravity conversation to inspect',
         matchOnDescription: true,
         matchOnDetail: true,
       });

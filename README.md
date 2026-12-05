@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="assets/logo.svg" alt="Antigravity Context Monitor logo" width="76" height="76" />
+<img src="assets/logo.svg" alt="Antigravity Context Intelligence logo" width="76" height="76" />
 
-# Antigravity Context Monitor
+# Antigravity Context Intelligence
 
-**Live session context window telemetry for Google Antigravity — in your side pane, using 0 extra LLM tokens.**
+**Live context window telemetry, cache forensics, compaction economics, and opt-in agent guardrails for Google Antigravity — 0 extra LLM tokens for default telemetry.**
 
-[![Tests](https://github.com/souhhcong/antigravity-context-monitor/actions/workflows/test.yml/badge.svg)](https://github.com/souhhcong/antigravity-context-monitor/actions/workflows/test.yml)
+[![Tests](https://github.com/souhhcong/antigravity-context-intelligence/actions/workflows/test.yml/badge.svg)](https://github.com/souhhcong/antigravity-context-intelligence/actions/workflows/test.yml)
 [![VS Code Marketplace](https://vsmarketplacebadges.dev/version-short/souhhcong.antigravity-context-monitor.svg?label=VS%20Code%20Marketplace&colorB=4c8bf5)](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor)
 [![VS Code Installs](https://vsmarketplacebadges.dev/installs-short/souhhcong.antigravity-context-monitor.svg?colorB=22c55e)](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor)
 [![Open VSX Version](https://img.shields.io/open-vsx/v/souhhcong/antigravity-context-monitor?label=Open%20VSX&color=4c8bf5)](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)
@@ -17,9 +17,9 @@
 
 <br />
 
-<img src="assets/preview.png" alt="Context Monitor Overview tab" width="270" />
-<img src="assets/preview-history.png" alt="Context Monitor History tab" width="270" />
-<img src="assets/preview-cache.png" alt="Context Monitor Cache tab" width="270" />
+<img src="assets/preview.png" alt="Context Intelligence Overview tab" width="270" />
+<img src="assets/preview-history.png" alt="Context Intelligence History tab" width="270" />
+<img src="assets/preview-cache.png" alt="Context Intelligence Cache tab" width="270" />
 
 </div>
 
@@ -44,7 +44,7 @@
 ## Install
 
 ```bash
-agy plugin install https://github.com/souhhcong/antigravity-context-monitor
+agy plugin install https://github.com/souhhcong/antigravity-context-intelligence
 ```
 
 Then open the **+** menu in Antigravity's right-hand pane and select **Context**.
@@ -57,13 +57,13 @@ Then open the **+** menu in Antigravity's right-hand pane and select **Context**
 
 ### Antigravity IDE / VS Code
 
-The IDE doesn't host aux-pane sidecars, so a companion extension in [`vscode-extension/`](vscode-extension/README.md) reuses the same parser and UI, with a Status Bar indicator and session switcher. Install **Antigravity Context & Cache Monitor** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor) or [Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor):
+The IDE doesn't host aux-pane sidecars, so a companion extension in [`vscode-extension/`](vscode-extension/README.md) reuses the same parser and UI, with a Status Bar indicator and session switcher. Install **Antigravity Context Intelligence** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor) or [Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor):
 
 ```bash
 antigravity-ide --install-extension souhhcong.antigravity-context-monitor
 ```
 
-The IDE updates the extension from the Marketplace or Open VSX on its own, so the extension's pane has no update check. Each `.vsix` is also attached to the [latest release](https://github.com/souhhcong/antigravity-context-monitor/releases/latest), or build one with `node vscode-extension/scripts/package-vsix.mjs`; a `.vsix` installed from a file doesn't update itself.
+The IDE updates the extension from the Marketplace or Open VSX on its own, so the extension's pane has no update check. Each `.vsix` is also attached to the [latest release](https://github.com/souhhcong/antigravity-context-intelligence/releases/latest), or build one with `node vscode-extension/scripts/package-vsix.mjs`; a `.vsix` installed from a file doesn't update itself.
 
 ## How It Works
 

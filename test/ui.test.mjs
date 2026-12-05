@@ -842,7 +842,7 @@ test('exported cards are standalone SVGs with literal theme colours', async () =
     assertWellFormedSvg(cache, `${theme} cache`);
     for (const svg of [history, cache]) {
       assert.ok(svg.includes(`fill="${CARD_PALETTES[theme].bg}"`), `${theme} background`);
-      assert.ok(svg.includes('Antigravity Context Monitor'));
+      assert.ok(svg.includes('Antigravity Context Intelligence'));
     }
 
     assert.ok(history.includes('Gemini 4 Hydrogen · Turn history'));

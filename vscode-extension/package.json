@@ -1,9 +1,9 @@
 {
   "name": "antigravity-context-monitor",
-  "displayName": "Antigravity Context & Cache Monitor",
-  "description": "Live session context window breakdown, prompt cache hit rate & TTLs, and turn history for Google Antigravity — zero extra LLM tokens.",
+  "displayName": "Antigravity Context Intelligence",
+  "description": "Live context window breakdown, prompt cache survival & TTLs, compaction timing, cost, subagents, and agent telemetry for Google Antigravity — zero extra LLM tokens by default.",
   "publisher": "souhhcong",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "license": "MIT",
   "icon": "media/icon.png",
   "galleryBanner": {
@@ -12,12 +12,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/souhhcong/antigravity-context-monitor.git"
+    "url": "https://github.com/souhhcong/antigravity-context-intelligence.git"
   },
   "bugs": {
-    "url": "https://github.com/souhhcong/antigravity-context-monitor/issues"
+    "url": "https://github.com/souhhcong/antigravity-context-intelligence/issues"
   },
-  "homepage": "https://github.com/souhhcong/antigravity-context-monitor",
+  "homepage": "https://github.com/souhhcong/antigravity-context-intelligence",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -42,7 +42,7 @@
       "activitybar": [
         {
           "id": "antigravity-context-monitor",
-          "title": "Context Monitor",
+          "title": "Context Intelligence",
           "icon": "media/activity-icon.svg"
         }
       ]
@@ -59,7 +59,7 @@
     "commands": [
       {
         "command": "antigravityContextMonitor.open",
-        "title": "Antigravity Context & Cache Monitor: Open"
+        "title": "Antigravity Context Intelligence: Open"
       },
       {
         "command": "antigravityContextMonitor.selectSession",
@@ -68,7 +68,7 @@
       },
       {
         "command": "antigravityContextMonitor.refresh",
-        "title": "Refresh Context Monitor",
+        "title": "Refresh Context Intelligence",
         "icon": "$(refresh)"
       }
     ],
@@ -87,7 +87,7 @@
       ]
     },
     "configuration": {
-      "title": "Antigravity Context & Cache Monitor",
+      "title": "Antigravity Context Intelligence",
       "properties": {
         "antigravityContextMonitor.showStatusBar": {
           "type": "boolean",

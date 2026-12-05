@@ -145,14 +145,14 @@ test('status bar tooltip: learned TTL, live warmth and recent cache drops', () =
   assert.equal(
     tip,
     [
-      '**Antigravity Context & Cache Monitor** *(pinned)*',
+      '**Antigravity Context Intelligence** *(pinned)*',
       'Session: `Port it to Windows`',
       'Model: Gemini 4 Hydrogen',
       'Context: **240.0K / 1M** (24%)',
       'Cache: **92%** · Turns: **12**',
       'Cache TTL: ~5m learned (9 gaps) · warm · ~3:20 left',
       'Cache drops: **2×** · 180.0K re-prefilled · last: turn 7, TTL expired after 7m',
-      '*Click to open Context Monitor*',
+      '*Click to open Context Intelligence*',
     ].join('\n\n'),
   );
 

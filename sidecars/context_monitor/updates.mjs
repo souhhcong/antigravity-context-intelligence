@@ -12,8 +12,8 @@ import { fileURLToPath } from 'node:url';
 import { findAgyBinary } from './parser.mjs';
 
 export const PLUGIN_NAME = 'context-monitor';
-export const REPO_URL = 'https://github.com/souhhcong/antigravity-context-monitor';
-export const LATEST_RELEASE_API = 'https://api.github.com/repos/souhhcong/antigravity-context-monitor/releases/latest';
+export const REPO_URL = 'https://github.com/souhhcong/antigravity-context-intelligence';
+export const LATEST_RELEASE_API = 'https://api.github.com/repos/souhhcong/antigravity-context-intelligence/releases/latest';
 export const CHECK_TTL_MS = 6 * 3_600_000;
 const ERROR_BACKOFF_MS = 15 * 60_000;
 const FORCE_MIN_MS = 30_000;

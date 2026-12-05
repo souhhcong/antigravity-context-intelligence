@@ -1,6 +1,6 @@
-# Antigravity Context & Cache Monitor
+# Antigravity Context Intelligence
 
-Live session context window breakdown, prompt cache survival & adaptive learned TTLs, and turn history for **Google Antigravity** inside VS Code — using **0 extra LLM tokens** and **zero npm dependencies**.
+Live session context window breakdown, prompt cache survival & adaptive learned TTLs, compaction timing, cost, subagents, and opt-in agent telemetry for **Google Antigravity** inside VS Code — using **0 extra LLM tokens** by default and **zero npm dependencies**.
 
 [![VS Code Marketplace](https://vsmarketplacebadges.dev/version-short/souhhcong.antigravity-context-monitor.svg?label=VS%20Code%20Marketplace&colorB=4c8bf5)](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor)
 [![VS Code Installs](https://vsmarketplacebadges.dev/installs-short/souhhcong.antigravity-context-monitor.svg?colorB=22c55e)](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor)
@@ -8,15 +8,15 @@ Live session context window breakdown, prompt cache survival & adaptive learned 
 [![Open VSX Downloads](https://img.shields.io/open-vsx/dt/souhhcong/antigravity-context-monitor?color=22c55e)](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/souhhcong/antigravity-context-monitor/main/assets/preview.png" alt="Overview tab: context usage bar, category breakdown, and per-model cache status" width="260" />
-  <img src="https://raw.githubusercontent.com/souhhcong/antigravity-context-monitor/main/assets/preview-history.png" alt="History tab: per-model turn history chart and top context hogs" width="260" />
-  <img src="https://raw.githubusercontent.com/souhhcong/antigravity-context-monitor/main/assets/preview-cache.png" alt="Cache tab: empirical cache survival chart and learned TTL" width="260" />
+  <img src="https://raw.githubusercontent.com/souhhcong/antigravity-context-intelligence/main/assets/preview.png" alt="Overview tab: context usage bar, category breakdown, and per-model cache status" width="260" />
+  <img src="https://raw.githubusercontent.com/souhhcong/antigravity-context-intelligence/main/assets/preview-history.png" alt="History tab: per-model turn history chart and top context hogs" width="260" />
+  <img src="https://raw.githubusercontent.com/souhhcong/antigravity-context-intelligence/main/assets/preview-cache.png" alt="Cache tab: empirical cache survival chart and learned TTL" width="260" />
 </p>
 
 ## Features
 
-- **Activity Bar / Secondary Side Bar View** — Click the **Context Monitor** icon in the Activity Bar (or drag the view into your right Secondary Side Bar next to Antigravity).
-- **Status Bar Indicator** — Shows live usage (`46% · 235.6K/512K`) in the bottom status bar; click to jump directly to the monitor.
+- **Activity Bar / Secondary Side Bar View** — Click the **Context Intelligence** icon in the Activity Bar (or drag the view into your right Secondary Side Bar next to Antigravity).
+- **Status Bar Indicator** — Shows live usage (`46% · 235.6K/512K`) in the bottom status bar; click to jump directly to the Context pane.
 - **Auto Session Tracking & Switcher** — Automatically follows the most recently active Antigravity conversation, or use the **Select Antigravity Session** (`$(list-selection)`) toolbar button to pin any conversation.
 - **Windows, macOS, Linux and WSL** — Reads sessions from `~/.gemini` (`%USERPROFILE%\.gemini` on Windows). When the extension runs inside WSL, it also finds the sessions Antigravity writes on the Windows side.
 - **Full Feature Parity** — Includes Overview / History / Cache tabs, 10-category breakdown, `Compact alert` threshold, **Adaptive Learned Cache TTL** & empirical **Cache survival** curve, **Cache-Bust Autopsy** with per-break causes, compaction ROI / re-read thrash, a learned **optimal compaction point** (`Auto` compact alert with its near-optimal band, also in the status bar tooltip), cost and cache savings, a subagent rollup, and per-model Turn history curves.
@@ -25,7 +25,7 @@ Live session context window breakdown, prompt cache survival & adaptive learned 
 
 ## Install
 
-**VS Code:** open the Extensions view and search for **Antigravity Context & Cache Monitor**, or [install from the Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor):
+**VS Code:** open the Extensions view and search for **Antigravity Context Intelligence**, or [install from the Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor):
 
 ```bash
 code --install-extension souhhcong.antigravity-context-monitor
@@ -37,7 +37,7 @@ code --install-extension souhhcong.antigravity-context-monitor
 antigravity-ide --install-extension souhhcong.antigravity-context-monitor
 ```
 
-**Offline:** each `.vsix` is also attached to the matching [GitHub release](https://github.com/souhhcong/antigravity-context-monitor/releases/latest); install it with `code --install-extension <file>.vsix`.
+**Offline:** each `.vsix` is also attached to the matching [GitHub release](https://github.com/souhhcong/antigravity-context-intelligence/releases/latest); install it with `code --install-extension <file>.vsix`.
 
 ## Install Locally from Source
 
