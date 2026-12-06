@@ -2492,6 +2492,9 @@ export function describeToolCall(tc) {
 // Far above any real context window, low enough that sums over a session stay finite.
 const MAX_STEP_TOKENS = 1e12;
 
+/** Context kept by a turn whose drop counts as a compaction (under 70% of before). */
+const COMPACTION_SHRINK = 0.7;
+
 /** A transcript token count as a finite, non-negative number (0 when absent or junk). */
 function tokenCount(v) {
   return Number.isFinite(v) ? Math.min(MAX_STEP_TOKENS, Math.max(0, v)) : 0;
@@ -3055,7 +3058,12 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       // A drop on a hand-off to another model only means compaction if that
       // model's own context shrank; otherwise it is just a smaller context.
       const prevOwnCtx = lastCtxByModel.get(normalizeModelKey(step.model || rawModel));
-      compacted = sameModel || (prevOwnCtx != null && ctx < prevOwnCtx * 0.7);
+      // On the same model a compaction rewrites the conversation: the context
+      // shrinks a lot, or it shrinks and the cached prefix is lost with it. A
+      // small drop served mostly from cache is the same conversation.
+      compacted = sameModel
+        ? ctx < prevCtx * COMPACTION_SHRINK || cacheRead < ctx * 0.5
+        : prevOwnCtx != null && ctx < prevOwnCtx * COMPACTION_SHRINK;
       if (compacted) compactBefore = sameModel || prevOwnCtx == null ? prevCtx : prevOwnCtx;
       buckets.systemPrompt = Math.min(buckets.systemPrompt, ctx);
       const rem = Math.max(0, ctx - buckets.systemPrompt);
