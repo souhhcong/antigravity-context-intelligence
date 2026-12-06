@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
 import {
+  benchUsageText,
   buildVerifierLaunch,
   evaluateVerify,
   extractCompactionStatuses,
@@ -157,6 +158,10 @@ test('parseBenchArgs parses score and run flags and protects defaults', () => {
   assert.throws(() => parseBenchArgs(['run', '--beta', 'all', '--ablate', 'core']), /Cannot combine --beta with --ablate/);
   assert.throws(() => parseBenchArgs(['run', '--ablate', 'none;bogus']), /Unknown --beta flag "bogus"/);
   assert.throws(() => parseAblationSpec('none;none'), /Duplicate ablation arm/);
+
+  assert.equal(parseBenchArgs(['run', '--allow-unsafe-shell-verifier']).allowUnsafeShellVerifier, true);
+  assert.match(benchUsageText(), /--allow-unsafe-host-verifier/);
+  assert.match(benchUsageText(), /--allow-unsafe-shell-verifier/);
 });
 
 test('inspectSkillUsage and scoreTranscript measure skill activation, waste, and net cost', () => {
@@ -340,11 +345,18 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
       { workDir: tempDir, finalResponse: 'hello world' },
     );
     assert.equal(cmdBlocked.passed, false);
-    assert.match(cmdBlocked.checks[0].detail, /allow-unsafe-host-verifier/i);
+    assert.match(cmdBlocked.checks[0].detail, /allow-unsafe-shell-verifier/i);
+
+    const cmdStillBlocked = evaluateVerify(
+      `node -e "const fs=require('fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
+      { workDir: tempDir, finalResponse: 'hello world', allowHostFallback: true },
+    );
+    assert.equal(cmdStillBlocked.passed, false);
+    assert.match(cmdStillBlocked.checks[0].detail, /allow-unsafe-shell-verifier/i);
 
     const cmdRes = evaluateVerify(
       `node -e "const fs=require('fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
-      { workDir: tempDir, finalResponse: 'hello world', allowHostFallback: true },
+      { workDir: tempDir, finalResponse: 'hello world', allowShellCommand: true },
     );
     assert.equal(cmdRes.passed, true);
 
@@ -611,14 +623,65 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
       nodePath: '/opt/node/bin/node',
       nodeRealPath: '/opt/node/bin/node',
       bwrapPath: '/usr/bin/bwrap',
-      hostExists: (p) => ['/usr', '/lib', '/lib64', '/bin', '/opt/node'].includes(p),
+      hostExists: (p) => ['/usr', '/lib', '/lib64', '/bin', '/opt/node', '/opt/node/bin/node', '/opt/node/lib'].includes(p),
     });
     assert.equal(bwrapLaunch.command, '/usr/bin/bwrap');
     assert.ok(bwrapLaunch.args.includes('--unshare-all'));
     const joinedBwrap = bwrapLaunch.args.join(' ');
     assert.equal(joinedBwrap.includes('--ro-bind / /'), false, 'must not ro-bind full host root /');
     assert.equal(joinedBwrap.includes('--ro-bind /usr /usr'), true);
-    assert.equal(joinedBwrap.includes('--ro-bind /opt/node /opt/node'), true);
+    assert.equal(joinedBwrap.includes('--ro-bind /opt/node/bin/node /opt/node/bin/node'), true);
+    assert.equal(joinedBwrap.includes('--ro-bind /opt/node/lib /opt/node/lib'), true);
+    assert.equal(joinedBwrap.includes('--ro-bind /opt/node /opt/node'), false);
+    assert.equal(joinedBwrap.includes('--ro-bind /opt/node/bin /opt/node/bin'), false);
+
+    // Standalone Node in user ~/bin must not grant home directory or ~/bin or ~/lib
+    const linuxUserBinLaunch = buildVerifierLaunch(['-e', '1'], {
+      cwd: tempDir,
+      platform: 'linux',
+      osSandbox: 'bwrap',
+      nodePath: '/home/alice/bin/node',
+      nodeRealPath: '/home/alice/bin/node',
+      bwrapPath: '/usr/bin/bwrap',
+      hostHome: '/home/alice',
+      hostExists: (p) =>
+        ['/usr', '/lib', '/lib64', '/bin', '/home/alice', '/home/alice/bin', '/home/alice/lib', '/home/alice/bin/node'].includes(p),
+    });
+    const joinedUserBwrap = linuxUserBinLaunch.args.join(' ');
+    assert.equal(joinedUserBwrap.includes('--ro-bind /home/alice/bin/node /home/alice/bin/node'), true);
+    assert.equal(joinedUserBwrap.includes('--ro-bind /home/alice /home/alice'), false);
+    assert.equal(joinedUserBwrap.includes('--ro-bind /home/alice/bin /home/alice/bin'), false);
+    assert.equal(joinedUserBwrap.includes('--ro-bind /home/alice/lib /home/alice/lib'), false);
+
+    // Standalone Node directly under /opt/node must not bind / or /opt
+    const linuxRootBinLaunch = buildVerifierLaunch(['-e', '1'], {
+      cwd: tempDir,
+      platform: 'linux',
+      osSandbox: 'bwrap',
+      nodePath: '/opt/node',
+      nodeRealPath: '/opt/node',
+      bwrapPath: '/usr/bin/bwrap',
+      hostExists: (p) => ['/usr', '/lib', '/bin', '/opt', '/opt/node'].includes(p),
+    });
+    const joinedRootBwrap = linuxRootBinLaunch.args.join(' ');
+    assert.equal(joinedRootBwrap.includes('--ro-bind /opt/node /opt/node'), true);
+    assert.equal(joinedRootBwrap.includes('--ro-bind / /'), false);
+    assert.equal(joinedRootBwrap.includes('--ro-bind /opt /opt'), false);
+
+    // Standalone macOS Node in ~/bin grants only literal executable, not home or ~/bin or ~/lib
+    const darwinUserBinLaunch = buildVerifierLaunch(['-e', '1'], {
+      cwd: tempDir,
+      platform: 'darwin',
+      osSandbox: 'sandbox-exec',
+      nodePath: '/Users/alice/bin/node',
+      nodeRealPath: '/Users/alice/bin/node',
+      hostHome: '/Users/alice',
+      hostExists: (p) => ['/Users/alice', '/Users/alice/bin', '/Users/alice/lib', '/Users/alice/bin/node'].includes(p),
+    });
+    assert.equal(darwinUserBinLaunch.args[1].includes('(literal "/Users/alice/bin/node")'), true);
+    assert.equal(darwinUserBinLaunch.args[1].includes('(subpath "/Users/alice")'), false);
+    assert.equal(darwinUserBinLaunch.args[1].includes('(subpath "/Users/alice/bin")'), false);
+    assert.equal(darwinUserBinLaunch.args[1].includes('(subpath "/Users/alice/lib")'), false);
 
     const rejectedUnshareLaunch = buildVerifierLaunch(['-e', '1'], { cwd: tempDir, platform: 'linux', osSandbox: 'unshare' });
     assert.equal(rejectedUnshareLaunch.osSandbox, 'none');
@@ -1122,7 +1185,7 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
       workRepo,
       '--max-usd',
       '0.10',
-      '--allow-unsafe-host-verifier',
+      '--allow-unsafe-shell-verifier',
     ]);
     const res = runBenchmark(opts);
     assert.equal(res.stoppedByBudget, true);
@@ -1279,7 +1342,7 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
         { id: 'p2', tier: 'A', suites: ['smoke'], turns: ['two'], verify: null },
       ]),
     );
-    const plain = runBenchmark(runArgs(['--scenarios', twoScenarioPath, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-host-verifier']));
+    const plain = runBenchmark(runArgs(['--scenarios', twoScenarioPath, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-shell-verifier']));
     assert.equal(plain.counts.controlErrors + plain.counts.treatmentErrors, 0, JSON.stringify(plain.controlRuns));
     assert.deepEqual(plain.controlRuns.map((r) => r.pluginLoaded), [false, false]);
     assert.deepEqual(plain.treatmentRuns.map((r) => r.pluginLoaded), [true, true]);
@@ -1333,7 +1396,7 @@ process.stdout.write(JSON.stringify({ conversationId: convId, response: answer }
         },
       ]),
     );
-    // Legacy shell verify.command refuses to run before invoking agy unless --allow-unsafe-host-verifier is set
+    // Legacy shell verify.command refuses to run before invoking agy unless --allow-unsafe-shell-verifier is set (even with --allow-unsafe-host-verifier)
     const shellScenarioPath = join(tempDir, 'shell-scenario.json');
     writeFileSync(
       shellScenarioPath,
@@ -1344,11 +1407,11 @@ process.stdout.write(JSON.stringify({ conversationId: convId, response: answer }
         runBenchmark({
           ...parseBenchArgs([
             'run', '--suite', 'smoke', '--scenarios', shellScenarioPath, '--agy-bin', editMockAgy,
-            '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5',
+            '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-host-verifier',
           ]),
           osSandbox: 'sandbox-exec',
         }),
-      /Legacy shell verify\.command runs outside the verifier sandbox/i,
+      /Legacy shell verify\.command runs in an unrestricted host shell/i,
     );
 
     // Missing full OS sandbox fails closed before invoking agy when running edits/code verifiers (Follow-up #1)

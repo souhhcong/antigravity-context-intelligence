@@ -106,6 +106,7 @@ export function parseBenchArgs(argv = []) {
           dryRun: false,
           failOnRegression: false,
           allowUnsafeHostVerifier: false,
+          allowUnsafeShellVerifier: false,
           json: false,
           out: '',
           // Beta flags the treatment arm turns on (via AGY_CTX_BETA_CONFIG); control keeps all off.
@@ -178,6 +179,8 @@ export function parseBenchArgs(argv = []) {
       opts.failOnRegression = true;
     } else if (command === 'run' && flag === '--allow-unsafe-host-verifier') {
       opts.allowUnsafeHostVerifier = true;
+    } else if (command === 'run' && flag === '--allow-unsafe-shell-verifier') {
+      opts.allowUnsafeShellVerifier = true;
     } else if (command === 'run' && flag === '--beta') {
       opts.beta = parseBetaFlagSpec(takeValue());
       betaExplicit = true;
@@ -228,7 +231,8 @@ export function benchUsageText() {
     '  --ablate <preset|arms>     Run control + multiple treatment arms: core|flags|hooks or semicolon-separated specs',
     '  --dry-run                  Print planned runs without executing agy',
     '  --fail-on-regression       Exit with code 2 when verdict is not parity/improved or budget stops early',
-    '  --allow-unsafe-host-verifier Allow host Node --permission fallback when sandbox-exec/bwrap is unavailable',
+    '  --allow-unsafe-host-verifier  Allow host Node --permission fallback when sandbox-exec/bwrap is unavailable',
+    '  --allow-unsafe-shell-verifier Allow legacy verify.command to run in an unrestricted host shell',
     '  --out <file>               Write full JSON results to file',
     '  --json                     Emit JSON to stdout',
   ].join('\n');
@@ -526,8 +530,52 @@ const LINUX_RUNTIME_RO_PATHS = [
   '/etc/ld.so.conf.d',
   '/etc/localtime',
 ];
+const BROAD_RUNTIME_PREFIXES = new Set([
+  '/',
+  '/bin',
+  '/sbin',
+  '/usr',
+  '/usr/local',
+  '/opt',
+  '/var',
+  '/tmp',
+  '/private',
+  '/private/tmp',
+  '/private/var',
+  '/etc',
+  '/home',
+  '/Users',
+  '/root',
+  '/srv',
+  '/mnt',
+  '/media',
+  '/run',
+  '/proc',
+  '/dev',
+  '/sys',
+]);
 let cachedBwrapPath;
 let cachedOsSandbox = null;
+
+function isBroadRuntimePrefix(prefix, hostHome = '') {
+  const p = String(prefix || '').replace(/\/+$/, '') || '/';
+  if (!posix.isAbsolute(p)) return true;
+  if (BROAD_RUNTIME_PREFIXES.has(p)) return true;
+  if (/^\/(?:(?:home|Users)\/[^/]+|root)(?:\/\.local)?$/i.test(p)) return true;
+  const home = String(hostHome || '').replace(/\/+$/, '');
+  if (home && posix.isAbsolute(home)) {
+    if (p === home || p === `${home}/.local` || home.startsWith(`${p}/`)) return true;
+  }
+  return false;
+}
+
+function inferSafeNodeLibDir(nodeReal, { hostHome = '', hostExists = existsSync } = {}) {
+  if (!posix.isAbsolute(nodeReal) || posix.basename(posix.dirname(nodeReal)) !== 'bin') return '';
+  const prefix = posix.dirname(posix.dirname(nodeReal));
+  if (isBroadRuntimePrefix(prefix, hostHome)) return '';
+  const libDir = posix.join(prefix, 'lib');
+  return hostExists(libDir) ? libDir : '';
+}
 
 /** Resolve a trusted absolute Bubblewrap binary path independently of verifier PATH. */
 export function resolveBwrapPath({ hostPath = process.env.PATH, exists = existsSync } = {}) {
@@ -549,13 +597,13 @@ function getHostBwrapPath() {
   return cachedBwrapPath;
 }
 
-function linuxRuntimeBindArgs({ nodePrefix = '', nodeBinDir = '', hostExists = existsSync } = {}) {
+function linuxRuntimeBindArgs({ nodeReal = '', nodeLibDir = '', hostExists = existsSync } = {}) {
   const bindArgs = ['--unshare-all', '--die-with-parent', '--new-session'];
   const covered = (p) => p === '/usr' || p.startsWith('/usr/') || p === '/bin' || p.startsWith('/bin/');
   for (const p of LINUX_RUNTIME_RO_PATHS) {
     if (hostExists(p)) bindArgs.push('--ro-bind', p, p);
   }
-  for (const extra of [...new Set([nodePrefix, nodeBinDir])].filter(Boolean)) {
+  for (const extra of [...new Set([nodeReal, nodeLibDir])].filter(Boolean)) {
     if (!covered(extra) && hostExists(extra)) {
       bindArgs.push('--ro-bind', extra, extra);
     }
@@ -607,6 +655,7 @@ export function buildVerifierLaunch(
     nodePath = process.execPath,
     nodeRealPath = '',
     bwrapPath = '',
+    hostHome = process.env.HOME || '',
     hostExists = existsSync,
   } = {},
 ) {
@@ -624,9 +673,7 @@ export function buildVerifierLaunch(
       nodeReal = nodePath;
     }
   }
-  const dirFn = platform === 'darwin' || platform === 'linux' ? posix.dirname : dirname;
-  const nodePrefix = dirFn(dirFn(nodeReal));
-  const nodeBinDir = dirFn(nodePath);
+  const nodeLibDir = platform === 'darwin' || platform === 'linux' ? inferSafeNodeLibDir(nodeReal, { hostHome, hostExists }) : '';
 
   if (platform === 'darwin' && osSandbox === 'sandbox-exec') {
     const brewRoot = nodeReal.startsWith('/opt/homebrew/')
@@ -635,12 +682,13 @@ export function buildVerifierLaunch(
         ? '/usr/local'
         : '';
     const brewSubpaths = brewRoot ? [posix.join(brewRoot, 'opt'), posix.join(brewRoot, 'lib'), posix.join(brewRoot, 'Cellar')] : [];
+    const extraNodeLib =
+      nodeLibDir && !brewSubpaths.some((bp) => nodeLibDir === bp || nodeLibDir.startsWith(`${bp}/`)) ? [nodeLibDir] : [];
     const allowReads = [
       ...new Set([
         readRoot,
-        nodePrefix,
-        nodeBinDir,
         ...brewSubpaths,
+        ...extraNodeLib,
         '/usr/lib',
         '/usr/share/zoneinfo',
         '/System/Library',
@@ -656,21 +704,21 @@ export function buildVerifierLaunch(
       .map((p) => `(literal ${JSON.stringify(p)})`)
       .join(' ');
     const profile =
-      `(version 1)(deny default)(allow process-exec ${execRules})(allow process-info* (target self))(allow signal (target self))(allow sysctl-read)(allow dynamic-code-generation)(allow file-read-metadata)(allow file-write* (literal "/dev/null"))(allow file-map-executable ${readSubpaths})(allow file-read* (literal "/") ${readSubpaths})`;
+      `(version 1)(deny default)(allow process-exec ${execRules})(allow process-info* (target self))(allow signal (target self))(allow sysctl-read)(allow dynamic-code-generation)(allow file-read-metadata)(allow file-write* (literal "/dev/null"))(allow file-map-executable ${execRules} ${readSubpaths})(allow file-read* (literal "/") ${execRules} ${readSubpaths})`;
     return { command: '/usr/bin/sandbox-exec', args: ['-p', profile, nodePath, ...nodeArgs], osSandbox: 'sandbox-exec' };
   }
 
   if (platform === 'linux' && osSandbox === 'bwrap') {
     const bwrapBin = bwrapPath || getHostBwrapPath() || TRUSTED_BWRAP_PATHS[0];
     const bindArgs = [
-      ...linuxRuntimeBindArgs({ nodePrefix, nodeBinDir, hostExists }),
+      ...linuxRuntimeBindArgs({ nodeReal, nodeLibDir, hostExists }),
       '--ro-bind',
       readRoot,
       readRoot,
       '--chdir',
       readRoot,
       '--',
-      nodePath,
+      nodeReal,
       ...nodeArgs,
     ];
     return { command: bwrapBin, args: bindArgs, osSandbox: 'bwrap' };
@@ -1237,6 +1285,7 @@ export function evaluateVerify(verify, ctx = {}) {
     modifiedFiles = null,
     osSandbox = undefined,
     allowHostFallback = false,
+    allowShellCommand = false,
   } = ctx;
   const sandboxOpts = {
     ...(osSandbox !== undefined ? { osSandbox } : {}),
@@ -1245,11 +1294,12 @@ export function evaluateVerify(verify, ctx = {}) {
   const checks = [];
 
   if (spec.command) {
-    if (!sandboxOpts.allowHostFallback) {
+    if (!allowShellCommand) {
       checks.push({
         name: 'command',
         passed: false,
-        detail: 'Legacy shell verify.command runs outside the verifier sandbox; pass --allow-unsafe-host-verifier (allowHostFallback: true) to opt in',
+        detail:
+          'Legacy shell verify.command runs in an unrestricted host shell outside the verifier sandbox; pass --allow-unsafe-shell-verifier (allowShellCommand: true) to opt in',
       });
     } else {
       let respDir = '';
@@ -2179,11 +2229,11 @@ export function runBenchmark(opts) {
   }
 
   const needsShellVerifier =
-    !opts.allowUnsafeHostVerifier &&
+    !opts.allowUnsafeShellVerifier &&
     scenarios.some((s) => typeof s.verify === 'string' || Boolean(s.verify?.command));
   if (needsShellVerifier) {
     throw new Error(
-      'Legacy shell verify.command runs outside the verifier sandbox; pass --allow-unsafe-host-verifier to opt in',
+      'Legacy shell verify.command runs in an unrestricted host shell outside the verifier sandbox; pass --allow-unsafe-shell-verifier to opt in',
     );
   }
 
@@ -2309,6 +2359,7 @@ export function runBenchmark(opts) {
                   steps,
                   modifiedFiles,
                   allowHostFallback: Boolean(opts.allowUnsafeHostVerifier),
+                  allowShellCommand: Boolean(opts.allowUnsafeShellVerifier),
                   ...(opts.osSandbox ? { osSandbox: opts.osSandbox } : {}),
                 });
               }
