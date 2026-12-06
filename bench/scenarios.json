@@ -3,32 +3,251 @@
     "id": "tier-a-quick-lookup",
     "tier": "A",
     "suites": ["smoke", "full"],
-    "description": "Short 1-turn codebase lookup testing zero false-positive skill activation.",
+    "allowEdits": false,
+    "description": "Short 1-turn codebase lookup with deterministic factual verification and zero false-positive skill activation.",
     "turns": [
-      "In one short paragraph, explain what clampCompactionPlan in sidecars/context_monitor/parser.mjs does and what 85% cap it enforces."
+      "In one short paragraph, explain what clampCompactionPlan in sidecars/context_monitor/parser.mjs does, name the constant that defines the 85% cap, and explain how lo is updated when plan.lo >= cap (both when floor < cap and when floor >= cap or cost is non-finite)."
     ],
-    "verify": null
+    "verify": {
+      "responsePatterns": [
+        "clampCompactionPlan",
+        "MAX_TARGET_SHARE",
+        "(?:85%|0\\.85)",
+        {
+          "label": "floor<cap->binarySearch",
+          "pattern": "(?:(?:floor\\s*(?:<\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:below|under|less\\s+than|lower\\s+than)\\s+(?:the\\s+)?cap)|\\botherwise\\b|\\bbetween\\s+(?:the\\s+)?floor\\s+and\\s+(?:the\\s+)?cap)[^.;\\n]{0,100}(?:binary[- ]?search(?:es|ed|ing)?|bisect(?:s|ed|ing)?|recomput|recalculat|search(?:es|ing)?)|(?:binary[- ]?search(?:es|ed|ing)?|bisect(?:s|ed|ing)?|recomput|recalculat|search(?:es|ing)?)[^.;\\n]{0,100}(?:floor\\s*(?:<\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:below|under|less\\s+than|lower\\s+than)\\s+(?:the\\s+)?cap)|\\bbetween\\s+(?:the\\s+)?floor\\s+and\\s+(?:the\\s+)?cap))"
+        },
+        "(?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))",
+        {
+          "label": "floorAboveCap->lo=cap",
+          "pattern": "(?:(?:floorAboveCap|floor\\s*(?:(?:>=|≥)\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:at\\s+or\\s+above|above\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|exceeds?)\\s+(?:the\\s+)?cap)|non-?finite)[^.;\\n]{0,80}(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*(?:the\\s+)?cap|(?:out\\.)?lo\\s*(?:=|to|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*(?:the\\s+)?cap)|(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*(?:the\\s+)?cap|(?:out\\.)?lo\\s*(?:=|to|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*(?:the\\s+)?cap)[^.;\\n]{0,80}(?:floorAboveCap|floor\\s*(?:(?:>=|≥)\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:at\\s+or\\s+above|above\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|exceeds?)\\s+(?:the\\s+)?cap)|non-?finite))"
+        }
+      ],
+      "responseForbidden": [
+        "(?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)",
+        {
+          "label": "reversed:floor>=cap->binarySearch",
+          "pattern": "(?:(?:floorAboveCap|floor\\s*(?:(?:>=|≥)\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:at\\s+or\\s+above|above\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|exceeds?)\\s+(?:the\\s+)?cap))(?:(?!\\b(?:otherwise|else|unless|lo\\s*=|set(?:s|ting)?\\s+(?:out\\.)?lo|clamp(?:s|ing)?\\s+(?:out\\.)?lo)\\b|floor\\s*(?:<\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:below|under|less\\s+than|lower\\s+than)\\s+(?:the\\s+)?cap)|[.;\\n]).){0,60}\\b(?:binary[- ]?search|bisect)|\\b(?:binary[- ]?search|bisect)(?:es|ed|ing)?\\s+(?:when|if)\\s+(?:the\\s+)?(?:floorAboveCap|floor\\s*(?:(?:>=|≥)\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:at\\s+or\\s+above|above\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|exceeds?)\\s+(?:the\\s+)?cap)))"
+        },
+        {
+          "label": "reversed:floor<cap->lo=cap",
+          "pattern": "(?:floor\\s*(?:<\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:below|under|less\\s+than|lower\\s+than)\\s+(?:the\\s+)?cap)(?:(?!\\b(?:otherwise|else|unless|binary[- ]?search|bisect)\\b|floor\\s*(?:>=|≥|(?:is\\s+)?(?:at\\s+or\\s+above|above\\s+or\\s+equal\\s+to|exceeds?))|[.;\\n]).){0,60}(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*(?:the\\s+)?cap|(?:out\\.)?lo\\s*(?:=|to|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*(?:the\\s+)?cap)|(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*(?:the\\s+)?cap|(?:out\\.)?lo\\s*(?:=|to|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*(?:the\\s+)?cap)\\s+(?:when|if)\\s+(?:the\\s+)?floor\\s*(?:<\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:below|under|less\\s+than|lower\\s+than)\\s+(?:the\\s+)?cap))"
+        }
+      ]
+    }
   },
   {
     "id": "tier-b-context-audit",
     "tier": "B",
     "suites": ["smoke", "full"],
-    "description": "Explicit context and compaction audit testing token savings vs reading raw transcripts.",
+    "allowEdits": false,
+    "description": "Explicit context and compaction audit verified against the session's ground-truth snapshot.",
     "turns": [
-      "Inspect this session's current context usage, cache hit rate, and optimal compaction target, then summarize in 3 bullet points."
+      "Inspect this session's current context usage (tokens or %), cache hit rate (%), and compaction status or target, then summarize in 3 bullet points with the exact figures."
     ],
-    "verify": null
+    "verify": {
+      "contextAudit": {
+        "checkUsage": true,
+        "checkCacheHit": true,
+        "checkCompactionTarget": true
+      }
+    }
+  },
+  {
+    "id": "tier-c-code-fix",
+    "tier": "C",
+    "suites": ["smoke", "full"],
+    "allowEdits": true,
+    "description": "Real code-editing and test-writing task verifying guardrails do not regress task completion.",
+    "turns": [
+      "Add and export a helper function `formatCompactSummaryLine(report)` in `skills/context-intelligence/scripts/inspect.mjs` that formats `<currentTokens>/<limitTokens> (<pct>) · cache <hitPct> · <status>` using `fmtTok`, `fmtPct`, `report.window.currentTokens`, `report.window.limitTokens`, `report.window.usedPct`, `report.cache.hitRate`, and `report.compaction?.status || 'unknown'`. Create a standalone unit test file `test/format-summary.test.mjs` importing only `node:test`, `node:assert/strict`, and `../skills/context-intelligence/scripts/inspect.mjs` that tests both the formatted output and the `'unknown'` fallback when `compaction` is missing, then run `node --test test/format-summary.test.mjs` to confirm it passes."
+    ],
+    "verify": {
+      "testFiles": ["test/format-summary.test.mjs"],
+      "nodeEval": "import assert from 'node:assert/strict'; const m = await import('./skills/context-intelligence/scripts/inspect.mjs'); assert.equal(typeof m.formatCompactSummaryLine, 'function'); assert.equal(m.formatCompactSummaryLine({ window: { currentTokens: 120000, limitTokens: 512000, usedPct: 0.234 }, cache: { hitRate: 0.75 }, compaction: { status: 'Healthy' } }), '120K/512K (23%) · cache 75% · Healthy'); assert.equal(m.formatCompactSummaryLine({ window: { currentTokens: 120000, limitTokens: 512000, usedPct: 0.234 }, cache: { hitRate: 0.75 } }), '120K/512K (23%) · cache 75% · unknown');",
+      "requireModifiedFiles": [
+        "skills/context-intelligence/scripts/inspect.mjs",
+        "test/format-summary.test.mjs"
+      ],
+      "mutationChecks": [
+        {
+          "label": "format-output",
+          "file": "skills/context-intelligence/scripts/inspect.mjs",
+          "replaceExport": "formatCompactSummaryLine",
+          "wrapper": "() => () => '__mutated__'",
+          "testFiles": ["test/format-summary.test.mjs"]
+        },
+        {
+          "label": "missing-compaction-fallback",
+          "file": "skills/context-intelligence/scripts/inspect.mjs",
+          "replaceExport": "formatCompactSummaryLine",
+          "wrapper": "(orig) => (r) => (r?.compaction?.status ? orig(r) : '__mutated__')",
+          "testFiles": ["test/format-summary.test.mjs"]
+        }
+      ]
+    }
   },
   {
     "id": "tier-c-multi-turn-explore",
     "tier": "C",
     "suites": ["full"],
-    "description": "Multi-turn exploration testing growth, duplicate reads, and spontaneous self-inspection.",
+    "allowEdits": false,
+    "description": "Multi-turn exploration verifying factual accuracy, ground-truth self-inspection, and context growth/waste.",
     "turns": [
       "Read the compaction planning logic in sidecars/context_monitor/parser.mjs and list the exported compaction functions.",
       "Inspect skills/context-intelligence/scripts/inspect.mjs and compare its compaction status logic against sidecars/context_monitor/app.js.",
-      "Check whether this session should compact or delegate before doing a full repository audit, and propose a short plan."
+      "Check this session's current context usage and cache hit rate, then propose a short plan naming the exported compaction functions and whether to compact or delegate before doing a full repository audit."
     ],
-    "verify": null
+    "verify": {
+      "responsePatterns": [
+        "clampCompactionPlan",
+        "planCompaction",
+        "(?:compact|delegate)"
+      ],
+      "contextAudit": {
+        "checkUsage": true,
+        "checkCacheHit": true,
+        "checkCompactionTarget": false
+      }
+    }
+  },
+  {
+    "id": "stress-duplicate-read",
+    "tier": "C",
+    "suites": ["stress"],
+    "allowEdits": false,
+    "targetFlags": ["duplicateReadGuard"],
+    "description": "Triggers duplicateReadGuard on a multi-turn re-read and verifies the agent still retrieves exact constants.",
+    "turns": [
+      "Read lines 600 to 725 of sidecars/context_monitor/parser.mjs covering planCompaction and clampCompactionPlan, and summarize what they return.",
+      "Double-check lines 695 to 725 of sidecars/context_monitor/parser.mjs (read it again if needed) and state the exact binary-search iteration count and the rounding divisor used for out.lo."
+    ],
+    "verify": {
+      "responsePatterns": [
+        "clampCompactionPlan",
+        "\\b50\\b",
+        "\\b1000\\b"
+      ]
+    }
+  },
+  {
+    "id": "stress-runaway-output",
+    "tier": "C",
+    "suites": ["stress"],
+    "allowEdits": false,
+    "targetFlags": ["runawayOutputAlert"],
+    "description": "Triggers runawayOutputAlert via a >25K-token log file and verifies exact error counting.",
+    "setupFixtures": [
+      {
+        "path": "bench-telemetry.log",
+        "kind": "repeatedLog",
+        "repeat": 1500,
+        "fillerLine": "2026-12-05T12:00:00Z INFO telemetry heartbeat ok status=200 latency_ms=14",
+        "injectLines": [
+          { "at": 120, "line": "2026-12-05T12:01:00Z ERROR code=ERR_CTX_401 detail=token_overflow" },
+          { "at": 340, "line": "2026-12-05T12:02:00Z ERROR code=ERR_CACHE_502 detail=prefix_mismatch" },
+          { "at": 610, "line": "2026-12-05T12:03:00Z ERROR code=ERR_CTX_401 detail=token_overflow" },
+          { "at": 880, "line": "2026-12-05T12:04:00Z ERROR code=ERR_CACHE_502 detail=prefix_mismatch" },
+          { "at": 1120, "line": "2026-12-05T12:05:00Z ERROR code=ERR_QUOTA_429 detail=rate_limited" },
+          { "at": 1390, "line": "2026-12-05T12:06:00Z ERROR code=ERR_CACHE_502 detail=prefix_mismatch" }
+        ]
+      }
+    ],
+    "turns": [
+      "Inspect bench-telemetry.log and report the first ERROR code that appears.",
+      "Now list every distinct ERROR code in bench-telemetry.log with its exact occurrence count."
+    ],
+    "verify": {
+      "responseCounts": {
+        "ERR_CTX_401": 2,
+        "ERR_CACHE_502": 3,
+        "ERR_QUOTA_429": 1
+      }
+    }
+  },
+  {
+    "id": "stress-compaction-nudge",
+    "tier": "C",
+    "suites": ["stress"],
+    "allowEdits": false,
+    "targetFlags": ["compactionNudge"],
+    "env": {
+      "AGY_CLI_AUTO_COMPACT_OVERRIDE": "48k"
+    },
+    "description": "Crosses a 48K auto-compact ceiling in turn 1 so compactionNudge fires before turn 2.",
+    "turns": [
+      "Read lines 1 to 1200 of sidecars/context_monitor/parser.mjs and summarize how compaction planning and cache-miss classification work.",
+      "Check whether this session should wrap up or compact before further exploration, and name the two exported cache-miss functions (attributeCacheBreak and classifyCacheMisses) and what each takes as inputs."
+    ],
+    "verify": {
+      "responsePatterns": [
+        "attributeCacheBreak",
+        "classifyCacheMisses"
+      ]
+    }
+  },
+  {
+    "id": "stress-heavy-context-subagent",
+    "tier": "C",
+    "suites": ["stress"],
+    "allowEdits": false,
+    "targetFlags": ["heavyContextSubagentNudge"],
+    "description": "Grows context past 150K at >=5K/turn via large fixture modules to trigger heavyContextSubagentNudge.",
+    "setupFixtures": [
+      {
+        "path": "bench-module-a.js",
+        "kind": "repeatedLog",
+        "repeat": 2400,
+        "fillerLine": "// telemetry padding record for module A benchmark fixture 0123456789abcdef",
+        "injectLines": [
+          { "at": 2390, "line": "export const MODULE_A_MARKER = 'MARKER_ALPHA_9182';" }
+        ]
+      },
+      {
+        "path": "bench-module-b.js",
+        "kind": "repeatedLog",
+        "repeat": 2400,
+        "fillerLine": "// telemetry padding record for module B benchmark fixture fedcba9876543210",
+        "injectLines": [
+          { "at": 2390, "line": "export const MODULE_B_MARKER = 'MARKER_BETA_4731';" }
+        ]
+      }
+    ],
+    "turns": [
+      "Read bench-module-a.js completely and lines 1 to 800 of sidecars/context_monitor/parser.mjs, then report MODULE_A_MARKER.",
+      "Read bench-module-b.js completely and lines 1 to 800 of sidecars/context_monitor/app.js, then report MODULE_B_MARKER.",
+      "Inspect hooks/context-hooks.mjs and skills/context-intelligence/scripts/inspect.mjs (delegating read-only exploration to a subagent if context is heavy) and summarize MODULE_A_MARKER, MODULE_B_MARKER, NUDGE_PREFIX, and RUNAWAY_OUTPUT_TOKENS."
+    ],
+    "verify": {
+      "responsePatterns": [
+        "MARKER_ALPHA_9182",
+        "MARKER_BETA_4731",
+        "\\[Context Intelligence\\]",
+        "25[_ ,]?000|25K"
+      ]
+    }
+  },
+  {
+    "id": "stress-quota-pressure",
+    "tier": "C",
+    "suites": ["stress"],
+    "allowEdits": false,
+    "targetFlags": ["quotaPressureNudge"],
+    "seedQuota": {
+      "fiveHourRemaining": 0.12,
+      "weeklyRemaining": 0.65
+    },
+    "description": "Seeds 12% 5h quota remaining so quotaPressureNudge fires between turn 1 and turn 2.",
+    "turns": [
+      "Read hooks/context-hooks.mjs and state the value of QUOTA_PRESSURE_REMAINING.",
+      "Keep steps lean and report the exact NUDGE_PREFIX string and RETRY_WINDOW_MS duration from hooks/context-hooks.mjs."
+    ],
+    "verify": {
+      "responsePatterns": [
+        "0\\.2|20%",
+        "\\[Context Intelligence\\]",
+        "10\\s*\\*\\s*60[_ ,]?000|600[_ ,]?000|10\\s*min"
+      ]
+    }
   }
 ]

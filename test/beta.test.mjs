@@ -29,6 +29,7 @@ import {
   compactionCycle,
   evaluatePreInvocation,
   evaluatePreToolUse,
+  hookStateDir,
   loadHookState,
   pendingToolOutputs,
   runHook,
@@ -570,4 +571,5 @@ test('bench --beta picks the treatment arm flags; control always runs with all o
 
   const plan = runBenchmark(parseBenchArgs(['run', '--dry-run', '--beta', 'runawayOutputAlert'])).plan;
   for (const p of plan) assert.deepEqual(p.beta, p.arm === 'control' ? ALL_OFF : only('runawayOutputAlert'));
+  assert.equal(hookStateDir({ env: { AGY_CTX_HOOK_STATE_DIR: '/custom', PLUGIN_DATA: '/other' } }), '/custom');
 });

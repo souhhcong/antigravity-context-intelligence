@@ -54,7 +54,7 @@ Each nudge fires at most once per compaction cycle and starts with `[Context Int
 
 The plugin bundles a `context-intelligence` skill ([`skills/context-intelligence/SKILL.md`](../skills/context-intelligence/SKILL.md)) that lets the agent inspect its own context, cache, compaction status and top hogs via a local CLI. It stays out of the prompt until needed and is unlocked by `selfInspectionSkill` above.
 
-`bench/run-bench.mjs` compares transcripts or runs budgeted A/B scenarios with and without the plugin; run `node bench/run-bench.mjs --help` for details.
+`bench/run-bench.mjs` compares transcripts or runs budgeted A/B scenarios (`bench/scenarios.json` across `smoke`, `full`, and `stress` suites) with single-flag or multi-arm `--ablate` sweeps, prioritizing task pass rate alongside cost-per-pass, hook nudges, context, waste, and cache metrics; run `node bench/run-bench.mjs --help` for details.
 
 ## How It Works
 

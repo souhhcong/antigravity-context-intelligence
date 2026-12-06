@@ -57,6 +57,7 @@ const USAGE_RETRY_MS = 60_000;
 // Per-conversation state (fired nudges per compaction cycle, a pending block)
 
 export function hookStateDir({ env = process.env } = {}) {
+  if (env.AGY_CTX_HOOK_STATE_DIR) return env.AGY_CTX_HOOK_STATE_DIR;
   return env.PLUGIN_DATA ? join(env.PLUGIN_DATA, 'hooks') : join(tmpdir(), 'agy-context-monitor-hooks');
 }
 

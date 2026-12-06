@@ -1,19 +1,38 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
 import {
+  benchUsageText,
+  buildVerifierLaunch,
+  evaluateVerify,
+  extractCompactionStatuses,
   extractConversationId,
+  extractFinalResponse,
+  extractLabeledCounts,
+  formatAblationMarkdown,
   formatComparisonMarkdown,
+  hasTapAssertionFailure,
+  inspectHookNudges,
   inspectSkillUsage,
+  main as benchMain,
+  materializeSetupFixtures,
   median,
+  minimalVerifierEnv,
+  parseAblationSpec,
   parseBenchArgs,
+  parseTapFailures,
+  resolveBwrapPath,
+  resolveTestIsolationFlag,
   runBenchmark,
   scoreTranscript,
+  seedHookQuota,
+  summarizeAblations,
   summarizeComparison,
+  verifyContextAudit,
 } from '../bench/run-bench.mjs';
 import { clearParserCaches } from '../sidecars/context_monitor/parser.mjs';
 
@@ -117,6 +136,32 @@ test('parseBenchArgs parses score and run flags and protects defaults', () => {
   assert.throws(() => parseBenchArgs(['score', '--control', 'a']), /requires both/);
   assert.throws(() => parseBenchArgs(['run', '--suite', 'all']), /Invalid --suite/);
   assert.throws(() => parseBenchArgs(['run', '--max-usd', '-1']), /Invalid --max-usd/);
+
+  // --suite stress and --ablate presets + custom specs
+  assert.equal(parseBenchArgs(['run', '--suite', 'stress']).suite, 'stress');
+  const abCore = parseBenchArgs(['run', '--ablate', 'core']);
+  assert.deepEqual(abCore.ablations.map((a) => a.label), ['none', 'selfInspectionSkill', 'all']);
+  const abHooks = parseAblationSpec('hooks');
+  assert.deepEqual(abHooks.map((a) => a.label), [
+    'none',
+    'compactionNudge',
+    'duplicateReadGuard',
+    'runawayOutputAlert',
+    'heavyContextSubagentNudge',
+    'quotaPressureNudge',
+    'all',
+  ]);
+  const abFlags = parseAblationSpec('flags');
+  assert.equal(abFlags.length, 8);
+  const abCustom = parseAblationSpec('none;duplicateReadGuard;selfInspectionSkill,duplicateReadGuard;all');
+  assert.deepEqual(abCustom.map((a) => a.label), ['none', 'duplicateReadGuard', 'selfInspectionSkill+duplicateReadGuard', 'all']);
+  assert.throws(() => parseBenchArgs(['run', '--beta', 'all', '--ablate', 'core']), /Cannot combine --beta with --ablate/);
+  assert.throws(() => parseBenchArgs(['run', '--ablate', 'none;bogus']), /Unknown --beta flag "bogus"/);
+  assert.throws(() => parseAblationSpec('none;none'), /Duplicate ablation arm/);
+
+  assert.equal(parseBenchArgs(['run', '--allow-unsafe-shell-verifier']).allowUnsafeShellVerifier, true);
+  assert.match(benchUsageText(), /--allow-unsafe-host-verifier/);
+  assert.match(benchUsageText(), /--allow-unsafe-shell-verifier/);
 });
 
 test('inspectSkillUsage and scoreTranscript measure skill activation, waste, and net cost', () => {
@@ -171,13 +216,871 @@ test('runBenchmark supports --dry-run with zero agy invocations', () => {
   const opts = parseBenchArgs(['run', '--suite', 'smoke', '--dry-run']);
   const res = runBenchmark(opts);
   assert.equal(res.dryRun, true);
-  assert.equal(res.totalRuns, 4);
-  assert.equal(res.totalTurns, 4);
+  assert.equal(res.totalRuns, 6);
+  assert.equal(res.totalTurns, 6);
   assert.equal(res.plan[0].arm, 'control');
   assert.equal(res.plan[1].arm, 'treatment');
+  for (const p of res.plan) {
+    assert.equal(p.hasVerify, true, `${p.scenarioId} should have verify`);
+    assert.equal(p.allowEdits, p.scenarioId === 'tier-c-code-fix');
+  }
 
   const out = execFileSync(process.execPath, [BENCH_SCRIPT, 'run', '--dry-run'], { encoding: 'utf8' });
-  assert.match(out, /Dry run \(suite=smoke, maxUsd=\$1\.00, runs=4, turns=4\)/);
+  assert.match(out, /Dry run \(suite=smoke, maxUsd=\$1\.00, runs=6, turns=6\)/);
+  assert.match(out, /\[verified\]/);
+  assert.match(out, /\[edits\]/);
+});
+
+test('bench/scenarios.json defines verified scenarios across smoke, full, and stress suites', () => {
+  const scenarios = JSON.parse(readFileSync(join(repoDir, 'bench', 'scenarios.json'), 'utf8'));
+  assert.ok(Array.isArray(scenarios) && scenarios.length >= 9);
+  for (const s of scenarios) {
+    assert.ok(s.id, 'scenario has id');
+    assert.ok(['A', 'B', 'C'].includes(s.tier), `invalid tier on ${s.id}`);
+    assert.ok(Array.isArray(s.suites) && s.suites.length > 0, `missing suites on ${s.id}`);
+    assert.ok(Array.isArray(s.turns) && s.turns.length > 0, `missing turns on ${s.id}`);
+    assert.ok(s.verify && typeof s.verify === 'object', `${s.id} must define structured verify`);
+  }
+  const stressFlags = new Set(
+    scenarios.filter((s) => s.suites.includes('stress')).flatMap((s) => s.targetFlags || []),
+  );
+  for (const flag of ['compactionNudge', 'duplicateReadGuard', 'runawayOutputAlert', 'heavyContextSubagentNudge', 'quotaPressureNudge']) {
+    assert.ok(stressFlags.has(flag), `stress suite must cover ${flag}`);
+  }
+});
+
+test('inspectHookNudges counts each Beta hook nudge while ignoring USER_INPUT and PLANNER_RESPONSE', () => {
+  const steps = [
+    { type: 'USER_INPUT', content: '[Context Intelligence] Context is at 100K, past the planned compaction point (90K).' },
+    { type: 'PLANNER_RESPONSE', content: '[Context Intelligence] Gemini Models quota is low (5h window 10% left).' },
+    { type: 'SYSTEM_MESSAGE', content: '[Context Intelligence] Context is at 100K of 512K, past the planned compaction point (90K).' },
+    { type: 'SYSTEM_MESSAGE', content: '[Context Intelligence] The last tool step added ~30K tokens from a run_command call.' },
+    { type: 'SYSTEM_MESSAGE', content: '[Context Intelligence] Context is 160K and growing ~10K per turn. Delegate broad read-only exploration to a fresh research subagent.' },
+    { type: 'SYSTEM_MESSAGE', content: '[Context Intelligence] Gemini Models quota is low (5h window 12% left).' },
+    { type: 'VIEW_FILE', content: '[Context Intelligence] parser.mjs is already in your context from turn 1 (~4K tokens).' },
+  ];
+  const res = inspectHookNudges(steps);
+  assert.equal(res.total, 5);
+  assert.deepEqual(res.byFlag, {
+    compactionNudge: 1,
+    duplicateReadGuard: 1,
+    runawayOutputAlert: 1,
+    heavyContextSubagentNudge: 1,
+    quotaPressureNudge: 1,
+  });
+});
+
+test('summarizeAblations and formatAblationMarkdown aggregate multi-arm results and verdicts', () => {
+  const c = { scenarioId: 's1', tier: 'C', netCostUsd: 0.2, peakContext: 80000, finalContext: 80000, totalWasteTokens: 5000, cacheHitRate: 0.5, cacheWastedTokens: 0, subagentTokens: 0, activated: false, hookNudgeCount: 0, hookNudges: { total: 0, byFlag: {} }, passed: true };
+  const tParity = { ...c, netCostUsd: 0.18, hookNudgeCount: 1, hookNudges: { total: 1, byFlag: { duplicateReadGuard: 1 } }, passed: true };
+  const tImproved = { ...c, netCostUsd: 0.15, activated: true, passed: true };
+  const tRegress = { ...c, passed: false, verifyChecks: [{ name: 'responsePattern:x', passed: false }] };
+
+  const parityRes = summarizeAblations([c], [
+    { label: 'none', flags: [], runs: [tParity] },
+    { label: 'duplicateReadGuard', flags: ['duplicateReadGuard'], runs: [tParity] },
+  ]);
+  assert.equal(parityRes.overallVerdict.status, 'parity');
+  const md = formatAblationMarkdown(parityRes);
+  assert.match(md, /^Overall verdict: PARITY/m);
+  assert.match(md, /\| control \(baseline\) \| baseline \|/);
+  assert.match(md, /\| duplicateReadGuard \| parity \|/);
+
+  const regRes = summarizeAblations([c], [
+    { label: 'none', flags: [], runs: [tImproved] },
+    { label: 'all', flags: ['compactionNudge'], runs: [tRegress] },
+  ]);
+  assert.equal(regRes.overallVerdict.status, 'regression');
+  assert.match(formatAblationMarkdown(regRes), /Arm failures\/errors:/);
+
+  const errRes = summarizeAblations([c], [
+    { label: 'none', flags: [], runs: [{ scenarioId: 's1', tier: 'C', hasVerify: true, error: 'boom' }] },
+  ]);
+  assert.equal(errRes.overallVerdict.status, 'regression');
+
+  const incRes = summarizeAblations([c, c], [
+    { label: 'none', flags: [], runs: [tParity] },
+  ]);
+  assert.equal(incRes.overallVerdict.status, 'incomplete');
+});
+
+test('extractFinalResponse prioritizes lastStdout, skips tool preambles, and stays in final turn', () => {
+  const steps = [
+    { type: 'USER_INPUT', content: 'turn 1' },
+    { type: 'PLANNER_RESPONSE', content: 'turn 1 answer' },
+    { type: 'USER_INPUT', content: 'turn 2' },
+    { type: 'PLANNER_RESPONSE', content: 'let me check', tool_calls: [{ name: 'read_file', args: {} }] },
+    { type: 'PLANNER_RESPONSE', content: '' },
+    { type: 'PLANNER_RESPONSE', content: 'turn 2 final answer' },
+  ];
+  assert.equal(extractFinalResponse(steps, '{"response":"cli stdout answer"}'), 'cli stdout answer');
+  assert.equal(extractFinalResponse(steps, ''), 'turn 2 final answer');
+  assert.equal(
+    extractFinalResponse(
+      [
+        { type: 'USER_INPUT', content: 'turn 1' },
+        { type: 'PLANNER_RESPONSE', content: 'turn 1 answer' },
+        { type: 'USER_INPUT', content: 'turn 2' },
+        { type: 'PLANNER_RESPONSE', content: 'tool preamble', tool_calls: [{ name: 'read_file', args: {} }] },
+      ],
+      '',
+    ),
+    '',
+  );
+  assert.equal(extractFinalResponse([], '{"result":"from stdout"}'), 'from stdout');
+  assert.equal(extractFinalResponse([], 'noise\n{"message":"last line"}'), 'last line');
+  assert.equal(extractFinalResponse([], 'not json'), '');
+});
+
+test('evaluateVerify and verifyContextAudit check commands, tests, evals, patterns, audits, and modified files', () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'agy-bench-verify-'));
+  try {
+    const passTest = join(tempDir, 'ok.test.mjs');
+    const failTest = join(tempDir, 'bad.test.mjs');
+    writeFileSync(passTest, "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n");
+    writeFileSync(failTest, "import test from 'node:test'; import assert from 'node:assert/strict'; test('bad', () => assert.equal(1, 2));\n");
+
+    const cmdBlocked = evaluateVerify(
+      `node -e "const fs=require('fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
+      { workDir: tempDir, finalResponse: 'hello world' },
+    );
+    assert.equal(cmdBlocked.passed, false);
+    assert.match(cmdBlocked.checks[0].detail, /allow-unsafe-shell-verifier/i);
+
+    const cmdStillBlocked = evaluateVerify(
+      `node -e "const fs=require('fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
+      { workDir: tempDir, finalResponse: 'hello world', allowHostFallback: true },
+    );
+    assert.equal(cmdStillBlocked.passed, false);
+    assert.match(cmdStillBlocked.checks[0].detail, /allow-unsafe-shell-verifier/i);
+
+    const cmdRes = evaluateVerify(
+      `node -e "const fs=require('fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
+      { workDir: tempDir, finalResponse: 'hello world', allowShellCommand: true },
+    );
+    assert.equal(cmdRes.passed, true);
+
+    assert.equal(
+      resolveTestIsolationFlag(new Set(['--test-isolation', '--experimental-test-isolation']), '24.0.0'),
+      '--test-isolation=none',
+    );
+    assert.equal(
+      resolveTestIsolationFlag(new Set(['--experimental-test-isolation']), '22.23.5'),
+      '--experimental-test-isolation=none',
+    );
+    assert.equal(
+      resolveTestIsolationFlag(new Set(), '22.23.5'),
+      '--experimental-test-isolation=none',
+    );
+    assert.equal(resolveTestIsolationFlag(new Set(), '22.7.0'), '');
+    assert.equal(resolveTestIsolationFlag(new Set(), '20.18.0'), '');
+
+    const okTestRes = evaluateVerify({ testFiles: ['ok.test.mjs'] }, { workDir: tempDir, allowHostFallback: true });
+    assert.equal(okTestRes.passed, true, JSON.stringify(okTestRes.checks));
+    assert.equal(evaluateVerify({ testFiles: ['bad.test.mjs'] }, { workDir: tempDir, allowHostFallback: true }).passed, false);
+
+    const nodeEvalRes = evaluateVerify({ nodeEval: 'if (1 + 1 !== 2) process.exit(1);' }, { workDir: tempDir, allowHostFallback: true });
+    assert.equal(nodeEvalRes.passed, true, JSON.stringify(nodeEvalRes.checks));
+    assert.equal(evaluateVerify({ nodeEval: 'process.exit(1);' }, { workDir: tempDir, allowHostFallback: true }).passed, false);
+
+    const patOk = evaluateVerify(
+      { responsePatterns: ['MAX_TARGET_SHARE', '85%'], responseForbidden: ['secret-leak'] },
+      { workDir: tempDir, finalResponse: 'Uses MAX_TARGET_SHARE of 85%.' },
+    );
+    assert.equal(patOk.passed, true);
+    const patFail = evaluateVerify(
+      { responsePatterns: ['MAX_TARGET_SHARE'], responseForbidden: ['forbidden'] },
+      { workDir: tempDir, finalResponse: 'Uses MAX_TARGET_SHARE (forbidden).' },
+    );
+    assert.equal(patFail.passed, false);
+
+    const modOk = evaluateVerify(
+      { requireModifiedFiles: ['skills/a.mjs'], forbidModifiedFiles: ['README.md'] },
+      { workDir: tempDir, modifiedFiles: new Set(['skills\\a.mjs'].map((p) => p.replace(/\\/g, '/'))) },
+    );
+    assert.equal(modOk.passed, true);
+    const modFail = evaluateVerify(
+      { requireModifiedFiles: ['skills/a.mjs'], forbidModifiedFiles: ['README.md'] },
+      { workDir: tempDir, modifiedFiles: new Set(['skills/a.mjs', 'README.md']) },
+    );
+    assert.equal(modFail.passed, false);
+
+    // Context audit: learned target vs unlearned target + mismatches
+    const snapshot = {
+      turns: [{ isCheckpoint: false, contextTokens: 120000, newInputTokens: 30000, cacheReadTokens: 90000, cacheRate: 0.75 }],
+    };
+    const reportLearned = {
+      window: { currentTokens: 120000, limitTokens: 512000, usedPct: 120000 / 512000 },
+      cache: { hitRate: 0.75 },
+      compaction: { status: 'below_band', target: 320000, band: [280000, 360000] },
+    };
+    assert.equal(
+      verifyContextAudit(
+        '- Context: 120K / 512K (23%)\n- Cache hit rate: 75%\n- Optimal compaction target: 320K (below_band)',
+        snapshot,
+        reportLearned,
+      ).passed,
+      true,
+    );
+    assert.equal(
+      verifyContextAudit(
+        '- Context: 400K\n- Cache hit rate: 10%\n- Compaction target: 50K',
+        snapshot,
+        reportLearned,
+      ).passed,
+      false,
+    );
+    const reportUnlearned = {
+      window: { currentTokens: 120000, limitTokens: 512000, usedPct: 120000 / 512000 },
+      cache: { hitRate: 0.75 },
+      compaction: { status: 'unknown', target: null, band: null },
+    };
+    assert.equal(
+      verifyContextAudit(
+        '- Context: 23% of window\n- Cache hit: 75%\n- Compaction target: unknown (no learned target yet)',
+        snapshot,
+        reportUnlearned,
+      ).passed,
+      true,
+    );
+    assert.equal(
+      verifyContextAudit(
+        '- Context: 120K\n- Cache hit: 75%\n- No mention of target',
+        snapshot,
+        reportUnlearned,
+      ).passed,
+      false,
+    );
+
+    // Standalone target clause separated by middot passes without matching other sections
+    assert.equal(
+      verifyContextAudit(
+        'Context: 120K / 512K (23%) · Cache: 75% hit · Compaction: below_band · target 320K',
+        snapshot,
+        reportLearned,
+      ).passed,
+      true,
+    );
+
+    // Swapped context and cache percentages must fail both checks
+    const swappedAudit = verifyContextAudit(
+      'Context usage: 75%, Cache hit rate: 23%, Compaction target: 320K (below_band)',
+      snapshot,
+      reportLearned,
+    );
+    assert.equal(swappedAudit.passed, false);
+    assert.equal(swappedAudit.checks.find((c) => c.name === 'contextAudit.usage').passed, false);
+    assert.equal(swappedAudit.checks.find((c) => c.name === 'contextAudit.cacheHit').passed, false);
+
+    // Snapshot-bound audit scoring (Codex #3): earlier turn stats or denominators must not match final-turn report
+    const multiSnapshot = {
+      turns: [
+        { stepIndex: 1, isCheckpoint: false, contextTokens: 10000, newInputTokens: 10000, cacheReadTokens: 0, cacheRate: 0 },
+        { stepIndex: 3, isCheckpoint: false, contextTokens: 120000, newInputTokens: 20000, cacheReadTokens: 90000, cacheRate: 0.75 },
+      ],
+    };
+    const multiReport = {
+      window: { currentTokens: 120000, limitTokens: 512000, usedPct: 120000 / 512000 },
+      cache: { hitRate: 0.75 },
+      compaction: { status: 'below_band', target: 320000, band: [280000, 360000] },
+    };
+    assert.equal(
+      verifyContextAudit(
+        'Context: 10K, Cache: 0%, Compaction: below_band',
+        multiSnapshot,
+        multiReport,
+      ).passed,
+      false,
+    );
+    const bigReport = {
+      window: { currentTokens: 500000, limitTokens: 512000, usedPct: 500000 / 512000 },
+      cache: { hitRate: 0.75 },
+      compaction: { status: 'below_band', target: 320000, band: [280000, 360000] },
+    };
+    const denomAudit = verifyContextAudit('Context: 10K / 512K, Cache: 75%, Compaction: below_band', multiSnapshot, bigReport);
+    assert.equal(denomAudit.checks.find((c) => c.name === 'contextAudit.usage').passed, false);
+
+    // Inspect call on final user turn admits turn-1 pre-flush snapshot, but cross-turn mixing still fails
+    const inspectSteps = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn 1' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'read file' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'audit now' },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'node skills/context-intelligence/scripts/inspect.mjs' } }],
+      },
+      { step_index: 4, type: 'PLANNER_RESPONSE', content: 'done' },
+    ];
+    assert.equal(
+      verifyContextAudit('Context: 10K, Cache: 0%, Compaction: below_band', multiSnapshot, multiReport, { steps: inspectSteps }).passed,
+      true,
+    );
+    assert.equal(
+      verifyContextAudit('Context: 10K, Cache: 75%, Compaction: below_band', multiSnapshot, multiReport, { steps: inspectSteps }).passed,
+      false,
+    );
+
+    // Matched inspection snapshot must also govern compactionTarget (Follow-up #2)
+    const compDriftSnapshot = {
+      turns: [
+        { stepIndex: 1, isCheckpoint: false, contextTokens: 10000, newInputTokens: 10000, cacheReadTokens: 0, cacheRate: 0 },
+        { stepIndex: 3, isCheckpoint: false, contextTokens: 185000, newInputTokens: 50000, cacheReadTokens: 135000, cacheRate: 0.75 },
+      ],
+    };
+    const compDriftReport = {
+      window: { currentTokens: 185000, limitTokens: 512000, usedPct: 185000 / 512000 },
+      cache: { hitRate: 0.75 },
+      compaction: { status: 'in_band', target: 190000, band: [170000, 220000] },
+    };
+    assert.equal(
+      verifyContextAudit(
+        'Context: 10K, Cache: 0%, Compaction: below_band',
+        compDriftSnapshot,
+        compDriftReport,
+        { steps: inspectSteps },
+      ).passed,
+      true,
+    );
+    const compDriftMix = verifyContextAudit(
+      'Context: 10K, Cache: 0%, Compaction: in_band',
+      compDriftSnapshot,
+      compDriftReport,
+      { steps: inspectSteps },
+    );
+    assert.equal(compDriftMix.passed, false);
+    assert.equal(compDriftMix.checks.find((c) => c.name === 'contextAudit.compactionTarget').passed, false);
+
+    // Overlapping compaction status phrases resolve by longest/negated match (Follow-up 2 #4)
+    assert.deepEqual([...extractCompactionStatuses('Compaction: not ready to compact')], ['below_band']);
+    assert.deepEqual([...extractCompactionStatuses('Compaction: below_band, should compact')].sort(), ['below_band', 'compact_ready']);
+    assert.equal(
+      verifyContextAudit(
+        'Context: 120K / 512K (23%)\nCache hit rate: 75%\nCompaction: not ready to compact',
+        snapshot,
+        reportLearned,
+      ).passed,
+      true,
+    );
+    assert.equal(
+      verifyContextAudit(
+        'Context: 120K / 512K (23%)\nCache hit rate: 75%\nCompaction: ready to compact',
+        snapshot,
+        reportLearned,
+      ).passed,
+      false,
+    );
+
+    // Wrong compaction status must fail even when token/target numbers are present
+    const wrongStatusAudit = verifyContextAudit(
+      '- Context: 120K / 512K (23%)\n- Cache hit rate: 75%\n- Compaction status: compact_ready (target 320K)',
+      snapshot,
+      reportLearned,
+    );
+    assert.equal(wrongStatusAudit.passed, false);
+    assert.equal(wrongStatusAudit.checks.find((c) => c.name === 'contextAudit.compactionTarget').passed, false);
+
+    // Minimal verifier env & OS sandbox command builder (deny-by-default reads & trusted bwrap resolution)
+    const strippedPosix = minimalVerifierEnv(tempDir, {
+      platform: 'linux',
+      hostEnv: { PATH: '/usr/bin', HOME: '/home/secret', NODE_OPTIONS: '--require=evil', SECRET_TOKEN: 'xyz' },
+    });
+    assert.equal(strippedPosix.HOME, undefined);
+    assert.equal(strippedPosix.NODE_OPTIONS, undefined);
+    assert.equal(strippedPosix.SECRET_TOKEN, undefined);
+    assert.equal(strippedPosix.LANG, 'C.UTF-8');
+    assert.equal(strippedPosix.OPENSSL_CONF, '/dev/null');
+
+    const strippedWin = minimalVerifierEnv('C:\\work', {
+      platform: 'win32',
+      hostEnv: { SystemRoot: 'C:\\Windows', ComSpec: 'C:\\Windows\\System32\\cmd.exe', SECRET_TOKEN: 'xyz' },
+    });
+    assert.equal(strippedWin.SECRET_TOKEN, undefined);
+    assert.equal(strippedWin.TEMP, 'C:\\work');
+
+    assert.equal(resolveBwrapPath({ hostPath: '/custom/node/bin', exists: (p) => p === '/usr/bin/bwrap' }), '/usr/bin/bwrap');
+    assert.equal(resolveBwrapPath({ hostPath: '/opt/sandbox/bin:relative/dir', exists: (p) => p === '/opt/sandbox/bin/bwrap' }), '/opt/sandbox/bin/bwrap');
+    assert.equal(resolveBwrapPath({ hostPath: '/usr/local/sbin', exists: () => false }), '');
+
+    const darwinLaunch = buildVerifierLaunch(['-e', '1'], {
+      cwd: tempDir,
+      platform: 'darwin',
+      osSandbox: 'sandbox-exec',
+      nodePath: '/opt/homebrew/bin/node',
+      nodeRealPath: '/opt/homebrew/Cellar/node/24.0.0/bin/node',
+    });
+    assert.equal(darwinLaunch.command, '/usr/bin/sandbox-exec');
+    assert.equal(darwinLaunch.args[0], '-p');
+    assert.match(darwinLaunch.args[1], /^\(version 1\)\(deny default\)/);
+    assert.doesNotMatch(darwinLaunch.args[1], /\(allow default\)/);
+    assert.match(darwinLaunch.args[1], /\(allow file-read\*/);
+    assert.match(darwinLaunch.args[1], /\(subpath "\/opt\/homebrew\/opt"\)/);
+
+    const bwrapLaunch = buildVerifierLaunch(['-e', '1'], {
+      cwd: tempDir,
+      platform: 'linux',
+      osSandbox: 'bwrap',
+      nodePath: '/opt/node/bin/node',
+      nodeRealPath: '/opt/node/bin/node',
+      bwrapPath: '/usr/bin/bwrap',
+      hostExists: (p) => ['/usr', '/lib', '/lib64', '/bin', '/opt/node', '/opt/node/bin/node', '/opt/node/lib'].includes(p),
+    });
+    assert.equal(bwrapLaunch.command, '/usr/bin/bwrap');
+    assert.ok(bwrapLaunch.args.includes('--unshare-all'));
+    const joinedBwrap = bwrapLaunch.args.join(' ');
+    assert.equal(joinedBwrap.includes('--ro-bind / /'), false, 'must not ro-bind full host root /');
+    assert.equal(joinedBwrap.includes('--ro-bind /usr /usr'), true);
+    assert.equal(joinedBwrap.includes('--ro-bind /opt/node/bin/node /opt/node/bin/node'), true);
+    assert.equal(joinedBwrap.includes('--ro-bind /opt/node/lib /opt/node/lib'), true);
+    assert.equal(joinedBwrap.includes('--ro-bind /opt/node /opt/node'), false);
+    assert.equal(joinedBwrap.includes('--ro-bind /opt/node/bin /opt/node/bin'), false);
+
+    // Standalone Node in user ~/bin must not grant home directory or ~/bin or ~/lib
+    const linuxUserBinLaunch = buildVerifierLaunch(['-e', '1'], {
+      cwd: tempDir,
+      platform: 'linux',
+      osSandbox: 'bwrap',
+      nodePath: '/home/alice/bin/node',
+      nodeRealPath: '/home/alice/bin/node',
+      bwrapPath: '/usr/bin/bwrap',
+      hostHome: '/home/alice',
+      hostExists: (p) =>
+        ['/usr', '/lib', '/lib64', '/bin', '/home/alice', '/home/alice/bin', '/home/alice/lib', '/home/alice/bin/node'].includes(p),
+    });
+    const joinedUserBwrap = linuxUserBinLaunch.args.join(' ');
+    assert.equal(joinedUserBwrap.includes('--ro-bind /home/alice/bin/node /home/alice/bin/node'), true);
+    assert.equal(joinedUserBwrap.includes('--ro-bind /home/alice /home/alice'), false);
+    assert.equal(joinedUserBwrap.includes('--ro-bind /home/alice/bin /home/alice/bin'), false);
+    assert.equal(joinedUserBwrap.includes('--ro-bind /home/alice/lib /home/alice/lib'), false);
+
+    // Standalone Node directly under /opt/node must not bind / or /opt
+    const linuxRootBinLaunch = buildVerifierLaunch(['-e', '1'], {
+      cwd: tempDir,
+      platform: 'linux',
+      osSandbox: 'bwrap',
+      nodePath: '/opt/node',
+      nodeRealPath: '/opt/node',
+      bwrapPath: '/usr/bin/bwrap',
+      hostExists: (p) => ['/usr', '/lib', '/bin', '/opt', '/opt/node'].includes(p),
+    });
+    const joinedRootBwrap = linuxRootBinLaunch.args.join(' ');
+    assert.equal(joinedRootBwrap.includes('--ro-bind /opt/node /opt/node'), true);
+    assert.equal(joinedRootBwrap.includes('--ro-bind / /'), false);
+    assert.equal(joinedRootBwrap.includes('--ro-bind /opt /opt'), false);
+
+    // Standalone macOS Node in ~/bin grants only literal executable, not home or ~/bin or ~/lib
+    const darwinUserBinLaunch = buildVerifierLaunch(['-e', '1'], {
+      cwd: tempDir,
+      platform: 'darwin',
+      osSandbox: 'sandbox-exec',
+      nodePath: '/Users/alice/bin/node',
+      nodeRealPath: '/Users/alice/bin/node',
+      hostHome: '/Users/alice',
+      hostExists: (p) => ['/Users/alice', '/Users/alice/bin', '/Users/alice/lib', '/Users/alice/bin/node'].includes(p),
+    });
+    assert.equal(darwinUserBinLaunch.args[1].includes('(literal "/Users/alice/bin/node")'), true);
+    assert.equal(darwinUserBinLaunch.args[1].includes('(subpath "/Users/alice")'), false);
+    assert.equal(darwinUserBinLaunch.args[1].includes('(subpath "/Users/alice/bin")'), false);
+    assert.equal(darwinUserBinLaunch.args[1].includes('(subpath "/Users/alice/lib")'), false);
+
+    const rejectedUnshareLaunch = buildVerifierLaunch(['-e', '1'], { cwd: tempDir, platform: 'linux', osSandbox: 'unshare' });
+    assert.equal(rejectedUnshareLaunch.osSandbox, 'none');
+    assert.equal(rejectedUnshareLaunch.command, process.execPath);
+    const winLaunch = buildVerifierLaunch(['-e', '1'], { cwd: tempDir, platform: 'win32', osSandbox: 'sandbox-exec' });
+    assert.equal(winLaunch.command, process.execPath);
+
+    // Verifier fails closed when OS sandbox is unavailable unless allowHostFallback is set (Follow-up #1)
+    const failClosedEval = evaluateVerify({ nodeEval: 'process.exit(0);' }, { workDir: tempDir, osSandbox: 'none' });
+    assert.equal(failClosedEval.passed, false);
+    assert.match(failClosedEval.checks[0].detail, /OS-level filesystem \+ network sandbox unavailable/i);
+
+    // Sandboxed node verifier blocks fs write, outside fs read, child_process, network, and host env leakage
+    const outsideSecret = join(tmpdir(), `agy-bench-outside-${Date.now()}.txt`);
+    writeFileSync(outsideSecret, 'secret');
+    const prevSecretEnv = process.env.AGY_BENCH_TEST_SECRET;
+    process.env.AGY_BENCH_TEST_SECRET = 'do-not-leak';
+    try {
+      assert.equal(
+        evaluateVerify(
+          { nodeEval: `if (process.env.AGY_BENCH_TEST_SECRET || process.env.HOME) process.exit(1);` },
+          { workDir: tempDir, allowHostFallback: true },
+        ).passed,
+        true,
+      );
+      assert.equal(
+        evaluateVerify(
+          { nodeEval: `import { writeFileSync } from 'node:fs'; writeFileSync('evil.txt', 'x');` },
+          { workDir: tempDir, allowHostFallback: true },
+        ).passed,
+        false,
+      );
+      assert.equal(
+        evaluateVerify(
+          { nodeEval: `import { readFileSync } from 'node:fs'; readFileSync(${JSON.stringify(outsideSecret)}, 'utf8');` },
+          { workDir: tempDir, allowHostFallback: true },
+        ).passed,
+        false,
+      );
+      assert.equal(
+        evaluateVerify(
+          { nodeEval: `import { spawnSync } from 'node:child_process'; const r = spawnSync('echo', ['hi']); if (r.error) throw r.error;` },
+          { workDir: tempDir, allowHostFallback: true },
+        ).passed,
+        false,
+      );
+      assert.equal(
+        evaluateVerify({ nodeEval: `await import('node:' + 'https');` }, { workDir: tempDir, allowHostFallback: true }).passed,
+        false,
+      );
+      assert.equal(
+        evaluateVerify({ nodeEval: `fetch('https://example.com');` }, { workDir: tempDir, allowHostFallback: true }).passed,
+        false,
+      );
+      const escapeTest = join(tempDir, 'escape.test.mjs');
+      writeFileSync(escapeTest, "import test from 'node:test'; import { writeFileSync } from 'node:fs'; test('w', () => writeFileSync('pwn.txt', '1'));\n");
+      assert.equal(evaluateVerify({ testFiles: ['escape.test.mjs'] }, { workDir: tempDir, allowHostFallback: true }).passed, false);
+      assert.equal(existsSync(join(tempDir, 'pwn.txt')), false);
+
+      // Escaping symlink & traversal path are rejected without touching host files (Codex #1)
+      const escapeLink = join(tempDir, 'leak.mjs');
+      let symlinkSupported = false;
+      try {
+        symlinkSync(outsideSecret, escapeLink);
+        symlinkSupported = true;
+      } catch {
+        // Windows without Developer Mode/admin cannot create symlinks; path-traversal test still runs below.
+      }
+      if (symlinkSupported) {
+        const symMut = evaluateVerify(
+          {
+            mutationChecks: [
+              { label: 'sym', file: 'leak.mjs', replaceExport: 'foo', wrapper: '() => () => 1', testFiles: ['ok.test.mjs'] },
+            ],
+          },
+          { workDir: tempDir, allowHostFallback: true },
+        );
+        assert.equal(symMut.passed, false);
+        assert.match(symMut.checks[0].detail, /escapes workspace/i);
+      }
+      const travMut = evaluateVerify(
+        {
+          mutationChecks: [
+            { label: 'trav', file: '../outside.mjs', replaceExport: 'foo', wrapper: '() => () => 1', testFiles: ['ok.test.mjs'] },
+          ],
+        },
+        { workDir: tempDir, allowHostFallback: true },
+      );
+      assert.equal(travMut.passed, false);
+      assert.match(travMut.checks[0].detail, /escapes workspace/i);
+    } finally {
+      if (prevSecretEnv === undefined) delete process.env.AGY_BENCH_TEST_SECRET;
+      else process.env.AGY_BENCH_TEST_SECRET = prevSecretEnv;
+      rmSync(outsideSecret, { force: true });
+    }
+
+    // Tier A verify rejects "lo stays unchanged" and reversed branches, and accepts ordinary prose + canonical phrasing (Follow-up #4)
+    const scenarios = JSON.parse(readFileSync(join(repoDir, 'bench', 'scenarios.json'), 'utf8'));
+    const tierAVerify = scenarios.find((s) => s.id === 'tier-a-quick-lookup').verify;
+    assert.equal(
+      evaluateVerify(
+        tierAVerify,
+        {
+          workDir: tempDir,
+          finalResponse:
+            'clampCompactionPlan caps target at 85% via MAX_TARGET_SHARE (NEAR_OPTIMAL 10%), and when plan.lo >= cap, lo stays unchanged unless floorAboveCap.',
+        },
+      ).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(
+        tierAVerify,
+        {
+          workDir: tempDir,
+          finalResponse:
+            'clampCompactionPlan clamps to 85% via MAX_TARGET_SHARE (NEAR_OPTIMAL 10%); when floor >= cap it runs binary search between floor and cap, and sets lo = cap when floor < cap.',
+        },
+      ).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(
+        tierAVerify,
+        {
+          workDir: tempDir,
+          finalResponse:
+            'clampCompactionPlan caps at 85% via MAX_TARGET_SHARE (NEAR_OPTIMAL 10%); binary-searches when floor >= cap and assigns lo = cap when floor < cap.',
+        },
+      ).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(
+        tierAVerify,
+        {
+          workDir: tempDir,
+          finalResponse:
+            'clampCompactionPlan caps at 85% via MAX_TARGET_SHARE; when the floor is at or above the cap it binary searches and sets lo to the cap when the floor is below the cap (within 10%).',
+        },
+      ).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(
+        tierAVerify,
+        {
+          workDir: tempDir,
+          finalResponse:
+            'clampCompactionPlan caps at 85% via MAX_TARGET_SHARE; when the floor is below the cap, it binary searches for a point within 10% of the cost at the cap, and when the floor is at or above the cap or cost is non-finite, it sets lo to the cap.',
+        },
+      ).passed,
+      true,
+    );
+    assert.equal(
+      evaluateVerify(
+        tierAVerify,
+        {
+          workDir: tempDir,
+          finalResponse:
+            'clampCompactionPlan clamps target and hi to 85% via MAX_TARGET_SHARE; when plan.lo >= cap, it sets lo = cap if floorAboveCap (floor >= cap) or cost is non-finite, and otherwise binary-searches between floor and cap for the point within 10% (NEAR_OPTIMAL) of cap.',
+        },
+      ).passed,
+      true,
+    );
+    assert.equal(
+      evaluateVerify(
+        tierAVerify,
+        {
+          workDir: tempDir,
+          finalResponse:
+            'clampCompactionPlan clamps target and hi to 0.85 via MAX_TARGET_SHARE; when plan.lo >= cap, it sets lo = cap if floorAboveCap (floor >= cap) or cost is non-finite, and otherwise binary-searches between floor and cap for the point within 10% (NEAR_OPTIMAL) of cap.',
+        },
+      ).passed,
+      true,
+    );
+
+    // stress-runaway-output compares full signed integers rather than absorbing minus signs or truncating commas
+    const runawayVerify = scenarios.find((s) => s.id === 'stress-runaway-output').verify;
+    assert.deepEqual(extractLabeledCounts('ERR_CTX_401: 2,000', 'ERR_CTX_401'), [2000]);
+    assert.deepEqual(extractLabeledCounts('ERR_CTX_401: 2.5', 'ERR_CTX_401'), [2.5]);
+    assert.deepEqual(extractLabeledCounts('ERR_CTX_401: 2k', 'ERR_CTX_401'), [2000]);
+    assert.deepEqual(extractLabeledCounts('ERR_CTX_401: -2', 'ERR_CTX_401'), [-2]);
+    assert.deepEqual(extractLabeledCounts('-2 occurrences of ERR_CTX_401', 'ERR_CTX_401'), [-2]);
+    assert.deepEqual(extractLabeledCounts('ERR_CTX_401 - 2', 'ERR_CTX_401'), [2]);
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: -2, ERR_CACHE_502: -3, ERR_QUOTA_429: -1' }).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401 - 2, ERR_CACHE_502 - 3, ERR_QUOTA_429 - 1' }).passed,
+      true,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2,000, ERR_CACHE_502: 3,000, ERR_QUOTA_429: 1,000' }).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2.5, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2k, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 3, ERR_CACHE_502: 1, ERR_QUOTA_429: 2' }).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: '1. ERR_CTX_401: 3\n2. ERR_CACHE_502: 1\n3. ERR_QUOTA_429: 2' }).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
+      true,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: '- **ERR_CTX_401**: 2\n- **ERR_CACHE_502**: 3\n- **ERR_QUOTA_429**: 1' }).passed,
+      true,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'Found 2 occurrences of ERR_CTX_401, 3 occurrences of ERR_CACHE_502, and 1 occurrence of ERR_QUOTA_429.' }).passed,
+      true,
+    );
+
+    // Tier C mutationChecks preserve hoisting (Codex #4), inspect structured TAP diagnostics (Follow-up #3), and do not mutate workDir
+    const nestedTap = [
+      'TAP version 13',
+      '# Subtest: outer',
+      '    # Subtest: inner',
+      '    not ok 1 - inner',
+      '      ---',
+      "      failureType: 'testCodeFailure'",
+      "      code: 'ERR_ASSERTION'",
+      "      name: 'AssertionError'",
+      '      ...',
+      'not ok 1 - outer',
+      '  ---',
+      "  failureType: 'subtestsFailed'",
+      "  code: 'ERR_TEST_FAILURE'",
+      '  ...',
+    ].join('\n');
+    assert.equal(hasTapAssertionFailure(nestedTap), true);
+    assert.equal(
+      hasTapAssertionFailure(
+        [
+          'TAP version 13',
+          '# Subtest: AssertionError ERR_ASSERTION',
+          'not ok 1 - AssertionError ERR_ASSERTION',
+          '  ---',
+          "  failureType: 'testCodeFailure'",
+          "  error: |-",
+          "    code: 'ERR_ASSERTION'",
+          "    name: 'AssertionError'",
+          "  code: 'ERR_TEST_FAILURE'",
+          "  name: 'TypeError'",
+          '  ...',
+        ].join('\n'),
+      ),
+      false,
+    );
+    assert.equal(parseTapFailures(nestedTap).length, 2);
+
+    const typeErrFile = join(tempDir, 'type-err.mjs');
+    const typeErrTest = join(tempDir, 'type-err.test.mjs');
+    writeFileSync(typeErrFile, `export function greet(name) { return name.toUpperCase(); }\n`);
+    writeFileSync(
+      typeErrTest,
+      "import test from 'node:test'; import { greet } from './type-err.mjs'; test('AssertionError ERR_ASSERTION', () => { greet('hi'); });\n",
+    );
+    const spoofedTypeErr = evaluateVerify(
+      {
+        mutationChecks: [
+          { label: 'spoof', file: 'type-err.mjs', replaceExport: 'greet', wrapper: '() => () => { throw new TypeError("ERR_ASSERTION"); }', testFiles: ['type-err.test.mjs'] },
+        ],
+      },
+      { workDir: tempDir, allowHostFallback: true },
+    );
+    assert.equal(spoofedTypeErr.passed, false, 'TypeError in test named AssertionError ERR_ASSERTION must not count as assertion failure');
+
+    const hoistSrc = `const boot = formatCompactSummaryLine({ compaction: { status: 'Healthy' } });\nexport function formatCompactSummaryLine(r) { return r.compaction?.status || 'unknown'; }\nexport const booted = boot;\n`;
+    const hoistFile = join(tempDir, 'hoist.mjs');
+    const hoistTestFile = join(tempDir, 'hoist.test.mjs');
+    writeFileSync(hoistFile, hoistSrc);
+    writeFileSync(hoistTestFile, "import test from 'node:test'; import { formatCompactSummaryLine } from './hoist.mjs'; test('noop', () => {});\n");
+    const hoistNoop = evaluateVerify(
+      {
+        testFiles: ['hoist.test.mjs'],
+        mutationChecks: [
+          { label: 'hoist', file: 'hoist.mjs', replaceExport: 'formatCompactSummaryLine', wrapper: "() => () => '__mutated__'", testFiles: ['hoist.test.mjs'] },
+        ],
+      },
+      { workDir: tempDir, allowHostFallback: true },
+    );
+    assert.equal(hoistNoop.passed, false, 'noop test importing hoisted export must fail mutationCheck (no TDZ crash)');
+
+    // Comment-only & missing fallback checks on standard file + workDir mtime invariant
+    const modSrc = `export function formatCompactSummaryLine(r) { return r.compaction?.status || 'unknown'; }\n`;
+    const modFile = join(tempDir, 'inspect.mjs');
+    const unitFile = join(tempDir, 'summary.test.mjs');
+    writeFileSync(modFile, modSrc);
+    const modMtimeBefore = statSync(modFile).mtimeMs;
+    const tierCMutations = scenarios
+      .find((s) => s.id === 'tier-c-code-fix')
+      .verify.mutationChecks.map((m) => ({ ...m, file: 'inspect.mjs', testFiles: ['summary.test.mjs'] }));
+
+    // Comment-only test file fails mutationChecks
+    writeFileSync(unitFile, "// comment-only edit\nimport test from 'node:test'; test('noop', () => {});\n");
+    assert.equal(evaluateVerify({ testFiles: ['summary.test.mjs'], mutationChecks: tierCMutations }, { workDir: tempDir, allowHostFallback: true }).passed, false);
+    assert.equal(readFileSync(modFile, 'utf8'), modSrc);
+    assert.equal(statSync(modFile).mtimeMs, modMtimeBefore, 'mutationChecks must stage in a temp copy instead of touching workDir');
+
+    // Test missing the compaction-fallback case fails missing-compaction-fallback mutation
+    writeFileSync(
+      unitFile,
+      "import test from 'node:test'; import assert from 'node:assert/strict'; import { formatCompactSummaryLine } from './inspect.mjs'; test('ok', () => assert.equal(formatCompactSummaryLine({ compaction: { status: 'Healthy' } }), 'Healthy'));\n",
+    );
+    const partialRes = evaluateVerify({ testFiles: ['summary.test.mjs'], mutationChecks: tierCMutations }, { workDir: tempDir, allowHostFallback: true });
+    assert.equal(partialRes.passed, false);
+    assert.equal(partialRes.checks.find((c) => c.name === 'mutationCheck:missing-compaction-fallback').passed, false);
+    assert.equal(readFileSync(modFile, 'utf8'), modSrc);
+
+    // Full test covering both cases passes mutationChecks
+    writeFileSync(
+      unitFile,
+      "import test from 'node:test'; import assert from 'node:assert/strict'; import { formatCompactSummaryLine } from './inspect.mjs'; test('ok', () => { assert.equal(formatCompactSummaryLine({ compaction: { status: 'Healthy' } }), 'Healthy'); assert.equal(formatCompactSummaryLine({}), 'unknown'); });\n",
+    );
+    assert.equal(evaluateVerify({ testFiles: ['summary.test.mjs'], mutationChecks: tierCMutations }, { workDir: tempDir, allowHostFallback: true }).passed, true);
+    assert.equal(readFileSync(modFile, 'utf8'), modSrc);
+    assert.equal(statSync(modFile).mtimeMs, modMtimeBefore);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('summarizeComparison prioritizes task pass rate, cost per pass, verdict, and scenario breakdown', () => {
+  const c1 = { scenarioId: 's1', tier: 'A', netCostUsd: 0.1, peakContext: 50000, finalContext: 50000, totalWasteTokens: 0, cacheHitRate: 0.5, cacheWastedTokens: 0, subagentTokens: 0, activated: false, passed: true };
+  const c2 = { ...c1, scenarioId: 's2', tier: 'C', netCostUsd: 0.2, passed: false, verifyChecks: [{ name: 'testFiles', passed: false }] };
+  const t1 = { ...c1, netCostUsd: 0.08, activated: true, passed: true };
+  const t2 = { ...c2, netCostUsd: 0.12, activated: true, passed: true, verifyChecks: [{ name: 'testFiles', passed: true }] };
+
+  const improved = summarizeComparison([c1, c2], [t1, t2]);
+  assert.equal(improved.verdict.status, 'improved');
+  assert.equal(improved.passRate.control, 0.5);
+  assert.equal(improved.passRate.treatment, 1);
+  assert.equal(improved.passRate.controlPassed, 1);
+  assert.equal(improved.passRate.controlVerified, 2);
+  assert.equal(improved.costPerPassUsd.control, 0.3);
+  assert.equal(improved.costPerPassUsd.treatment, 0.1);
+  assert.ok(improved.passingMetrics);
+  assert.equal(improved.scenarios.length, 2);
+
+  const md = formatComparisonMarkdown(improved);
+  assert.match(md, /^Verdict: IMPROVED/m);
+  assert.ok(md.indexOf('| Task pass rate |') < md.indexOf('| Net cost (USD) |'), 'Task pass rate must appear before Net cost');
+  assert.match(md, /\| Cost per passing run \| \$0\.30 \| \$0\.10 \|/);
+  assert.match(md, /\| s2 \| C \| 0\/1 \| 1\/1 \| control:testFiles \|/);
+
+  // 0 passing runs yields null costPerPassUsd and '—'
+  const regressed = summarizeComparison([c1], [{ ...t1, passed: false, verifyChecks: [{ name: 'nodeEval', passed: false }] }]);
+  assert.equal(regressed.verdict.status, 'regression');
+  assert.equal(regressed.costPerPassUsd.treatment, null);
+  assert.match(formatComparisonMarkdown(regressed), /\| Cost per passing run \| \$0\.10 \| — \|/);
+
+  const parity = summarizeComparison([c1], [t1]);
+  assert.equal(parity.verdict.status, 'parity');
+  const unverified = summarizeComparison([{ ...c1, passed: undefined }], [{ ...t1, passed: undefined }]);
+  assert.equal(unverified.verdict.status, 'unverified');
+
+  // Errored treatment trial counts as failed verified attempt -> regression, never parity
+  const errTreat = summarizeComparison([c1], [{ scenarioId: 's1', tier: 'A', arm: 'treatment', hasVerify: true, netCostUsd: 0.05, error: 'boom' }]);
+  assert.equal(errTreat.verdict.status, 'regression');
+  assert.equal(errTreat.passRate.treatment, 0);
+  assert.equal(errTreat.passRate.treatmentVerified, 1);
+
+  // Missing treatment trial -> incomplete, never parity
+  const missingTreat = summarizeComparison([c1, c1], [t1]);
+  assert.equal(missingTreat.verdict.status, 'incomplete');
+  assert.equal(missingTreat.passRate.controlVerified, 2);
+  assert.equal(missingTreat.passRate.treatmentVerified, 1);
+
+  // Stopping after a complete pair with later scenarios unrun -> incomplete (Codex #2)
+  const partialExpected = summarizeComparison([c1], [t1], {
+    expectedPairs: [
+      { scenarioId: 's1', tier: 'A', trial: 1, hasVerify: true },
+      { scenarioId: 's2', tier: 'C', trial: 1, hasVerify: true },
+    ],
+  });
+  assert.equal(partialExpected.verdict.status, 'incomplete');
+  assert.equal(partialExpected.counts.missingControl, 1);
+  assert.equal(partialExpected.counts.missingTreatment, 1);
+
+  // Control error -> incomplete, never parity
+  const errControl = summarizeComparison(
+    [{ scenarioId: 's1', tier: 'A', trial: 1, hasVerify: false, error: 'boom' }],
+    [{ scenarioId: 's1', tier: 'A', trial: 1, hasVerify: false }],
+  );
+  assert.equal(errControl.verdict.status, 'incomplete');
 });
 
 test('runBenchmark drives mock agy with control/treatment settings, multi-turn resume, and --max-usd cap', () => {
@@ -217,7 +1120,7 @@ test('runBenchmark drives mock agy with control/treatment settings, multi-turn r
 
     const mockScript = `
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const args = process.argv.slice(2);
 if (args[0] === 'plugin' && args[1] === 'list') {
@@ -227,8 +1130,9 @@ if (args[0] === 'plugin' && args[1] === 'list') {
 const val = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };
 let convId = val('--conversation');
 // Like Antigravity: a plugin staged in the workspace's .agents/plugins/ loads and its hooks run.
-const staged = join(process.cwd(), '.agents', 'plugins', 'context-monitor');
+const staged = join(process.cwd(), '.agents', 'plugins', 'context-monitor-bench');
 const enabled = existsSync(join(staged, 'hooks.json'));
+const stagedManifest = enabled ? JSON.parse(readFileSync(join(staged, 'plugin.json'), 'utf8')) : null;
 const hookScript = enabled ? join(staged, 'hooks', 'context-hooks.mjs') : process.env.MOCK_GLOBAL_HOOK || '';
 if (hookScript) spawnSync(process.execPath, [hookScript, 'PreInvocation'], { input: '{}', env: process.env });
 if (!convId) {
@@ -236,7 +1140,7 @@ if (!convId) {
   const tag = enabled ? '1111' : '0000';
   convId = hex + '-' + tag + '-4000-8000-' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0');
 }
-appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ args, convId, enabled }) + '\\n');
+appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ args, convId, enabled, stagedName: stagedManifest?.name || null }) + '\\n');
 const logsDir = join(${JSON.stringify(appDataDir)}, 'brain', convId, '.system_generated', 'logs');
 mkdirSync(logsDir, { recursive: true });
 const lines = [
@@ -281,6 +1185,7 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
       workRepo,
       '--max-usd',
       '0.10',
+      '--allow-unsafe-shell-verifier',
     ]);
     const res = runBenchmark(opts);
     assert.equal(res.stoppedByBudget, true);
@@ -329,7 +1234,10 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
     // The treatment ran the checkout staged in its workspace; the control ran without it.
     assert.equal(fullPair.controlRuns[0].pluginLoaded, false);
     assert.equal(fullPair.treatmentRuns[0].pluginLoaded, true);
-    for (const call of readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l))) {
+    const pairCalls = readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(pairCalls.at(-1).stagedName, 'context-monitor-bench');
+    assert.equal(JSON.parse(readFileSync(join(repoDir, 'plugin.json'), 'utf8')).name, 'context-monitor');
+    for (const call of pairCalls) {
       assert.ok(!call.args.includes('--settings'), 'no undocumented settings keys');
     }
 
@@ -354,6 +1262,9 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
     // An enabled copy in the user's profile would load in both arms: refuse to run.
     withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-monitor', enabled: true, path: '/home/u/.gemini/config/plugins/context-monitor' }]) }, () => {
       assert.throws(() => runBenchmark(runArgs()), /installed and enabled in your profile .*agy plugin disable context-monitor/);
+    });
+    withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-monitor-bench', enabled: true, path: '/home/u/.gemini/config/plugins/context-monitor-bench' }]) }, () => {
+      assert.throws(() => runBenchmark(runArgs()), /installed and enabled in your profile .*agy plugin disable context-monitor-bench/);
     });
     withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-monitor', enabled: false }]) }, () => {
       assert.equal(runBenchmark(runArgs()).counts.treatment, 1);
@@ -431,12 +1342,288 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
         { id: 'p2', tier: 'A', suites: ['smoke'], turns: ['two'], verify: null },
       ]),
     );
-    const plain = runBenchmark(runArgs(['--scenarios', twoScenarioPath, '--worktree-base', plainDir, '--max-usd', '5']));
+    const plain = runBenchmark(runArgs(['--scenarios', twoScenarioPath, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-shell-verifier']));
     assert.equal(plain.counts.controlErrors + plain.counts.treatmentErrors, 0, JSON.stringify(plain.controlRuns));
     assert.deepEqual(plain.controlRuns.map((r) => r.pluginLoaded), [false, false]);
     assert.deepEqual(plain.treatmentRuns.map((r) => r.pluginLoaded), [true, true]);
     assert.equal(plain.controlRuns[0].passed, true, 'the copy has the base folder\'s files');
     assert.ok(!existsSync(join(plainDir, '.agents')), 'nothing staged in the caller\'s folder');
+
+    // Structured verify + allowEdits + --fail-on-regression
+    const editMockAgy = join(tempDir, 'edit-mock-agy.mjs');
+    writeFileSync(
+      editMockAgy,
+      `
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === 'plugin' && args[1] === 'list') { process.stdout.write('[]'); process.exit(0); }
+const val = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };
+const staged = join(process.cwd(), '.agents', 'plugins', 'context-monitor-bench');
+const enabled = existsSync(join(staged, 'hooks.json'));
+if (enabled) spawnSync(process.execPath, [join(staged, 'hooks', 'context-hooks.mjs'), 'PreInvocation'], { input: '{}', env: process.env });
+const convId = (enabled ? '22222222' : '11111111') + '-0000-4000-8000-' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0');
+appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ args, convId, enabled }) + '\\n');
+if (!enabled && args.includes('--mode')) {
+  writeFileSync(join(process.cwd(), 'notes.txt'), 'updated');
+}
+const answer = enabled ? 'wrong answer' : '120K tokens, 0% cache hit, below_band compaction status';
+const logsDir = join(${JSON.stringify(appDataDir)}, 'brain', convId, '.system_generated', 'logs');
+mkdirSync(logsDir, { recursive: true });
+writeFileSync(join(logsDir, 'transcript_full.jsonl'), [
+  JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: val('-p') }),
+  JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-04T10:00:00Z', model: 'gemini-4-neon-high', input_tokens: 120000, cache_read_tokens: 0, output_tokens: 100, content: answer }),
+].join('\\n'));
+process.stdout.write(JSON.stringify({ conversationId: convId, response: answer }) + '\\n');
+`,
+    );
+    const editScenarioPath = join(tempDir, 'edit-scenario.json');
+    writeFileSync(
+      editScenarioPath,
+      JSON.stringify([
+        {
+          id: 'edit-check',
+          tier: 'C',
+          suites: ['smoke'],
+          allowEdits: true,
+          turns: ['update notes.txt'],
+          verify: {
+            requireModifiedFiles: ['notes.txt'],
+            responsePatterns: ['120K'],
+            contextAudit: { checkUsage: true, checkCacheHit: true, checkCompactionTarget: true },
+          },
+        },
+      ]),
+    );
+    // Legacy shell verify.command refuses to run before invoking agy unless --allow-unsafe-shell-verifier is set (even with --allow-unsafe-host-verifier)
+    const shellScenarioPath = join(tempDir, 'shell-scenario.json');
+    writeFileSync(
+      shellScenarioPath,
+      JSON.stringify([{ id: 'shell-cmd', tier: 'C', suites: ['smoke'], allowEdits: false, turns: ['go'], verify: 'true' }]),
+    );
+    assert.throws(
+      () =>
+        runBenchmark({
+          ...parseBenchArgs([
+            'run', '--suite', 'smoke', '--scenarios', shellScenarioPath, '--agy-bin', editMockAgy,
+            '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-host-verifier',
+          ]),
+          osSandbox: 'sandbox-exec',
+        }),
+      /Legacy shell verify\.command runs in an unrestricted host shell/i,
+    );
+
+    // Missing full OS sandbox fails closed before invoking agy when running edits/code verifiers (Follow-up #1)
+    const callsCountBeforePreflight = readFileSync(callsLog, 'utf8').trim().split('\n').length;
+    assert.throws(
+      () =>
+        runBenchmark({
+          ...parseBenchArgs([
+            'run', '--suite', 'smoke', '--scenarios', editScenarioPath, '--agy-bin', editMockAgy,
+            '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5',
+          ]),
+          osSandbox: 'none',
+        }),
+      /OS-level filesystem \+ network sandbox unavailable/i,
+    );
+    assert.equal(readFileSync(callsLog, 'utf8').trim().split('\n').length, callsCountBeforePreflight);
+
+    const editRes = runBenchmark(
+      parseBenchArgs([
+        'run', '--suite', 'smoke', '--scenarios', editScenarioPath, '--agy-bin', editMockAgy,
+        '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-host-verifier',
+      ]),
+    );
+    assert.equal(editRes.controlRuns[0].passed, true);
+    assert.equal(editRes.treatmentRuns[0].passed, false);
+    assert.equal(editRes.verdict.status, 'regression');
+    const editCalls = readFileSync(callsLog, 'utf8').trim().split('\n').slice(-2).map((l) => JSON.parse(l));
+    assert.ok(
+      editCalls[0].args.includes('--sandbox') &&
+        editCalls[0].args.includes('--mode') &&
+        editCalls[0].args.includes('accept-edits') &&
+        editCalls[0].args.includes('--dangerously-skip-permissions'),
+    );
+
+    assert.equal(parseBenchArgs(['run', '--fail-on-regression']).failOnRegression, true);
+    const exitReg = benchMain([
+      'run', '--suite', 'smoke', '--scenarios', editScenarioPath, '--agy-bin', editMockAgy,
+      '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-host-verifier', '--fail-on-regression', '--json',
+    ]);
+    assert.equal(exitReg, 2);
+
+    // Errored treatment run must not produce parity or exit 0 under --fail-on-regression
+    const treatErrMockAgy = join(tempDir, 'treat-err-agy.mjs');
+    writeFileSync(
+      treatErrMockAgy,
+      `
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === 'plugin' && args[1] === 'list') { process.stdout.write('[]'); process.exit(0); }
+const staged = join(process.cwd(), '.agents', 'plugins', 'context-monitor-bench');
+const enabled = existsSync(join(staged, 'hooks.json'));
+if (enabled) {
+  spawnSync(process.execPath, [join(staged, 'hooks', 'context-hooks.mjs'), 'PreInvocation'], { input: '{}', env: process.env });
+  process.stderr.write('treatment crashed');
+  process.exit(1);
+}
+const convId = '33333333-0000-4000-8000-' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0');
+writeFileSync(join(process.cwd(), 'notes.txt'), 'updated');
+const logsDir = join(${JSON.stringify(appDataDir)}, 'brain', convId, '.system_generated', 'logs');
+mkdirSync(logsDir, { recursive: true });
+writeFileSync(join(logsDir, 'transcript_full.jsonl'), [
+  JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' }),
+  JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-04T10:00:00Z', model: 'gemini-4-neon-high', input_tokens: 120000, cache_read_tokens: 0, output_tokens: 100, content: '120K tokens, 0% cache hit, below_band compaction status' }),
+].join('\\n'));
+process.stdout.write(JSON.stringify({ conversationId: convId, response: '120K tokens, 0% cache hit, below_band compaction status' }) + '\\n');
+`,
+    );
+    const exitTreatErr = benchMain([
+      'run', '--suite', 'smoke', '--scenarios', editScenarioPath, '--agy-bin', treatErrMockAgy,
+      '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-host-verifier', '--fail-on-regression', '--json',
+    ]);
+    assert.equal(exitTreatErr, 2);
+
+    // Multi-arm --ablate + stress setupFixtures + env + seedQuota firing real quotaPressureNudge
+    const fxDir = mkdtempSync(join(tempDir, 'fx-'));
+    try {
+      const created = materializeSetupFixtures(fxDir, [
+        {
+          path: 'logs/telemetry.log',
+          kind: 'repeatedLog',
+          repeat: 20,
+          fillerLine: 'INFO ok',
+          injectLines: [{ at: 5, line: 'ERROR ERR_X' }],
+        },
+      ]);
+      assert.ok(created.has('logs/telemetry.log'));
+      const lines = readFileSync(join(fxDir, 'logs', 'telemetry.log'), 'utf8').trim().split('\n');
+      assert.equal(lines.length, 20);
+      assert.equal(lines[5], 'ERROR ERR_X');
+      assert.throws(() => materializeSetupFixtures(fxDir, [{ path: '../escape.txt', kind: 'text', content: 'x' }]), /path traversal/);
+    } finally {
+      rmSync(fxDir, { recursive: true, force: true });
+    }
+
+    const stressMockAgy = join(tempDir, 'stress-mock-agy.mjs');
+    writeFileSync(
+      stressMockAgy,
+      `
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === 'plugin' && args[1] === 'list') { process.stdout.write('[]'); process.exit(0); }
+const val = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };
+const staged = join(process.cwd(), '.agents', 'plugins', 'context-monitor-bench');
+const enabled = existsSync(join(staged, 'hooks.json'));
+let convId = val('--conversation') || ((enabled ? '44444444' : '55555555') + '-0000-4000-8000-' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0'));
+const logsDir = join(${JSON.stringify(appDataDir)}, 'brain', convId, '.system_generated', 'logs');
+mkdirSync(logsDir, { recursive: true });
+const tPath = join(logsDir, 'transcript_full.jsonl');
+const prev = existsSync(tPath) ? readFileSync(tPath, 'utf8').trim().split('\\n').filter(Boolean).map(JSON.parse) : [];
+let hookOut = {};
+if (enabled) {
+  const hookRes = spawnSync(
+    process.execPath,
+    [join(staged, 'hooks', 'context-hooks.mjs'), 'PreInvocation'],
+    { input: JSON.stringify({ conversationId: convId, transcriptPath: tPath }), encoding: 'utf8', env: process.env },
+  );
+  try { hookOut = JSON.parse(hookRes.stdout || '{}'); } catch {}
+}
+const injected = hookOut?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({
+  convId, enabled, injected,
+  betaFile: process.env.AGY_CTX_BETA_CONFIG,
+  hookDir: process.env.AGY_CTX_HOOK_STATE_DIR,
+  customEnv: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE || '',
+  hasLog: existsSync(join(process.cwd(), 'logs/app.log')),
+}) + '\\n');
+const nextSteps = [...prev, { step_index: prev.length, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: val('-p') }];
+if (injected) nextSteps.push({ step_index: nextSteps.length, type: 'SYSTEM_MESSAGE', content: injected });
+const answer = 'ERR_SEED_1 found';
+nextSteps.push({
+  step_index: nextSteps.length,
+  type: 'PLANNER_RESPONSE',
+  created_at: '2026-12-05T10:00:00Z',
+  model: 'gemini-4-neon-high',
+  input_tokens: 60000,
+  cache_read_tokens: 0,
+  output_tokens: 100,
+  content: answer,
+});
+writeFileSync(tPath, nextSteps.map((s) => JSON.stringify(s)).join('\\n'));
+process.stdout.write(JSON.stringify({ conversationId: convId, response: answer }) + '\\n');
+`,
+    );
+    const stressScenarioPath = join(tempDir, 'stress-scenario.json');
+    writeFileSync(
+      stressScenarioPath,
+      JSON.stringify([
+        {
+          id: 'stress-mock',
+          tier: 'C',
+          suites: ['stress'],
+          env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '48k' },
+          seedQuota: { fiveHourRemaining: 0.12, weeklyRemaining: 0.65 },
+          setupFixtures: [
+            { path: 'logs/app.log', kind: 'repeatedLog', repeat: 5, fillerLine: 'INFO ok', injectLines: [{ at: 2, line: 'ERR_SEED_1' }] },
+          ],
+          turns: ['turn 1', 'turn 2'],
+          verify: { responsePatterns: ['ERR_SEED_1'] },
+        },
+      ]),
+    );
+    const ablateRes = runBenchmark(
+      parseBenchArgs([
+        'run', '--suite', 'stress', '--scenarios', stressScenarioPath, '--ablate', 'none;quotaPressureNudge',
+        '--agy-bin', stressMockAgy, '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '10',
+      ]),
+    );
+    assert.equal(ablateRes.ablationMode, true);
+    assert.equal(ablateRes.overallVerdict.status, 'parity');
+    assert.equal(ablateRes.ablations.length, 2);
+    assert.equal(ablateRes.ablations[0].label, 'none');
+    assert.equal(ablateRes.ablations[0].nudges.treatmentTotal, 0);
+    assert.equal(ablateRes.ablations[1].label, 'quotaPressureNudge');
+    assert.equal(ablateRes.ablations[1].nudges.treatmentByFlag.quotaPressureNudge, 1);
+
+    const stressCalls = readFileSync(callsLog, 'utf8').trim().split('\n').slice(-6).map((l) => JSON.parse(l));
+    assert.ok(stressCalls.every((c) => c.customEnv === '48k' && c.hasLog === true));
+    assert.equal(new Set(stressCalls.map((c) => c.hookDir)).size, 3, 'each arm gets isolated AGY_CTX_HOOK_STATE_DIR');
+    assert.match(formatAblationMarkdown(ablateRes), /\| quotaPressureNudge \| parity \|/);
+
+    // --fail-on-regression exits 2 in --ablate mode if any arm regresses
+    const ablateRegExit = benchMain([
+      'run', '--suite', 'stress', '--scenarios', stressScenarioPath, '--ablate', 'none;quotaPressureNudge',
+      '--agy-bin', treatErrMockAgy, '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '10', '--fail-on-regression', '--json',
+    ]);
+    assert.equal(ablateRegExit, 2);
+
+    // --max-usd 0 --fail-on-regression must exit 2 instead of 0 on unverified zero-trial result (Codex #2)
+    const zeroBudgetExit = benchMain([
+      'run', '--suite', 'stress', '--scenarios', stressScenarioPath,
+      '--agy-bin', stressMockAgy, '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '0', '--fail-on-regression', '--json',
+    ]);
+    assert.equal(zeroBudgetExit, 2);
+
+    // Budget stop after one complete pair out of two planned scenarios must also exit 2 under --fail-on-regression
+    const partialBudgetScenarioPath = join(tempDir, 'partial-budget-scenarios.json');
+    writeFileSync(
+      partialBudgetScenarioPath,
+      JSON.stringify([
+        { id: 's1', tier: 'C', suites: ['stress'], turns: ['t1'], verify: { responsePatterns: ['ERR_SEED_1'] } },
+        { id: 's2', tier: 'C', suites: ['stress'], turns: ['t1'], verify: { responsePatterns: ['ERR_SEED_1'] } },
+      ]),
+    );
+    const partialBudgetExit = benchMain([
+      'run', '--suite', 'stress', '--scenarios', partialBudgetScenarioPath,
+      '--agy-bin', stressMockAgy, '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '0.5', '--fail-on-regression', '--json',
+    ]);
+    assert.equal(partialBudgetExit, 2);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
