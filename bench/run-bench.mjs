@@ -479,6 +479,7 @@ export function minimalVerifierEnv(
     PATH: nodeBin,
     LANG: 'C.UTF-8',
     LC_ALL: 'C.UTF-8',
+    OPENSSL_CONF: '/dev/null',
     NODE_NO_WARNINGS: '1',
     ...extraEnv,
   };
@@ -513,26 +514,82 @@ export function resolveTestIsolationFlag(
   return '';
 }
 
+const TRUSTED_BWRAP_PATHS = ['/usr/bin/bwrap', '/bin/bwrap', '/usr/local/bin/bwrap'];
+const LINUX_RUNTIME_RO_PATHS = [
+  '/usr',
+  '/lib',
+  '/lib64',
+  '/lib32',
+  '/bin',
+  '/etc/ld.so.cache',
+  '/etc/ld.so.conf',
+  '/etc/ld.so.conf.d',
+  '/etc/localtime',
+];
+let cachedBwrapPath;
 let cachedOsSandbox = null;
+
+/** Resolve a trusted absolute Bubblewrap binary path independently of verifier PATH. */
+export function resolveBwrapPath({ hostPath = process.env.PATH, exists = existsSync } = {}) {
+  for (const candidate of TRUSTED_BWRAP_PATHS) {
+    if (exists(candidate)) return candidate;
+  }
+  for (const dir of String(hostPath || '').split(':').filter(Boolean)) {
+    if (!isAbsolute(dir)) continue;
+    const candidate = join(dir, 'bwrap');
+    if (exists(candidate)) return candidate;
+  }
+  return '';
+}
+
+function getHostBwrapPath() {
+  if (cachedBwrapPath === undefined) {
+    cachedBwrapPath = resolveBwrapPath();
+  }
+  return cachedBwrapPath;
+}
+
+function linuxRuntimeBindArgs({ nodePrefix = '', nodeBinDir = '', hostExists = existsSync } = {}) {
+  const bindArgs = ['--unshare-all', '--die-with-parent', '--new-session'];
+  const covered = (p) => p === '/usr' || p.startsWith('/usr/') || p === '/bin' || p.startsWith('/bin/');
+  for (const p of LINUX_RUNTIME_RO_PATHS) {
+    if (hostExists(p)) bindArgs.push('--ro-bind', p, p);
+  }
+  for (const extra of [...new Set([nodePrefix, nodeBinDir])].filter(Boolean)) {
+    if (!covered(extra) && hostExists(extra)) {
+      bindArgs.push('--ro-bind', extra, extra);
+    }
+  }
+  bindArgs.push('--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp');
+  return bindArgs;
+}
 
 function detectOsSandbox() {
   if (cachedOsSandbox) return cachedOsSandbox;
   const probeEnv = minimalVerifierEnv(process.cwd());
   if (process.platform === 'darwin') {
-    const r = spawnSync(
-      '/usr/bin/sandbox-exec',
-      ['-p', '(version 1)(allow default)(deny network*)', '/usr/bin/true'],
-      { encoding: 'utf8', env: probeEnv, timeout: 5_000 },
-    );
+    const profile =
+      '(version 1)(deny default)(allow process-exec (literal "/usr/bin/true"))(allow process-info* (target self))(allow file-read-metadata)(allow file-map-executable (subpath "/usr") (subpath "/System"))(allow file-read* (literal "/") (subpath "/usr") (subpath "/System") (subpath "/private/var/db"))';
+    const r = spawnSync('/usr/bin/sandbox-exec', ['-p', profile, '/usr/bin/true'], {
+      encoding: 'utf8',
+      env: probeEnv,
+      timeout: 5_000,
+    });
     cachedOsSandbox = r.status === 0 && !r.error ? 'sandbox-exec' : 'none';
     return cachedOsSandbox;
   }
   if (process.platform === 'linux') {
-    const bwrap = spawnSync(
-      'bwrap',
-      ['--unshare-all', '--die-with-parent', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--', '/bin/true'],
-      { encoding: 'utf8', env: probeEnv, timeout: 5_000 },
-    );
+    const bwrapBin = getHostBwrapPath();
+    const trueBin = existsSync('/usr/bin/true') ? '/usr/bin/true' : existsSync('/bin/true') ? '/bin/true' : '';
+    if (!bwrapBin || !trueBin) {
+      cachedOsSandbox = 'none';
+      return cachedOsSandbox;
+    }
+    const bwrap = spawnSync(bwrapBin, [...linuxRuntimeBindArgs(), '--', trueBin], {
+      encoding: 'utf8',
+      env: probeEnv,
+      timeout: 5_000,
+    });
     cachedOsSandbox = bwrap.status === 0 && !bwrap.error ? 'bwrap' : 'none';
     return cachedOsSandbox;
   }
@@ -549,6 +606,8 @@ export function buildVerifierLaunch(
     osSandbox = detectOsSandbox(),
     nodePath = process.execPath,
     nodeRealPath = '',
+    bwrapPath = '',
+    hostExists = existsSync,
   } = {},
 ) {
   let readRoot;
@@ -569,46 +628,51 @@ export function buildVerifierLaunch(
   const nodeBinDir = dirname(nodePath);
 
   if (platform === 'darwin' && osSandbox === 'sandbox-exec') {
-    const allowReads = [...new Set([readRoot, nodePrefix, nodeBinDir])];
-    const readRules = allowReads.map((p) => `(allow file-read-data (subpath ${JSON.stringify(p)}))`).join('');
-    const execRules = [...new Set([nodeReal, nodePath])].map((p) => `(allow process-exec (literal ${JSON.stringify(p)}))`).join('');
+    const brewRoot = nodeReal.startsWith('/opt/homebrew/')
+      ? '/opt/homebrew'
+      : nodeReal.startsWith('/usr/local/Cellar/')
+        ? '/usr/local'
+        : '';
+    const brewSubpaths = brewRoot ? [join(brewRoot, 'opt'), join(brewRoot, 'lib'), join(brewRoot, 'Cellar')] : [];
+    const allowReads = [
+      ...new Set([
+        readRoot,
+        nodePrefix,
+        nodeBinDir,
+        ...brewSubpaths,
+        '/usr/lib',
+        '/usr/share/zoneinfo',
+        '/System/Library',
+        '/System/Volumes/Preboot/Cryptexes',
+        '/Library/Apple',
+        '/private/var/db/timezone',
+        '/private/var/db/dyld',
+        '/dev',
+      ]),
+    ];
+    const readSubpaths = allowReads.map((p) => `(subpath ${JSON.stringify(p)})`).join(' ');
+    const execRules = [...new Set([nodeReal, nodePath])]
+      .map((p) => `(literal ${JSON.stringify(p)})`)
+      .join(' ');
     const profile =
-      '(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal "/dev/null"))(deny process-exec*)' +
-      execRules +
-      '(deny file-read-data (subpath "/Users") (subpath "/tmp") (subpath "/private/tmp") (subpath "/var/folders") (subpath "/private/var/folders"))' +
-      readRules;
+      `(version 1)(deny default)(allow process-exec ${execRules})(allow process-info* (target self))(allow signal (target self))(allow sysctl-read)(allow dynamic-code-generation)(allow file-read-metadata)(allow file-write* (literal "/dev/null"))(allow file-map-executable ${readSubpaths})(allow file-read* (literal "/") ${readSubpaths})`;
     return { command: '/usr/bin/sandbox-exec', args: ['-p', profile, nodePath, ...nodeArgs], osSandbox: 'sandbox-exec' };
   }
 
   if (platform === 'linux' && osSandbox === 'bwrap') {
+    const bwrapBin = bwrapPath || getHostBwrapPath() || TRUSTED_BWRAP_PATHS[0];
     const bindArgs = [
-      '--unshare-all',
-      '--die-with-parent',
-      '--ro-bind',
-      '/',
-      '/',
-      '--tmpfs',
-      '/tmp',
-      '--tmpfs',
-      '/home',
-      '--tmpfs',
-      '/root',
-      '--tmpfs',
-      '/var',
-      '--tmpfs',
-      '/run',
+      ...linuxRuntimeBindArgs({ nodePrefix, nodeBinDir, hostExists }),
       '--ro-bind',
       readRoot,
       readRoot,
+      '--chdir',
+      readRoot,
+      '--',
+      nodePath,
+      ...nodeArgs,
     ];
-    if (
-      nodePrefix !== readRoot &&
-      ['/home/', '/tmp/', '/root/', '/var/', '/run/'].some((pfx) => nodePrefix.startsWith(pfx))
-    ) {
-      bindArgs.push('--ro-bind', nodePrefix, nodePrefix);
-    }
-    bindArgs.push('--dev', '/dev', '--proc', '/proc', '--chdir', readRoot, '--', nodePath, ...nodeArgs);
-    return { command: 'bwrap', args: bindArgs, osSandbox: 'bwrap' };
+    return { command: bwrapBin, args: bindArgs, osSandbox: 'bwrap' };
   }
 
   return { command: nodePath, args: nodeArgs, osSandbox: 'none' };
@@ -648,13 +712,36 @@ function runSandboxedNode(
 }
 
 const COMPACTION_STATUS_PATTERNS = {
-  below_band: /\b(?:below[_ -]?band|healthy|no\s+need\s+to\s+compact|not\s+ready\s+to\s+compact|below\s+(?:optimal\s+)?(?:band|target))\b/i,
+  below_band: /\b(?:below[_ -]?band|healthy|no\s+need\s+to\s+compact|not\s+(?:yet\s+)?ready\s+to\s+compact|below\s+(?:optimal\s+)?(?:band|target))\b/i,
   in_band: /\b(?:in[_ -]?band|near[- ]optimal|within\s+(?:the\s+)?band)\b/i,
   good_window: /\b(?:good[_ -]?window|cheap\s+to\s+compact|good\s+time\s+to\s+compact)\b/i,
   compact_ready: /\b(?:compact[_ -]?ready|ready\s+to\s+compact|should\s+compact)\b/i,
   window_below_floor: /\b(?:window[_ -]?below[_ -]?floor|below\s+floor|floor\s+above\s+cap)\b/i,
   unknown: /\b(?:unknown|no\s+(?:learned\s+)?target|not\s+enough|insufficient|unavailable)\b/i,
 };
+
+/** Extract non-overlapping compaction status keys, giving longer/negated phrases precedence. */
+export function extractCompactionStatuses(text = '') {
+  const s = String(text || '');
+  const matches = [];
+  for (const [key, baseRe] of Object.entries(COMPACTION_STATUS_PATTERNS)) {
+    const flags = baseRe.flags.includes('g') ? baseRe.flags : `${baseRe.flags}g`;
+    const re = new RegExp(baseRe.source, flags);
+    for (const m of s.matchAll(re)) {
+      if (m.index == null || !m[0]) continue;
+      matches.push({ key, start: m.index, end: m.index + m[0].length, len: m[0].length });
+    }
+  }
+  matches.sort((a, b) => b.len - a.len || a.start - b.start);
+  const accepted = [];
+  const statuses = new Set();
+  for (const cand of matches) {
+    if (accepted.some((acc) => cand.start < acc.end && cand.end > acc.start)) continue;
+    accepted.push(cand);
+    statuses.add(cand.key);
+  }
+  return statuses;
+}
 
 function splitAuditClauses(text) {
   return String(text || '')
@@ -840,9 +927,8 @@ export function verifyContextAudit(responseText = '', snapshot = null, report = 
     const comp = snap?.compaction || {};
     const target = Number(comp.target) || 0;
     const status = String(comp.status || 'unknown');
-    const conflictingStatus = Object.entries(COMPACTION_STATUS_PATTERNS).find(
-      ([key, re]) => key !== status && re.test(compText),
-    )?.[0];
+    const detectedStatuses = extractCompactionStatuses(compText);
+    const conflictingStatus = [...detectedStatuses].find((key) => key !== status);
     if (!compText) {
       return { passed: false, detail: `missing compaction clause (expected target ~${target} or status ${status})` };
     }
@@ -857,16 +943,14 @@ export function verifyContextAudit(responseText = '', snapshot = null, report = 
           (band && got >= band[0] && got <= band[1]),
       );
       const pctMatch = limitTokens > 0 && compPcts.some((got) => Math.abs(got - target / limitTokens) <= 0.05);
-      const statusRe = COMPACTION_STATUS_PATTERNS[status];
-      const statusMatch = Boolean(statusRe && statusRe.test(compText));
+      const statusMatch = detectedStatuses.has(status);
       const passed = tokMatch || pctMatch || statusMatch;
       return {
         passed,
         detail: passed ? 'compaction target/status matched' : `expected compaction target ~${target} or status ${status}`,
       };
     }
-    const statusRe = COMPACTION_STATUS_PATTERNS[status];
-    const passed = Boolean((statusRe && statusRe.test(compText)) || COMPACTION_STATUS_PATTERNS.unknown.test(compText));
+    const passed = detectedStatuses.has(status) || detectedStatuses.has('unknown');
     return {
       passed,
       detail: passed ? 'unlearned compaction status matched' : `expected compaction mention and status (${status})`,
@@ -1104,30 +1188,31 @@ export function hasTapAssertionFailure(tapStdout = '') {
   );
 }
 
-/** Extract numeric counts associated with a label without truncating formatted integers or decimals. */
+/** Extract numeric counts associated with a label, preserving signs and rejecting formatted/scaled mismatches. */
 export function extractLabeledCounts(text = '', label = '') {
   const esc = escapeRegExp(label);
   const s = String(text || '');
   const out = [];
-  const toNumber = (rawNum, suffix = '') => {
+  const toNumber = (sign = '', rawNum = '', suffix = '') => {
     const base = Number(String(rawNum).replace(/,/g, ''));
     const mult = suffix.toLowerCase() === 'm' ? 1_000_000 : suffix.toLowerCase() === 'k' ? 1_000 : 1;
-    return base * mult;
+    const signed = sign ? -base : base;
+    return signed * mult;
   };
   const fwdRe = new RegExp(
-    `(?:^|[^A-Za-z0-9_])${esc}(?![A-Za-z0-9_])[^0-9\\n,;]{1,30}?(?<![\\d.]|\\d,)(\\d{1,3}(?:,\\d{3})+|\\d+(?:\\.\\d+)?)([km])?(?![\\d.]|,\\d|[a-zA-Z])`,
+    `(?:^|[^A-Za-z0-9_])${esc}(?![A-Za-z0-9_])[^0-9\\n,;]{1,30}?(?<![\\d.]|\\d,)([-\\u2212]?)(\\d{1,3}(?:,\\d{3})+|\\d+(?:\\.\\d+)?)([km])?(?![\\d.]|,\\d|[a-zA-Z])`,
     'gi',
   );
   for (const m of s.matchAll(fwdRe)) {
-    const val = toNumber(m[1], m[2] || '');
+    const val = toNumber(m[1], m[2], m[3] || '');
     if (Number.isFinite(val)) out.push(val);
   }
   const revRe = new RegExp(
-    `(?<![\\d.]|\\d,)(\\d{1,3}(?:,\\d{3})+|\\d+(?:\\.\\d+)?)([km])?(?![\\d.]|,\\d)[\`*_]*\\s*(?:×|(?<![a-zA-Z])x\\b|(?:occurrences?|times?|entries?|errors?|instances?)\\s+(?:of|for))\\s*[\`*_]*${esc}(?![A-Za-z0-9_])`,
+    `(?<![\\d.]|\\d,|[-\\u2212])([-\\u2212]?)(\\d{1,3}(?:,\\d{3})+|\\d+(?:\\.\\d+)?)([km])?(?![\\d.]|,\\d)[\`*_]*\\s*(?:×|(?<![a-zA-Z])x\\b|(?:occurrences?|times?|entries?|errors?|instances?)\\s+(?:of|for))\\s*[\`*_]*${esc}(?![A-Za-z0-9_])`,
     'gi',
   );
   for (const m of s.matchAll(revRe)) {
-    const val = toNumber(m[1], m[2] || '');
+    const val = toNumber(m[1], m[2], m[3] || '');
     if (Number.isFinite(val)) out.push(val);
   }
   return out;
@@ -1159,29 +1244,37 @@ export function evaluateVerify(verify, ctx = {}) {
   const checks = [];
 
   if (spec.command) {
-    let respDir = '';
-    const extraEnv = {};
-    try {
-      if (finalResponse) {
-        respDir = mkdtempSync(join(tmpdir(), 'agy-bench-resp-'));
-        const respFile = join(respDir, 'response.txt');
-        writeFileSync(respFile, finalResponse);
-        extraEnv.AGY_BENCH_RESPONSE_FILE = respFile;
-      }
-      const res = spawnSync(spec.command, {
-        cwd: workDir,
-        shell: true,
-        encoding: 'utf8',
-        env: minimalVerifierEnv(workDir, { extraEnv }),
-      });
-      const passed = res.status === 0;
+    if (!sandboxOpts.allowHostFallback) {
       checks.push({
         name: 'command',
-        passed,
-        detail: passed ? 'command exited 0' : (res.stderr || res.stdout || `exited ${res.status}`).trim().slice(0, 200),
+        passed: false,
+        detail: 'Legacy shell verify.command runs outside the verifier sandbox; pass --allow-unsafe-host-verifier (allowHostFallback: true) to opt in',
       });
-    } finally {
-      if (respDir) rmSync(respDir, { recursive: true, force: true });
+    } else {
+      let respDir = '';
+      const extraEnv = {};
+      try {
+        if (finalResponse) {
+          respDir = mkdtempSync(join(tmpdir(), 'agy-bench-resp-'));
+          const respFile = join(respDir, 'response.txt');
+          writeFileSync(respFile, finalResponse);
+          extraEnv.AGY_BENCH_RESPONSE_FILE = respFile;
+        }
+        const res = spawnSync(spec.command, {
+          cwd: workDir,
+          shell: true,
+          encoding: 'utf8',
+          env: minimalVerifierEnv(workDir, { extraEnv }),
+        });
+        const passed = res.status === 0;
+        checks.push({
+          name: 'command',
+          passed,
+          detail: passed ? 'command exited 0' : (res.stderr || res.stdout || `exited ${res.status}`).trim().slice(0, 200),
+        });
+      } finally {
+        if (respDir) rmSync(respDir, { recursive: true, force: true });
+      }
     }
   }
 
@@ -1274,7 +1367,7 @@ export function evaluateVerify(verify, ctx = {}) {
   if (spec.responseCounts && typeof spec.responseCounts === 'object') {
     for (const [label, expected] of Object.entries(spec.responseCounts)) {
       const counts = extractLabeledCounts(finalResponse, label);
-      const passed = counts.length > 0 && counts.every((n) => Number.isInteger(n) && n === expected);
+      const passed = counts.length > 0 && counts.every((n) => Number.isInteger(n) && n >= 0 && n === expected);
       checks.push({
         name: `responseCount:${label}`,
         passed,
@@ -2082,6 +2175,15 @@ export function runBenchmark(opts) {
       totalTurns: plan.reduce((a, p) => a + p.turns, 0),
       plan,
     };
+  }
+
+  const needsShellVerifier =
+    !opts.allowUnsafeHostVerifier &&
+    scenarios.some((s) => typeof s.verify === 'string' || Boolean(s.verify?.command));
+  if (needsShellVerifier) {
+    throw new Error(
+      'Legacy shell verify.command runs outside the verifier sandbox; pass --allow-unsafe-host-verifier to opt in',
+    );
   }
 
   const needsVerifierSandbox =

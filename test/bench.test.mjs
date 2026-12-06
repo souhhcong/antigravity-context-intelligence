@@ -8,6 +8,7 @@ import { repoDir } from './helpers/zip.mjs';
 import {
   buildVerifierLaunch,
   evaluateVerify,
+  extractCompactionStatuses,
   extractConversationId,
   extractFinalResponse,
   extractLabeledCounts,
@@ -23,6 +24,7 @@ import {
   parseAblationSpec,
   parseBenchArgs,
   parseTapFailures,
+  resolveBwrapPath,
   resolveTestIsolationFlag,
   runBenchmark,
   scoreTranscript,
@@ -333,9 +335,16 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     writeFileSync(passTest, "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n");
     writeFileSync(failTest, "import test from 'node:test'; import assert from 'node:assert/strict'; test('bad', () => assert.equal(1, 2));\n");
 
-    const cmdRes = evaluateVerify(
+    const cmdBlocked = evaluateVerify(
       `node -e "const fs=require('fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
       { workDir: tempDir, finalResponse: 'hello world' },
+    );
+    assert.equal(cmdBlocked.passed, false);
+    assert.match(cmdBlocked.checks[0].detail, /allow-unsafe-host-verifier/i);
+
+    const cmdRes = evaluateVerify(
+      `node -e "const fs=require('fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
+      { workDir: tempDir, finalResponse: 'hello world', allowHostFallback: true },
     );
     assert.equal(cmdRes.passed, true);
 
@@ -530,6 +539,26 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     assert.equal(compDriftMix.passed, false);
     assert.equal(compDriftMix.checks.find((c) => c.name === 'contextAudit.compactionTarget').passed, false);
 
+    // Overlapping compaction status phrases resolve by longest/negated match (Follow-up 2 #4)
+    assert.deepEqual([...extractCompactionStatuses('Compaction: not ready to compact')], ['below_band']);
+    assert.deepEqual([...extractCompactionStatuses('Compaction: below_band, should compact')].sort(), ['below_band', 'compact_ready']);
+    assert.equal(
+      verifyContextAudit(
+        'Context: 120K / 512K (23%)\nCache hit rate: 75%\nCompaction: not ready to compact',
+        snapshot,
+        reportLearned,
+      ).passed,
+      true,
+    );
+    assert.equal(
+      verifyContextAudit(
+        'Context: 120K / 512K (23%)\nCache hit rate: 75%\nCompaction: ready to compact',
+        snapshot,
+        reportLearned,
+      ).passed,
+      false,
+    );
+
     // Wrong compaction status must fail even when token/target numbers are present
     const wrongStatusAudit = verifyContextAudit(
       '- Context: 120K / 512K (23%)\n- Cache hit rate: 75%\n- Compaction status: compact_ready (target 320K)',
@@ -539,7 +568,7 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     assert.equal(wrongStatusAudit.passed, false);
     assert.equal(wrongStatusAudit.checks.find((c) => c.name === 'contextAudit.compactionTarget').passed, false);
 
-    // Minimal verifier env & OS sandbox command builder (Codex #1 + Follow-up #1)
+    // Minimal verifier env & OS sandbox command builder (deny-by-default reads & trusted bwrap resolution)
     const strippedPosix = minimalVerifierEnv(tempDir, {
       platform: 'linux',
       hostEnv: { PATH: '/usr/bin', HOME: '/home/secret', NODE_OPTIONS: '--require=evil', SECRET_TOKEN: 'xyz' },
@@ -548,6 +577,7 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     assert.equal(strippedPosix.NODE_OPTIONS, undefined);
     assert.equal(strippedPosix.SECRET_TOKEN, undefined);
     assert.equal(strippedPosix.LANG, 'C.UTF-8');
+    assert.equal(strippedPosix.OPENSSL_CONF, '/dev/null');
 
     const strippedWin = minimalVerifierEnv('C:\\work', {
       platform: 'win32',
@@ -556,13 +586,33 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     assert.equal(strippedWin.SECRET_TOKEN, undefined);
     assert.equal(strippedWin.TEMP, 'C:\\work');
 
+    assert.equal(resolveBwrapPath({ hostPath: '/custom/node/bin', exists: (p) => p === '/usr/bin/bwrap' }), '/usr/bin/bwrap');
+    assert.equal(resolveBwrapPath({ hostPath: '/opt/sandbox/bin:relative/dir', exists: (p) => p === '/opt/sandbox/bin/bwrap' }), '/opt/sandbox/bin/bwrap');
+    assert.equal(resolveBwrapPath({ hostPath: '/usr/local/sbin', exists: () => false }), '');
+
     const darwinLaunch = buildVerifierLaunch(['-e', '1'], { cwd: tempDir, platform: 'darwin', osSandbox: 'sandbox-exec' });
     assert.equal(darwinLaunch.command, '/usr/bin/sandbox-exec');
     assert.equal(darwinLaunch.args[0], '-p');
-    const bwrapLaunch = buildVerifierLaunch(['-e', '1'], { cwd: tempDir, platform: 'linux', osSandbox: 'bwrap' });
-    assert.equal(bwrapLaunch.command, 'bwrap');
+    assert.match(darwinLaunch.args[1], /^\(version 1\)\(deny default\)/);
+    assert.doesNotMatch(darwinLaunch.args[1], /\(allow default\)/);
+    assert.match(darwinLaunch.args[1], /\(allow file-read\*/);
+
+    const bwrapLaunch = buildVerifierLaunch(['-e', '1'], {
+      cwd: tempDir,
+      platform: 'linux',
+      osSandbox: 'bwrap',
+      nodePath: '/opt/node/bin/node',
+      nodeRealPath: '/opt/node/bin/node',
+      bwrapPath: '/usr/bin/bwrap',
+      hostExists: (p) => ['/usr', '/lib', '/lib64', '/bin', '/opt/node'].includes(p),
+    });
+    assert.equal(bwrapLaunch.command, '/usr/bin/bwrap');
     assert.ok(bwrapLaunch.args.includes('--unshare-all'));
-    assert.ok(bwrapLaunch.args.includes('/root') && bwrapLaunch.args.includes('/var') && bwrapLaunch.args.includes('/run'));
+    const joinedBwrap = bwrapLaunch.args.join(' ');
+    assert.equal(joinedBwrap.includes('--ro-bind / /'), false, 'must not ro-bind full host root /');
+    assert.equal(joinedBwrap.includes('--ro-bind /usr /usr'), true);
+    assert.equal(joinedBwrap.includes('--ro-bind /opt/node /opt/node'), true);
+
     const rejectedUnshareLaunch = buildVerifierLaunch(['-e', '1'], { cwd: tempDir, platform: 'linux', osSandbox: 'unshare' });
     assert.equal(rejectedUnshareLaunch.osSandbox, 'none');
     assert.equal(rejectedUnshareLaunch.command, process.execPath);
@@ -739,11 +789,22 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
       true,
     );
 
-    // stress-runaway-output compares full integers rather than matching digit prefixes before commas (Follow-up #5)
+    // stress-runaway-output compares full signed integers rather than absorbing minus signs or truncating commas
     const runawayVerify = scenarios.find((s) => s.id === 'stress-runaway-output').verify;
     assert.deepEqual(extractLabeledCounts('ERR_CTX_401: 2,000', 'ERR_CTX_401'), [2000]);
     assert.deepEqual(extractLabeledCounts('ERR_CTX_401: 2.5', 'ERR_CTX_401'), [2.5]);
     assert.deepEqual(extractLabeledCounts('ERR_CTX_401: 2k', 'ERR_CTX_401'), [2000]);
+    assert.deepEqual(extractLabeledCounts('ERR_CTX_401: -2', 'ERR_CTX_401'), [-2]);
+    assert.deepEqual(extractLabeledCounts('-2 occurrences of ERR_CTX_401', 'ERR_CTX_401'), [-2]);
+    assert.deepEqual(extractLabeledCounts('ERR_CTX_401 - 2', 'ERR_CTX_401'), [2]);
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: -2, ERR_CACHE_502: -3, ERR_QUOTA_429: -1' }).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401 - 2, ERR_CACHE_502 - 3, ERR_QUOTA_429 - 1' }).passed,
+      true,
+    );
     assert.equal(
       evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2,000, ERR_CACHE_502: 3,000, ERR_QUOTA_429: 1,000' }).passed,
       false,
@@ -1054,6 +1115,7 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
       workRepo,
       '--max-usd',
       '0.10',
+      '--allow-unsafe-host-verifier',
     ]);
     const res = runBenchmark(opts);
     assert.equal(res.stoppedByBudget, true);
@@ -1210,7 +1272,7 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
         { id: 'p2', tier: 'A', suites: ['smoke'], turns: ['two'], verify: null },
       ]),
     );
-    const plain = runBenchmark(runArgs(['--scenarios', twoScenarioPath, '--worktree-base', plainDir, '--max-usd', '5']));
+    const plain = runBenchmark(runArgs(['--scenarios', twoScenarioPath, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-host-verifier']));
     assert.equal(plain.counts.controlErrors + plain.counts.treatmentErrors, 0, JSON.stringify(plain.controlRuns));
     assert.deepEqual(plain.controlRuns.map((r) => r.pluginLoaded), [false, false]);
     assert.deepEqual(plain.treatmentRuns.map((r) => r.pluginLoaded), [true, true]);
@@ -1264,6 +1326,24 @@ process.stdout.write(JSON.stringify({ conversationId: convId, response: answer }
         },
       ]),
     );
+    // Legacy shell verify.command refuses to run before invoking agy unless --allow-unsafe-host-verifier is set
+    const shellScenarioPath = join(tempDir, 'shell-scenario.json');
+    writeFileSync(
+      shellScenarioPath,
+      JSON.stringify([{ id: 'shell-cmd', tier: 'C', suites: ['smoke'], allowEdits: false, turns: ['go'], verify: 'true' }]),
+    );
+    assert.throws(
+      () =>
+        runBenchmark({
+          ...parseBenchArgs([
+            'run', '--suite', 'smoke', '--scenarios', shellScenarioPath, '--agy-bin', editMockAgy,
+            '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5',
+          ]),
+          osSandbox: 'sandbox-exec',
+        }),
+      /Legacy shell verify\.command runs outside the verifier sandbox/i,
+    );
+
     // Missing full OS sandbox fails closed before invoking agy when running edits/code verifiers (Follow-up #1)
     const callsCountBeforePreflight = readFileSync(callsLog, 'utf8').trim().split('\n').length;
     assert.throws(
