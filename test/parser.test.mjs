@@ -1394,6 +1394,53 @@ test('hand-offs between models: attribution uses the model\'s own context, and a
   assert.equal(shrink.turns[2].compacted, true);
 });
 
+test('a small same-model drop served from cache is not a compaction and keeps the growth window', () => {
+  const user = JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' });
+  const step = (i, input, cached) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-high', input_tokens: input, cache_read_tokens: cached, output_tokens: 50 });
+  // 100K, 110K, 120K, then a dip to 117K almost entirely from cache, then 130K, 140K.
+  const res = parseTranscript(
+    [user, step(1, 100_000, 0), step(2, 10_000, 100_000), step(3, 10_000, 110_000), step(4, 1_000, 116_000), step(5, 14_000, 116_000), step(6, 10_000, 130_000)].join('\n'),
+  );
+  const dip = res.turns[3];
+  assert.ok(dip.deltaTokens < 0);
+  assert.equal(dip.compacted, false);
+  assert.notEqual(dip.cacheEvent, 'compacted');
+  assert.equal(dip.compaction, undefined);
+  assert.equal(res.compactionCount, 0);
+  assert.equal(res.growth.turnsSinceCompact, 6, 'growth history survives the dip');
+  assert.equal(res.growth.models[0].sampleTurns, 5);
+  assert.equal(res.growth.models[0].perTurn, 10_000);
+
+  // A large drop is a compaction even with the short new prefix cached, and starts a new window.
+  const big = parseTranscript([user, step(1, 100_000, 0), step(2, 10_000, 100_000), step(3, 5_000, 20_000), step(4, 5_000, 25_000)].join('\n'));
+  assert.equal(big.turns[2].compacted, true);
+  assert.equal(big.turns[2].cacheEvent, 'compacted');
+  assert.equal(big.growth.turnsSinceCompact, 2);
+  assert.deepEqual(big.growth.models[0], { modelName: 'Gemini 4 Hydrogen', contextTokens: 30_000, perTurn: 5_000, sampleTurns: 1 });
+
+});
+
+test('a small dip after the cache expires is a cache miss, not a compaction', () => {
+  const user = JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi', created_at: '2026-12-06T10:00:00Z' });
+  const at = (min) => new Date(Date.parse('2026-12-06T10:00:10Z') + min * 60_000).toISOString();
+  const step = (i, min, input, cached) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(min), model: 'gemini-4-hydrogen-high', input_tokens: input, cache_read_tokens: cached, output_tokens: 50 });
+  // 70K..130K a minute apart, then after a ten-minute idle gap 128K with nothing cached.
+  const lines = [user, step(1, 0, 70_000, 0)];
+  for (let k = 1; k < 7; k++) lines.push(step(k + 1, k, 10_000, 60_000 + k * 10_000));
+  lines.push(step(8, 16, 128_000, 0));
+  const res = parseTranscript(lines.join('\n'));
+  const dip = res.turns[7];
+  assert.equal(dip.deltaTokens, -2_000);
+  assert.equal(dip.compacted, false);
+  assert.equal(dip.compaction, undefined);
+  assert.ok(['ttl_expired', 'likely_ttl_expired', 'cache_miss', 'cache_evicted'].includes(dip.cacheEvent), dip.cacheEvent);
+  assert.equal(res.compactionCount, 0);
+  assert.equal(res.growth.turnsSinceCompact, 8, 'growth history survives the dip');
+  assert.equal(res.growth.models[0].perTurn, 10_000);
+});
+
 test('parseTranscript reports growth alongside turns', () => {
   const lines = [JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' })];
   for (let i = 0; i < 5; i++) lines.push(plannerStep(i + 1, 'gemini-4-hydrogen-high', 10_000 + i * 3_000));
