@@ -26,6 +26,7 @@ import {
   QUOTA_PRESSURE_REMAINING,
   RETRY_WINDOW_MS,
   RUNAWAY_OUTPUT_TOKENS,
+  activeModel,
   compactionCycle,
   evaluatePreInvocation,
   evaluatePreToolUse,
@@ -191,11 +192,12 @@ test('hooks.json registers PreInvocation and a read_file|view_file PreToolUse on
 
 const plan = { target: 250_000, lo: 200_000, hi: 300_000, floor: 120_000, params: { source: 'learned' } };
 
-function snapFor({ ctx = 100_000, perTurn = 1_000, checkpoints = 0, quota = null, lastTurnMs = NOW - 30_000 } = {}) {
+function snapFor({ ctx = 100_000, perTurn = 1_000, checkpoints = 0, model = 'gemini-4-hydrogen-high', lastTurnMs = NOW - 30_000 } = {}) {
   const turns = [{ turn: 1, contextTokens: ctx }];
   for (let i = 0; i < checkpoints; i++) turns.push({ turn: 2 + i, isCheckpoint: true });
   return {
     hasData: true,
+    rawModel: model,
     currentContext: ctx,
     modelContextLimit: 1_000_000,
     turnCount: 5,
@@ -203,7 +205,19 @@ function snapFor({ ctx = 100_000, perTurn = 1_000, checkpoints = 0, quota = null
     compactionPlan: plan,
     cache: { lastTurnMs, cachedPrefix: 50_000, ttl: { regime: 'fixed', ttlMs: 300_000 } },
     growth: { models: [{ perTurn }] },
-    cost: quota ? { quota } : {},
+    cost: {},
+  };
+}
+
+/** Cached `agy usage` data: `{ gemini: [fiveHourLeft, weeklyLeft], '3p': [...] }`. */
+function usageFor(groups, { fetchedAtMs = NOW - 60_000, resetTimeMs = NOW + 3_600_000 } = {}) {
+  const names = { gemini: 'Gemini Models', '3p': 'Claude and GPT models' };
+  const win = (rem) => (rem == null ? undefined : { remainingFraction: rem, usedFraction: 1 - rem, resetTimeMs, windowStartMs: null });
+  return {
+    fetchedAtMs,
+    groups: Object.fromEntries(
+      Object.entries(groups).map(([g, [five, week]]) => [g, { name: names[g], fiveHour: win(five), weekly: win(week) }]),
+    ),
   };
 }
 
@@ -217,17 +231,17 @@ function bigOutputSteps(chars) {
 test('each PreInvocation nudge fires only when its own flag is on', () => {
   const ready = snapFor({ ctx: 260_000 });
   const heavy = snapFor({ ctx: HEAVY_CONTEXT_TOKENS + 10_000, perTurn: 8_000 });
-  const lowQuota = snapFor({ quota: { groupName: 'Gemini Models', fiveHour: { remainingFraction: 0.1 }, weekly: { remainingFraction: 0.9 } } });
+  const lowQuota = { accountUsage: usageFor({ gemini: [0.1, 0.9] }) };
   const steps = bigOutputSteps(RUNAWAY_OUTPUT_TOKENS * 3.2 + 100);
 
   const cases = [
     ['compactionNudge', ready, [], /Context is at 260K of 1M, past the planned compaction point \(250K\).*\/compact/],
     ['runawayOutputAlert', snapFor(), steps, /last tool step added ~25K tokens from a run_command call\. .*head, tail or grep.*StartLine\/EndLine/],
     ['heavyContextSubagentNudge', heavy, [], /Context is 160K and growing ~8K per turn.*`research` subagent/],
-    ['quotaPressureNudge', lowQuota, [], /Gemini Models quota is low \(5h window 10% left\)/],
+    ['quotaPressureNudge', snapFor(), [], /Gemini Models quota is low \(5h window 10% left\)/, lowQuota],
   ];
-  for (const [flag, snapshot, stp, re] of cases) {
-    const off = evaluatePreInvocation({ cfg: ALL_OFF, snapshot, steps: stp, state: {}, nowMs: NOW });
+  for (const [flag, snapshot, stp, re, extra = {}] of cases) {
+    const off = evaluatePreInvocation({ cfg: ALL_OFF, snapshot, steps: stp, state: {}, nowMs: NOW, ...extra });
     assert.deepEqual(off.messages, [], `${flag}: silent when off`);
     const others = evaluatePreInvocation({
       cfg: normalizeBetaConfig(Object.fromEntries(BETA_FLAGS.filter((f) => f !== flag).map((f) => [f, true]))),
@@ -237,7 +251,7 @@ test('each PreInvocation nudge fires only when its own flag is on', () => {
       nowMs: NOW,
     });
     assert.deepEqual(others.messages, [], `${flag}: baseline snapshot triggers nothing`);
-    const on = evaluatePreInvocation({ cfg: only(flag), snapshot, steps: stp, state: {}, nowMs: NOW });
+    const on = evaluatePreInvocation({ cfg: only(flag), snapshot, steps: stp, state: {}, nowMs: NOW, ...extra });
     assert.equal(on.messages.length, 1, `${flag}: fires when on`);
     assert.equal(on.messages[0].flag, flag);
     assert.match(on.messages[0].text, re);
@@ -260,17 +274,76 @@ test('heavy-context and quota nudges respect their thresholds', () => {
   assert.equal(heavy(HEAVY_CONTEXT_TOKENS, 1_000), 0, 'heavy but barely growing');
   assert.equal(heavy(HEAVY_CONTEXT_TOKENS, 5_000), 1);
 
-  const quota = (five, week) =>
+  const quota = (five, week, opts = {}) =>
     evaluatePreInvocation({
       cfg: only('quotaPressureNudge'),
-      snapshot: snapFor({ quota: { groupName: 'Claude and GPT models', fiveHour: { remainingFraction: five }, weekly: { remainingFraction: week } } }),
+      snapshot: snapFor({ model: 'claude-opus-5-5' }),
+      accountUsage: usageFor({ '3p': [five, week] }, opts),
       state: {},
       nowMs: NOW,
     }).messages;
   assert.equal(quota(0.5, 0.21).length, 0);
-  assert.match(quota(0.5, QUOTA_PRESSURE_REMAINING)[0].text, /weekly 20% left/);
+  assert.match(quota(0.5, QUOTA_PRESSURE_REMAINING)[0].text, /Claude and GPT models quota is low \(weekly 20% left\)/);
   assert.equal(quota(null, null).length, 0, 'no quota data');
+  assert.equal(quota(0.1, 0.1, { resetTimeMs: NOW - 1 }).length, 0, 'the windows reset since the fetch');
   assert.equal(evaluatePreInvocation({ cfg: only('quotaPressureNudge'), snapshot: snapFor(), state: {}, nowMs: NOW }).messages.length, 0);
+});
+
+test('quota nudge follows the active model across quota groups, not the biggest spender', () => {
+  const cfg = only('quotaPressureNudge');
+  // The session spent most on Claude, then switched to Gemini.
+  const switched = {
+    ...snapFor({ model: 'gemini-4-hydrogen-high' }),
+    cost: { quota: { group: '3p', groupName: 'Claude and GPT models', fiveHour: { remainingFraction: 0.1 }, weekly: { remainingFraction: 0.1 } } },
+  };
+  const run = (accountUsage, model) => evaluatePreInvocation({ cfg, snapshot: switched, accountUsage, model, state: {}, nowMs: NOW }).messages;
+
+  const geminiLow = run(usageFor({ gemini: [0.1, 0.8], '3p': [0.9, 0.9] }));
+  assert.equal(geminiLow.length, 1, 'the active group is low');
+  assert.match(geminiLow[0].text, /^Gemini Models quota is low \(5h window 10% left\)/);
+  assert.deepEqual(run(usageFor({ gemini: [0.9, 0.9], '3p': [0.1, 0.1] })), [], 'only the inactive group is low');
+
+  // The upcoming model named by the hook payload wins over the transcript's latest.
+  assert.match(run(usageFor({ gemini: [0.9, 0.9], '3p': [0.05, 0.9] }), 'claude-sonnet-5-5')[0].text, /^Claude and GPT models quota is low/);
+  assert.deepEqual(run(usageFor({ gemini: [0.1, 0.1], '3p': [0.9, 0.9] }), 'claude-sonnet-5-5'), []);
+  // No model known at all: nothing to attribute the balance to.
+  assert.deepEqual(
+    evaluatePreInvocation({ cfg, snapshot: { ...switched, rawModel: '' }, accountUsage: usageFor({ gemini: [0.1, 0.1], '3p': [0.1, 0.1] }), state: {}, nowMs: NOW }).messages,
+    [],
+  );
+});
+
+test('activeModel prefers the hook payload, then the transcript', () => {
+  assert.equal(activeModel({ model: 'claude-opus-5-5' }, { rawModel: 'gemini-4-hydrogen-high' }), 'claude-opus-5-5');
+  assert.equal(activeModel({ modelName: 'gpt-5-codex' }, { rawModel: 'gemini-4-hydrogen-high' }), 'gpt-5-codex');
+  assert.equal(activeModel({ model: 42 }, { rawModel: 'gemini-4-hydrogen-high' }), 'gemini-4-hydrogen-high');
+  assert.equal(activeModel({}, {}), '');
+});
+
+test('PreInvocation end to end: the quota nudge reads the cached balance of the group in use after a switch', (t) => {
+  const usagePlanner = (i, at, model, input) => ({ ...planner(i, at, input, 0), model });
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' },
+    // An expensive Claude turn, then a cheap Gemini one.
+    usagePlanner(1, '2026-12-03T15:00:00Z', 'claude-opus-5-5', 200_000),
+    usagePlanner(2, '2026-12-03T15:01:00Z', 'gemini-4-hydrogen-high', 1_000),
+  ];
+  const nudge = (groups) => {
+    const root = tempRoot(t);
+    const appData = join(root, 'appdata');
+    const path = writeTranscript(appData, CONV, steps);
+    const env = envFor(root, { quotaPressureNudge: true });
+    const cache = join(root, 'plugin-data', 'hooks', 'account-usage.json');
+    mkdirSync(join(root, 'plugin-data', 'hooks'), { recursive: true });
+    writeFileSync(cache, JSON.stringify({ data: usageFor(groups, { fetchedAtMs: Date.now(), resetTimeMs: Date.now() + 3_600_000 }), attemptMs: Date.now() }));
+    const payload = { conversationId: CONV, transcriptPath: path, hookEventName: 'PreInvocation', invocationNum: 3 };
+    const res = spawnSync(process.execPath, [HOOK_SCRIPT, 'PreInvocation'], { input: JSON.stringify(payload), env, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+  const low = nudge({ gemini: [0.1, 0.9], '3p': [0.9, 0.9] });
+  assert.match(low.injectSteps?.[0]?.systemMessage?.systemMessage || '', /Gemini Models quota is low \(5h window 10% left\)/);
+  assert.deepEqual(nudge({ gemini: [0.9, 0.9], '3p': [0.1, 0.1] }), {});
 });
 
 test('nudges fire once per compaction cycle and again after the next compaction', () => {

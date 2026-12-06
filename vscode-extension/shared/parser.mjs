@@ -2209,9 +2209,36 @@ function quotaOverridesSignature(overrides) {
 }
 
 /**
+ * The account balance of the quota group that `model` draws from, as
+ * `{ group, groupName, fiveHour, weekly }` with each window's
+ * `{ remainingFraction, resetTimeMs }` (null when unknown). A window whose
+ * reset time has passed since the fetch is unknown too: its balance refilled.
+ * Returns null without a model or without usage data for its group.
+ */
+export function quotaBalanceForModel(accountUsage, model, nowMs = Date.now()) {
+  if (typeof model !== 'string' || !model.trim()) return null;
+  const group = quotaGroupForModel(model);
+  const entry = accountUsage?.groups?.[group];
+  if (!entry || typeof entry !== 'object') return null;
+  const win = (bucket) => {
+    const rem = Number(bucket?.remainingFraction);
+    if (!bucket || !Number.isFinite(rem)) return null;
+    const resetTimeMs = Number.isFinite(bucket.resetTimeMs) ? bucket.resetTimeMs : null;
+    if (resetTimeMs != null && resetTimeMs <= nowMs) return null;
+    return { remainingFraction: rem, resetTimeMs };
+  };
+  const fiveHour = win(entry.fiveHour);
+  const weekly = win(entry.weekly);
+  if (!fiveHour && !weekly) return null;
+  return { group, groupName: entry.name || QUOTA_GROUP_NAMES[group] || group, fiveHour, weekly };
+}
+
+/**
  * Express a session's estimated dollar spend as fractions of its rolling 5-hour
  * and weekly quota limits by pairing `agy usage --json` remaining fractions
- * with cross-session transcript spend over each active window.
+ * with cross-session transcript spend over each active window. The summary
+ * covers the group this session spent most in; for the balance of the model
+ * in use now, see `quotaBalanceForModel`.
  */
 export function computeQuotaSummary({
   cost,
