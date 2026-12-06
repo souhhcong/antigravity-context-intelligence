@@ -45,7 +45,7 @@ Open **Settings → Beta** to feed the same telemetry back to the agent. All six
 | Duplicate read guard | `duplicateReadGuard` | `PreToolUse` (`read_file\|view_file`) | A re-read of an unchanged range still in context is blocked once; a retry goes through. |
 | Runaway output alert | `runawayOutputAlert` | `PreInvocation` | When one tool step adds 25K+ tokens, a nudge toward filtered or paged output. |
 | Heavy-context subagent nudge | `heavyContextSubagentNudge` | `PreInvocation` | At 150K+ context growing 5K+ per turn, a suggestion to delegate read-only work to a subagent. |
-| Quota pressure nudge | `quotaPressureNudge` | `PreInvocation` | When the model group has 20% or less of its 5h or weekly quota left, a note to keep steps lean. |
+| Quota pressure nudge | `quotaPressureNudge` | `PreInvocation` | When the quota group of the model in use (the one about to run, else the latest in the transcript) has 20% or less of its 5h or weekly quota left, a note to keep steps lean. Other groups' balances are ignored. |
 | Self-inspection CLI | `selfInspectionSkill` | — | Unlocks the `context-intelligence` skill's CLI. |
 
 Each nudge fires at most once per compaction cycle and starts with `[Context Intelligence]`. Settings live in `~/.gemini/context-monitor-beta.json` (override with `AGY_CTX_BETA_CONFIG`).

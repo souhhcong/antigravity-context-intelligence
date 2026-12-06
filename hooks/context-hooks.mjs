@@ -17,6 +17,7 @@ import {
   findTranscriptFile,
   loadBetaConfig,
   normalizeFilePath,
+  quotaBalanceForModel,
   rangeCovers,
   readContextSnapshot,
   readLineRange,
@@ -219,10 +220,22 @@ export function compactionCycle(snapshot) {
 }
 
 /**
- * The advisories due before this model request, given the enabled flags and
- * which already fired this compaction cycle. Returns `{ messages, state }`.
+ * The model about to be invoked: the hook payload's when it names one,
+ * otherwise the transcript's latest. Empty when neither is known.
  */
-export function evaluatePreInvocation({ cfg, snapshot, steps = [], state, nowMs = Date.now() }) {
+export function activeModel(payload, snapshot) {
+  for (const v of [payload?.model, payload?.modelName, snapshot?.rawModel]) {
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+
+/**
+ * The advisories due before this model request, given the enabled flags and
+ * which already fired this compaction cycle. The quota nudge reads the account
+ * balance of the quota group `model` draws from. Returns `{ messages, state }`.
+ */
+export function evaluatePreInvocation({ cfg, snapshot, steps = [], state, accountUsage = null, model = '', nowMs = Date.now() }) {
   const next = { ...emptyState(), ...state };
   const cycle = compactionCycle(snapshot);
   if (next.cycle !== cycle) {
@@ -279,7 +292,9 @@ export function evaluatePreInvocation({ cfg, snapshot, steps = [], state, nowMs 
   }
 
   if (cfg.quotaPressureNudge) {
-    const q = snapshot?.cost?.quota;
+    // Only the active model's group: another group's balance (say, the one
+    // the session spent most in before a model switch) says nothing about it.
+    const q = quotaBalanceForModel(accountUsage, model || snapshot?.rawModel, nowMs);
     const five = q?.fiveHour?.remainingFraction;
     const week = q?.weekly?.remainingFraction;
     const low = [
@@ -412,13 +427,13 @@ function runHookInner(payload, { event: name, env = process.env, home = homedir(
 
   // PreInvocation
   let snapshot;
+  let accountUsage;
+  if (cfg.quotaPressureNudge) {
+    const cached = loadCachedUsage(stateOpts);
+    accountUsage = cached?.data || null;
+    maybeRefreshUsage(cached, { env, nowMs });
+  }
   if (found.appDataDir) {
-    let accountUsage;
-    if (cfg.quotaPressureNudge) {
-      const cached = loadCachedUsage(stateOpts);
-      accountUsage = cached?.data || null;
-      maybeRefreshUsage(cached, { env, nowMs });
-    }
     snapshot = readContextSnapshot(conv, {
       appDataDirs: [found.appDataDir],
       siblingBudgetMs: SIBLING_BUDGET_MS,
@@ -431,7 +446,15 @@ function runHookInner(payload, { event: name, env = process.env, home = homedir(
   }
   if (!snapshot || snapshot.hasData === false) return {};
   const steps = cfg.runawayOutputAlert ? readTranscriptSteps(found.path) : [];
-  const { messages, state: next } = evaluatePreInvocation({ cfg, snapshot, steps, state, nowMs });
+  const { messages, state: next } = evaluatePreInvocation({
+    cfg,
+    snapshot,
+    steps,
+    state,
+    accountUsage: accountUsage || null,
+    model: activeModel(payload, snapshot),
+    nowMs,
+  });
   if (JSON.stringify(next) !== JSON.stringify(state)) saveHookState(conv, next, stateOpts);
   if (!messages.length) return {};
   const text = `${NUDGE_PREFIX} ${messages.map((m) => m.text).join(`\n\n${NUDGE_PREFIX} `)}`;
