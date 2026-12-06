@@ -17,6 +17,7 @@ import {
   loadBetaConfig,
   normalizeBetaConfig,
   normalizeFilePath,
+  quotaBalanceForModel,
   saveBetaConfig,
 } from '../sidecars/context_monitor/parser.mjs';
 import {
@@ -286,6 +287,23 @@ test('heavy-context and quota nudges respect their thresholds', () => {
   assert.match(quota(0.5, QUOTA_PRESSURE_REMAINING)[0].text, /Claude and GPT models quota is low \(weekly 20% left\)/);
   assert.equal(quota(null, null).length, 0, 'no quota data');
   assert.equal(quota(0.1, 0.1, { resetTimeMs: NOW - 1 }).length, 0, 'the windows reset since the fetch');
+
+  // An unknown balance is not an empty one.
+  for (const unknown of [null, '', false, '0.1', undefined]) {
+    const usage = { fetchedAtMs: NOW, groups: { '3p': { name: 'Claude and GPT models', fiveHour: { remainingFraction: unknown }, weekly: { remainingFraction: unknown } } } };
+    assert.equal(quotaBalanceForModel(usage, 'claude-opus-5-5', NOW), null, `remainingFraction ${JSON.stringify(unknown)}`);
+    assert.deepEqual(
+      evaluatePreInvocation({ cfg: only('quotaPressureNudge'), snapshot: snapFor({ model: 'claude-opus-5-5' }), accountUsage: usage, state: {}, nowMs: NOW }).messages,
+      [],
+    );
+  }
+  const mixed = { fetchedAtMs: NOW, groups: { '3p': { fiveHour: { remainingFraction: null }, weekly: { remainingFraction: 0.5, resetTimeMs: null } } } };
+  assert.deepEqual(quotaBalanceForModel(mixed, 'claude-opus-5-5', NOW), {
+    group: '3p',
+    groupName: 'Claude and GPT models',
+    fiveHour: null,
+    weekly: { remainingFraction: 0.5, resetTimeMs: null },
+  });
   assert.equal(evaluatePreInvocation({ cfg: only('quotaPressureNudge'), snapshot: snapFor(), state: {}, nowMs: NOW }).messages.length, 0);
 });
 

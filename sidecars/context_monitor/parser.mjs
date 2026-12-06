@@ -2221,8 +2221,9 @@ export function quotaBalanceForModel(accountUsage, model, nowMs = Date.now()) {
   const entry = accountUsage?.groups?.[group];
   if (!entry || typeof entry !== 'object') return null;
   const win = (bucket) => {
-    const rem = Number(bucket?.remainingFraction);
-    if (!bucket || !Number.isFinite(rem)) return null;
+    // No coercion: an unknown (null) fraction must not read as 0% left.
+    const rem = bucket && typeof bucket === 'object' ? bucket.remainingFraction : undefined;
+    if (typeof rem !== 'number' || !Number.isFinite(rem)) return null;
     const resetTimeMs = Number.isFinite(bucket.resetTimeMs) ? bucket.resetTimeMs : null;
     if (resetTimeMs != null && resetTimeMs <= nowMs) return null;
     return { remainingFraction: rem, resetTimeMs };
