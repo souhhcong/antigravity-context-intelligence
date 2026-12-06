@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { analyzeTranscriptSteps, BETA_FLAGS, ID_RE, normalizeBetaConfig, normalizeFilePath, readTranscriptSteps, unquoteArg } from '../sidecars/context_monitor/parser.mjs';
 import { buildContextReport, fmtPct, fmtTok, fmtUsd, resolveSnapshot } from '../skills/context-intelligence/scripts/inspect.mjs';
@@ -535,8 +535,8 @@ export function resolveBwrapPath({ hostPath = process.env.PATH, exists = existsS
     if (exists(candidate)) return candidate;
   }
   for (const dir of String(hostPath || '').split(':').filter(Boolean)) {
-    if (!isAbsolute(dir)) continue;
-    const candidate = join(dir, 'bwrap');
+    if (!posix.isAbsolute(dir)) continue;
+    const candidate = posix.join(dir, 'bwrap');
     if (exists(candidate)) return candidate;
   }
   return '';
@@ -624,8 +624,9 @@ export function buildVerifierLaunch(
       nodeReal = nodePath;
     }
   }
-  const nodePrefix = dirname(dirname(nodeReal));
-  const nodeBinDir = dirname(nodePath);
+  const dirFn = platform === 'darwin' || platform === 'linux' ? posix.dirname : dirname;
+  const nodePrefix = dirFn(dirFn(nodeReal));
+  const nodeBinDir = dirFn(nodePath);
 
   if (platform === 'darwin' && osSandbox === 'sandbox-exec') {
     const brewRoot = nodeReal.startsWith('/opt/homebrew/')
@@ -633,7 +634,7 @@ export function buildVerifierLaunch(
       : nodeReal.startsWith('/usr/local/Cellar/')
         ? '/usr/local'
         : '';
-    const brewSubpaths = brewRoot ? [join(brewRoot, 'opt'), join(brewRoot, 'lib'), join(brewRoot, 'Cellar')] : [];
+    const brewSubpaths = brewRoot ? [posix.join(brewRoot, 'opt'), posix.join(brewRoot, 'lib'), posix.join(brewRoot, 'Cellar')] : [];
     const allowReads = [
       ...new Set([
         readRoot,

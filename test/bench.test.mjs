@@ -590,12 +590,19 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     assert.equal(resolveBwrapPath({ hostPath: '/opt/sandbox/bin:relative/dir', exists: (p) => p === '/opt/sandbox/bin/bwrap' }), '/opt/sandbox/bin/bwrap');
     assert.equal(resolveBwrapPath({ hostPath: '/usr/local/sbin', exists: () => false }), '');
 
-    const darwinLaunch = buildVerifierLaunch(['-e', '1'], { cwd: tempDir, platform: 'darwin', osSandbox: 'sandbox-exec' });
+    const darwinLaunch = buildVerifierLaunch(['-e', '1'], {
+      cwd: tempDir,
+      platform: 'darwin',
+      osSandbox: 'sandbox-exec',
+      nodePath: '/opt/homebrew/bin/node',
+      nodeRealPath: '/opt/homebrew/Cellar/node/24.0.0/bin/node',
+    });
     assert.equal(darwinLaunch.command, '/usr/bin/sandbox-exec');
     assert.equal(darwinLaunch.args[0], '-p');
     assert.match(darwinLaunch.args[1], /^\(version 1\)\(deny default\)/);
     assert.doesNotMatch(darwinLaunch.args[1], /\(allow default\)/);
     assert.match(darwinLaunch.args[1], /\(allow file-read\*/);
+    assert.match(darwinLaunch.args[1], /\(subpath "\/opt\/homebrew\/opt"\)/);
 
     const bwrapLaunch = buildVerifierLaunch(['-e', '1'], {
       cwd: tempDir,
