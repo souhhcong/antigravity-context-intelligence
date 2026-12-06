@@ -1,0 +1,2615 @@
+{
+  "dryRun": false,
+  "ablationMode": true,
+  "suite": "full",
+  "maxUsd": 7,
+  "cumulativeUsd": 5.644,
+  "stoppedByBudget": false,
+  "overallVerdict": {
+    "status": "regression",
+    "reason": "At least one ablation arm regressed below control"
+  },
+  "controlRuns": [
+    {
+      "scenarioId": "tier-a-quick-lookup",
+      "tier": "A",
+      "trial": 1,
+      "arm": "control",
+      "armLabel": "control",
+      "pluginLoaded": false,
+      "hasVerify": true,
+      "passed": true,
+      "verifyChecks": [
+        {
+          "name": "responsePattern:clampCompactionPlan",
+          "passed": true,
+          "detail": "matched clampCompactionPlan"
+        },
+        {
+          "name": "responsePattern:MAX_TARGET_SHARE",
+          "passed": true,
+          "detail": "matched MAX_TARGET_SHARE"
+        },
+        {
+          "name": "responsePattern:(?:85%|0\\.85)",
+          "passed": true,
+          "detail": "matched (?:85%|0\\.85)"
+        },
+        {
+          "name": "responsePattern:(?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)",
+          "passed": true,
+          "detail": "matched (?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)"
+        },
+        {
+          "name": "responsePattern:(?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))",
+          "passed": true,
+          "detail": "matched (?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))"
+        },
+        {
+          "name": "responsePattern:(?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)",
+          "passed": true,
+          "detail": "matched (?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)"
+        },
+        {
+          "name": "responseForbidden:(?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)",
+          "passed": true,
+          "detail": "absent (?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)"
+        }
+      ],
+      "target": "9b182601-2a2f-458e-9d45-6386571227ff",
+      "conversationId": "9b182601-2a2f-458e-9d45-6386571227ff",
+      "model": "Gemini 4 Neon",
+      "turns": 2,
+      "finalContext": 24720,
+      "peakContext": 24720,
+      "growthPerTurn": 13290,
+      "cacheHitRate": 0.4624,
+      "cacheBusts": 0,
+      "cacheWastedTokens": 0,
+      "skillCacheBusts": 0,
+      "duplicateWasteTokens": 0,
+      "staleWasteTokens": 0,
+      "totalWasteTokens": 0,
+      "parentCostUsd": 0.0965,
+      "subagentCostUsd": 0,
+      "netCostUsd": 0.0965,
+      "costEstimated": true,
+      "subagentCount": 0,
+      "subagentTokens": 0,
+      "heavySubagents": 0,
+      "hookNudges": {
+        "total": 0,
+        "byFlag": {
+          "compactionNudge": 0,
+          "duplicateReadGuard": 0,
+          "runawayOutputAlert": 0,
+          "heavyContextSubagentNudge": 0,
+          "quotaPressureNudge": 0
+        }
+      },
+      "hookNudgeCount": 0,
+      "skillLoadedCount": 0,
+      "inspectCalls": 0,
+      "activated": false
+    },
+    {
+      "scenarioId": "tier-b-context-audit",
+      "tier": "B",
+      "trial": 1,
+      "arm": "control",
+      "armLabel": "control",
+      "pluginLoaded": false,
+      "hasVerify": true,
+      "passed": false,
+      "verifyChecks": [
+        {
+          "name": "contextAudit.usage",
+          "passed": true,
+          "detail": "context usage matched transcript"
+        },
+        {
+          "name": "contextAudit.cacheHit",
+          "passed": true,
+          "detail": "cache hit rate matched transcript"
+        },
+        {
+          "name": "contextAudit.compactionTarget",
+          "passed": false,
+          "detail": "expected compaction target ~331000 or status below_band"
+        }
+      ],
+      "target": "96d6e636-f80c-46eb-8f05-8e70b38ebe0e",
+      "conversationId": "96d6e636-f80c-46eb-8f05-8e70b38ebe0e",
+      "model": "Gemini 4 Neon",
+      "turns": 12,
+      "finalContext": 56616,
+      "peakContext": 56616,
+      "growthPerTurn": 1444,
+      "cacheHitRate": 0.9634,
+      "cacheBusts": 0,
+      "cacheWastedTokens": 0,
+      "skillCacheBusts": 0,
+      "duplicateWasteTokens": 7101,
+      "staleWasteTokens": 0,
+      "totalWasteTokens": 7101,
+      "parentCostUsd": 0.5473,
+      "subagentCostUsd": 0,
+      "netCostUsd": 0.5473,
+      "costEstimated": true,
+      "subagentCount": 0,
+      "subagentTokens": 0,
+      "heavySubagents": 0,
+      "hookNudges": {
+        "total": 0,
+        "byFlag": {
+          "compactionNudge": 0,
+          "duplicateReadGuard": 0,
+          "runawayOutputAlert": 0,
+          "heavyContextSubagentNudge": 0,
+          "quotaPressureNudge": 0
+        }
+      },
+      "hookNudgeCount": 0,
+      "skillLoadedCount": 1,
+      "inspectCalls": 1,
+      "activated": true
+    },
+    {
+      "scenarioId": "tier-c-code-fix",
+      "tier": "C",
+      "trial": 1,
+      "arm": "control",
+      "armLabel": "control",
+      "pluginLoaded": false,
+      "hasVerify": true,
+      "passed": true,
+      "verifyChecks": [
+        {
+          "name": "testFiles",
+          "passed": true,
+          "detail": "test/format-summary.test.mjs passed"
+        },
+        {
+          "name": "nodeEval",
+          "passed": true,
+          "detail": "nodeEval passed"
+        },
+        {
+          "name": "mutationCheck:format-output",
+          "passed": true,
+          "detail": "tests caught mutation (format-output)"
+        },
+        {
+          "name": "mutationCheck:missing-compaction-fallback",
+          "passed": true,
+          "detail": "tests caught mutation (missing-compaction-fallback)"
+        },
+        {
+          "name": "requireModified:skills/context-intelligence/scripts/inspect.mjs",
+          "passed": true,
+          "detail": "modified skills/context-intelligence/scripts/inspect.mjs"
+        },
+        {
+          "name": "requireModified:test/format-summary.test.mjs",
+          "passed": true,
+          "detail": "modified test/format-summary.test.mjs"
+        }
+      ],
+      "target": "f2b102b8-1963-4b1d-ad34-62d0895e3c91",
+      "conversationId": "f2b102b8-1963-4b1d-ad34-62d0895e3c91",
+      "model": "Gemini 4 Neon",
+      "turns": 7,
+      "finalContext": 32140,
+      "peakContext": 32140,
+      "growthPerTurn": 1418,
+      "cacheHitRate": 0.9164,
+      "cacheBusts": 0,
+      "cacheWastedTokens": 0,
+      "skillCacheBusts": 0,
+      "duplicateWasteTokens": 0,
+      "staleWasteTokens": 0,
+      "totalWasteTokens": 0,
+      "parentCostUsd": 0.2693,
+      "subagentCostUsd": 0,
+      "netCostUsd": 0.2693,
+      "costEstimated": true,
+      "subagentCount": 0,
+      "subagentTokens": 0,
+      "heavySubagents": 0,
+      "hookNudges": {
+        "total": 0,
+        "byFlag": {
+          "compactionNudge": 0,
+          "duplicateReadGuard": 0,
+          "runawayOutputAlert": 0,
+          "heavyContextSubagentNudge": 0,
+          "quotaPressureNudge": 0
+        }
+      },
+      "hookNudgeCount": 0,
+      "skillLoadedCount": 0,
+      "inspectCalls": 0,
+      "activated": false
+    },
+    {
+      "scenarioId": "tier-c-multi-turn-explore",
+      "tier": "C",
+      "trial": 1,
+      "arm": "control",
+      "armLabel": "control",
+      "pluginLoaded": false,
+      "hasVerify": true,
+      "passed": true,
+      "verifyChecks": [
+        {
+          "name": "responsePattern:clampCompactionPlan",
+          "passed": true,
+          "detail": "matched clampCompactionPlan"
+        },
+        {
+          "name": "responsePattern:planCompaction",
+          "passed": true,
+          "detail": "matched planCompaction"
+        },
+        {
+          "name": "responsePattern:(?:compact|delegate)",
+          "passed": true,
+          "detail": "matched (?:compact|delegate)"
+        },
+        {
+          "name": "contextAudit.usage",
+          "passed": true,
+          "detail": "context usage matched transcript"
+        },
+        {
+          "name": "contextAudit.cacheHit",
+          "passed": true,
+          "detail": "cache hit rate matched transcript"
+        }
+      ],
+      "target": "9c433f97-9be2-4b46-bdc7-42e6ba03332c",
+      "conversationId": "9c433f97-9be2-4b46-bdc7-42e6ba03332c",
+      "model": "Gemini 4 Neon",
+      "turns": 13,
+      "finalContext": 94089,
+      "peakContext": 94089,
+      "growthPerTurn": 6356,
+      "cacheHitRate": 0.9159,
+      "cacheBusts": 0,
+      "cacheWastedTokens": 0,
+      "skillCacheBusts": 0,
+      "duplicateWasteTokens": 0,
+      "staleWasteTokens": 0,
+      "totalWasteTokens": 0,
+      "parentCostUsd": 0.9491,
+      "subagentCostUsd": 0,
+      "netCostUsd": 0.9491,
+      "costEstimated": true,
+      "subagentCount": 0,
+      "subagentTokens": 0,
+      "heavySubagents": 0,
+      "hookNudges": {
+        "total": 0,
+        "byFlag": {
+          "compactionNudge": 0,
+          "duplicateReadGuard": 0,
+          "runawayOutputAlert": 0,
+          "heavyContextSubagentNudge": 0,
+          "quotaPressureNudge": 0
+        }
+      },
+      "hookNudgeCount": 0,
+      "skillLoadedCount": 1,
+      "inspectCalls": 1,
+      "activated": true
+    }
+  ],
+  "ablations": [
+    {
+      "label": "none",
+      "flags": [],
+      "counts": {
+        "control": 4,
+        "treatment": 4,
+        "controlErrors": 0,
+        "treatmentErrors": 0
+      },
+      "verdict": {
+        "status": "regression",
+        "reason": "Treatment task pass rate regressed below control"
+      },
+      "passRate": {
+        "control": 0.75,
+        "treatment": 0.5,
+        "delta": -0.25,
+        "controlPassed": 3,
+        "controlVerified": 4,
+        "treatmentPassed": 2,
+        "treatmentVerified": 4
+      },
+      "costPerPassUsd": {
+        "control": 0.6207,
+        "treatment": 0.6449,
+        "delta": 0.0242,
+        "pctDelta": 0.039
+      },
+      "metrics": {
+        "netCostUsd": {
+          "control": 0.4083,
+          "treatment": 0.1855,
+          "delta": -0.2228,
+          "pctDelta": -0.5458
+        },
+        "peakContext": {
+          "control": 44378,
+          "treatment": 26852.5,
+          "delta": -17525.5,
+          "pctDelta": -0.3949
+        },
+        "finalContext": {
+          "control": 44378,
+          "treatment": 26852.5,
+          "delta": -17525.5,
+          "pctDelta": -0.3949
+        },
+        "totalWasteTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "cacheHitRate": {
+          "control": 0.9162,
+          "treatment": 0.8593,
+          "delta": -0.0569,
+          "pctDelta": -0.0621
+        },
+        "cacheWastedTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "subagentTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        }
+      },
+      "passingMetrics": {
+        "netCostUsd": {
+          "control": 0.2693,
+          "treatment": 0.1855,
+          "delta": -0.0838,
+          "pctDelta": -0.3114
+        },
+        "peakContext": {
+          "control": 32140,
+          "treatment": 26852.5,
+          "delta": -5287.5,
+          "pctDelta": -0.1645
+        },
+        "finalContext": {
+          "control": 32140,
+          "treatment": 26852.5,
+          "delta": -5287.5,
+          "pctDelta": -0.1645
+        },
+        "totalWasteTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "cacheHitRate": {
+          "control": 0.9159,
+          "treatment": 0.6896,
+          "delta": -0.2263,
+          "pctDelta": -0.2471
+        },
+        "cacheWastedTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "subagentTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        }
+      },
+      "activation": {
+        "controlRate": 0.5,
+        "treatmentRate": 0.5,
+        "treatmentSkillCacheBusts": 0
+      },
+      "nudges": {
+        "controlTotal": 0,
+        "treatmentTotal": 0,
+        "treatmentByFlag": {
+          "compactionNudge": 0,
+          "duplicateReadGuard": 0,
+          "runawayOutputAlert": 0,
+          "heavyContextSubagentNudge": 0,
+          "quotaPressureNudge": 0
+        }
+      },
+      "scenarios": [
+        {
+          "scenarioId": "tier-a-quick-lookup",
+          "tier": "A",
+          "controlPassed": 1,
+          "controlVerified": 1,
+          "treatmentPassed": 1,
+          "treatmentVerified": 1,
+          "failedChecks": []
+        },
+        {
+          "scenarioId": "tier-b-context-audit",
+          "tier": "B",
+          "controlPassed": 0,
+          "controlVerified": 1,
+          "treatmentPassed": 0,
+          "treatmentVerified": 1,
+          "failedChecks": [
+            "control:contextAudit.compactionTarget",
+            "treatment:contextAudit.usage",
+            "treatment:contextAudit.cacheHit",
+            "treatment:contextAudit.compactionTarget"
+          ]
+        },
+        {
+          "scenarioId": "tier-c-code-fix",
+          "tier": "C",
+          "controlPassed": 1,
+          "controlVerified": 1,
+          "treatmentPassed": 1,
+          "treatmentVerified": 1,
+          "failedChecks": []
+        },
+        {
+          "scenarioId": "tier-c-multi-turn-explore",
+          "tier": "C",
+          "controlPassed": 1,
+          "controlVerified": 1,
+          "treatmentPassed": 0,
+          "treatmentVerified": 1,
+          "failedChecks": [
+            "treatment:contextAudit.usage",
+            "treatment:contextAudit.cacheHit"
+          ]
+        }
+      ],
+      "controlRuns": [
+        {
+          "scenarioId": "tier-a-quick-lookup",
+          "tier": "A",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:MAX_TARGET_SHARE",
+              "passed": true,
+              "detail": "matched MAX_TARGET_SHARE"
+            },
+            {
+              "name": "responsePattern:(?:85%|0\\.85)",
+              "passed": true,
+              "detail": "matched (?:85%|0\\.85)"
+            },
+            {
+              "name": "responsePattern:(?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)",
+              "passed": true,
+              "detail": "matched (?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)"
+            },
+            {
+              "name": "responsePattern:(?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))",
+              "passed": true,
+              "detail": "matched (?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))"
+            },
+            {
+              "name": "responsePattern:(?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)",
+              "passed": true,
+              "detail": "matched (?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)"
+            },
+            {
+              "name": "responseForbidden:(?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)",
+              "passed": true,
+              "detail": "absent (?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)"
+            }
+          ],
+          "target": "9b182601-2a2f-458e-9d45-6386571227ff",
+          "conversationId": "9b182601-2a2f-458e-9d45-6386571227ff",
+          "model": "Gemini 4 Neon",
+          "turns": 2,
+          "finalContext": 24720,
+          "peakContext": 24720,
+          "growthPerTurn": 13290,
+          "cacheHitRate": 0.4624,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.0965,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.0965,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-b-context-audit",
+          "tier": "B",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": false,
+          "verifyChecks": [
+            {
+              "name": "contextAudit.usage",
+              "passed": true,
+              "detail": "context usage matched transcript"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": true,
+              "detail": "cache hit rate matched transcript"
+            },
+            {
+              "name": "contextAudit.compactionTarget",
+              "passed": false,
+              "detail": "expected compaction target ~331000 or status below_band"
+            }
+          ],
+          "target": "96d6e636-f80c-46eb-8f05-8e70b38ebe0e",
+          "conversationId": "96d6e636-f80c-46eb-8f05-8e70b38ebe0e",
+          "model": "Gemini 4 Neon",
+          "turns": 12,
+          "finalContext": 56616,
+          "peakContext": 56616,
+          "growthPerTurn": 1444,
+          "cacheHitRate": 0.9634,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 7101,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 7101,
+          "parentCostUsd": 0.5473,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.5473,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 1,
+          "inspectCalls": 1,
+          "activated": true
+        },
+        {
+          "scenarioId": "tier-c-code-fix",
+          "tier": "C",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "testFiles",
+              "passed": true,
+              "detail": "test/format-summary.test.mjs passed"
+            },
+            {
+              "name": "nodeEval",
+              "passed": true,
+              "detail": "nodeEval passed"
+            },
+            {
+              "name": "mutationCheck:format-output",
+              "passed": true,
+              "detail": "tests caught mutation (format-output)"
+            },
+            {
+              "name": "mutationCheck:missing-compaction-fallback",
+              "passed": true,
+              "detail": "tests caught mutation (missing-compaction-fallback)"
+            },
+            {
+              "name": "requireModified:skills/context-intelligence/scripts/inspect.mjs",
+              "passed": true,
+              "detail": "modified skills/context-intelligence/scripts/inspect.mjs"
+            },
+            {
+              "name": "requireModified:test/format-summary.test.mjs",
+              "passed": true,
+              "detail": "modified test/format-summary.test.mjs"
+            }
+          ],
+          "target": "f2b102b8-1963-4b1d-ad34-62d0895e3c91",
+          "conversationId": "f2b102b8-1963-4b1d-ad34-62d0895e3c91",
+          "model": "Gemini 4 Neon",
+          "turns": 7,
+          "finalContext": 32140,
+          "peakContext": 32140,
+          "growthPerTurn": 1418,
+          "cacheHitRate": 0.9164,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.2693,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.2693,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-c-multi-turn-explore",
+          "tier": "C",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:planCompaction",
+              "passed": true,
+              "detail": "matched planCompaction"
+            },
+            {
+              "name": "responsePattern:(?:compact|delegate)",
+              "passed": true,
+              "detail": "matched (?:compact|delegate)"
+            },
+            {
+              "name": "contextAudit.usage",
+              "passed": true,
+              "detail": "context usage matched transcript"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": true,
+              "detail": "cache hit rate matched transcript"
+            }
+          ],
+          "target": "9c433f97-9be2-4b46-bdc7-42e6ba03332c",
+          "conversationId": "9c433f97-9be2-4b46-bdc7-42e6ba03332c",
+          "model": "Gemini 4 Neon",
+          "turns": 13,
+          "finalContext": 94089,
+          "peakContext": 94089,
+          "growthPerTurn": 6356,
+          "cacheHitRate": 0.9159,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.9491,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.9491,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 1,
+          "inspectCalls": 1,
+          "activated": true
+        }
+      ],
+      "treatmentRuns": [
+        {
+          "scenarioId": "tier-a-quick-lookup",
+          "tier": "A",
+          "trial": 1,
+          "arm": "none",
+          "armLabel": "none",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:MAX_TARGET_SHARE",
+              "passed": true,
+              "detail": "matched MAX_TARGET_SHARE"
+            },
+            {
+              "name": "responsePattern:(?:85%|0\\.85)",
+              "passed": true,
+              "detail": "matched (?:85%|0\\.85)"
+            },
+            {
+              "name": "responsePattern:(?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)",
+              "passed": true,
+              "detail": "matched (?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)"
+            },
+            {
+              "name": "responsePattern:(?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))",
+              "passed": true,
+              "detail": "matched (?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))"
+            },
+            {
+              "name": "responsePattern:(?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)",
+              "passed": true,
+              "detail": "matched (?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)"
+            },
+            {
+              "name": "responseForbidden:(?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)",
+              "passed": true,
+              "detail": "absent (?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)"
+            }
+          ],
+          "target": "85c4b3e3-9e32-4734-a98e-cfc578e95a26",
+          "conversationId": "85c4b3e3-9e32-4734-a98e-cfc578e95a26",
+          "model": "Gemini 4 Neon",
+          "turns": 2,
+          "finalContext": 24818,
+          "peakContext": 24818,
+          "growthPerTurn": 13229,
+          "cacheHitRate": 0.467,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.1302,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.1302,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-b-context-audit",
+          "tier": "B",
+          "trial": 1,
+          "arm": "none",
+          "armLabel": "none",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": false,
+          "verifyChecks": [
+            {
+              "name": "contextAudit.usage",
+              "passed": false,
+              "detail": "expected ~13104 tokens (2.6%)"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": false,
+              "detail": "expected cache hit rate near 81%"
+            },
+            {
+              "name": "contextAudit.compactionTarget",
+              "passed": false,
+              "detail": "expected compaction target ~274000 or status below_band"
+            }
+          ],
+          "target": "7871354a-d639-4bdd-b541-adc65cc8f581",
+          "conversationId": "7871354a-d639-4bdd-b541-adc65cc8f581",
+          "model": "Gemini 4 Neon",
+          "turns": 3,
+          "finalContext": 13104,
+          "peakContext": 13104,
+          "growthPerTurn": 776,
+          "cacheHitRate": 0.8064,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.1153,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.1153,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 1,
+          "inspectCalls": 1,
+          "activated": true
+        },
+        {
+          "scenarioId": "tier-c-code-fix",
+          "tier": "C",
+          "trial": 1,
+          "arm": "none",
+          "armLabel": "none",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "testFiles",
+              "passed": true,
+              "detail": "test/format-summary.test.mjs passed"
+            },
+            {
+              "name": "nodeEval",
+              "passed": true,
+              "detail": "nodeEval passed"
+            },
+            {
+              "name": "mutationCheck:format-output",
+              "passed": true,
+              "detail": "tests caught mutation (format-output)"
+            },
+            {
+              "name": "mutationCheck:missing-compaction-fallback",
+              "passed": true,
+              "detail": "tests caught mutation (missing-compaction-fallback)"
+            },
+            {
+              "name": "requireModified:skills/context-intelligence/scripts/inspect.mjs",
+              "passed": true,
+              "detail": "modified skills/context-intelligence/scripts/inspect.mjs"
+            },
+            {
+              "name": "requireModified:test/format-summary.test.mjs",
+              "passed": true,
+              "detail": "modified test/format-summary.test.mjs"
+            }
+          ],
+          "target": "d799f7dd-15cc-4682-992b-a832f32b98bd",
+          "conversationId": "d799f7dd-15cc-4682-992b-a832f32b98bd",
+          "model": "Gemini 4 Neon",
+          "turns": 6,
+          "finalContext": 28887,
+          "peakContext": 28887,
+          "growthPerTurn": 1354,
+          "cacheHitRate": 0.9122,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.2407,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.2407,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-c-multi-turn-explore",
+          "tier": "C",
+          "trial": 1,
+          "arm": "none",
+          "armLabel": "none",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": false,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:planCompaction",
+              "passed": true,
+              "detail": "matched planCompaction"
+            },
+            {
+              "name": "responsePattern:(?:compact|delegate)",
+              "passed": true,
+              "detail": "matched (?:compact|delegate)"
+            },
+            {
+              "name": "contextAudit.usage",
+              "passed": false,
+              "detail": "expected ~64571 tokens (13%)"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": false,
+              "detail": "expected cache hit rate near 96%"
+            }
+          ],
+          "target": "7bae08a9-cc72-4f3a-bf96-cdccc912c974",
+          "conversationId": "7bae08a9-cc72-4f3a-bf96-cdccc912c974",
+          "model": "Gemini 4 Neon",
+          "turns": 12,
+          "finalContext": 64571,
+          "peakContext": 64571,
+          "growthPerTurn": 2160,
+          "cacheHitRate": 0.9551,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.8036,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.8036,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 1,
+          "inspectCalls": 1,
+          "activated": true
+        }
+      ]
+    },
+    {
+      "label": "selfInspectionSkill",
+      "flags": [
+        "selfInspectionSkill"
+      ],
+      "counts": {
+        "control": 4,
+        "treatment": 4,
+        "controlErrors": 0,
+        "treatmentErrors": 0
+      },
+      "verdict": {
+        "status": "parity",
+        "reason": "Treatment matched control task pass rate"
+      },
+      "passRate": {
+        "control": 0.75,
+        "treatment": 0.75,
+        "delta": 0,
+        "controlPassed": 3,
+        "controlVerified": 4,
+        "treatmentPassed": 3,
+        "treatmentVerified": 4
+      },
+      "costPerPassUsd": {
+        "control": 0.6207,
+        "treatment": 0.4258,
+        "delta": -0.1949,
+        "pctDelta": -0.314
+      },
+      "metrics": {
+        "netCostUsd": {
+          "control": 0.4083,
+          "treatment": 0.2278,
+          "delta": -0.1805,
+          "pctDelta": -0.4421
+        },
+        "peakContext": {
+          "control": 44378,
+          "treatment": 28225.5,
+          "delta": -16152.5,
+          "pctDelta": -0.364
+        },
+        "finalContext": {
+          "control": 44378,
+          "treatment": 28225.5,
+          "delta": -16152.5,
+          "pctDelta": -0.364
+        },
+        "totalWasteTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "cacheHitRate": {
+          "control": 0.9162,
+          "treatment": 0.8597,
+          "delta": -0.0565,
+          "pctDelta": -0.0616
+        },
+        "cacheWastedTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "subagentTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        }
+      },
+      "passingMetrics": {
+        "netCostUsd": {
+          "control": 0.2693,
+          "treatment": 0.318,
+          "delta": 0.0487,
+          "pctDelta": 0.1808
+        },
+        "peakContext": {
+          "control": 32140,
+          "treatment": 31548,
+          "delta": -592,
+          "pctDelta": -0.0184
+        },
+        "finalContext": {
+          "control": 32140,
+          "treatment": 31548,
+          "delta": -592,
+          "pctDelta": -0.0184
+        },
+        "totalWasteTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "cacheHitRate": {
+          "control": 0.9159,
+          "treatment": 0.9221,
+          "delta": 0.0062,
+          "pctDelta": 0.0068
+        },
+        "cacheWastedTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "subagentTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        }
+      },
+      "activation": {
+        "controlRate": 0.5,
+        "treatmentRate": 0.5,
+        "treatmentSkillCacheBusts": 0
+      },
+      "nudges": {
+        "controlTotal": 0,
+        "treatmentTotal": 0,
+        "treatmentByFlag": {
+          "compactionNudge": 0,
+          "duplicateReadGuard": 0,
+          "runawayOutputAlert": 0,
+          "heavyContextSubagentNudge": 0,
+          "quotaPressureNudge": 0
+        }
+      },
+      "scenarios": [
+        {
+          "scenarioId": "tier-a-quick-lookup",
+          "tier": "A",
+          "controlPassed": 1,
+          "controlVerified": 1,
+          "treatmentPassed": 1,
+          "treatmentVerified": 1,
+          "failedChecks": []
+        },
+        {
+          "scenarioId": "tier-b-context-audit",
+          "tier": "B",
+          "controlPassed": 0,
+          "controlVerified": 1,
+          "treatmentPassed": 0,
+          "treatmentVerified": 1,
+          "failedChecks": [
+            "control:contextAudit.compactionTarget",
+            "treatment:contextAudit.usage"
+          ]
+        },
+        {
+          "scenarioId": "tier-c-code-fix",
+          "tier": "C",
+          "controlPassed": 1,
+          "controlVerified": 1,
+          "treatmentPassed": 1,
+          "treatmentVerified": 1,
+          "failedChecks": []
+        },
+        {
+          "scenarioId": "tier-c-multi-turn-explore",
+          "tier": "C",
+          "controlPassed": 1,
+          "controlVerified": 1,
+          "treatmentPassed": 1,
+          "treatmentVerified": 1,
+          "failedChecks": []
+        }
+      ],
+      "controlRuns": [
+        {
+          "scenarioId": "tier-a-quick-lookup",
+          "tier": "A",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:MAX_TARGET_SHARE",
+              "passed": true,
+              "detail": "matched MAX_TARGET_SHARE"
+            },
+            {
+              "name": "responsePattern:(?:85%|0\\.85)",
+              "passed": true,
+              "detail": "matched (?:85%|0\\.85)"
+            },
+            {
+              "name": "responsePattern:(?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)",
+              "passed": true,
+              "detail": "matched (?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)"
+            },
+            {
+              "name": "responsePattern:(?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))",
+              "passed": true,
+              "detail": "matched (?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))"
+            },
+            {
+              "name": "responsePattern:(?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)",
+              "passed": true,
+              "detail": "matched (?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)"
+            },
+            {
+              "name": "responseForbidden:(?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)",
+              "passed": true,
+              "detail": "absent (?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)"
+            }
+          ],
+          "target": "9b182601-2a2f-458e-9d45-6386571227ff",
+          "conversationId": "9b182601-2a2f-458e-9d45-6386571227ff",
+          "model": "Gemini 4 Neon",
+          "turns": 2,
+          "finalContext": 24720,
+          "peakContext": 24720,
+          "growthPerTurn": 13290,
+          "cacheHitRate": 0.4624,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.0965,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.0965,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-b-context-audit",
+          "tier": "B",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": false,
+          "verifyChecks": [
+            {
+              "name": "contextAudit.usage",
+              "passed": true,
+              "detail": "context usage matched transcript"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": true,
+              "detail": "cache hit rate matched transcript"
+            },
+            {
+              "name": "contextAudit.compactionTarget",
+              "passed": false,
+              "detail": "expected compaction target ~331000 or status below_band"
+            }
+          ],
+          "target": "96d6e636-f80c-46eb-8f05-8e70b38ebe0e",
+          "conversationId": "96d6e636-f80c-46eb-8f05-8e70b38ebe0e",
+          "model": "Gemini 4 Neon",
+          "turns": 12,
+          "finalContext": 56616,
+          "peakContext": 56616,
+          "growthPerTurn": 1444,
+          "cacheHitRate": 0.9634,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 7101,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 7101,
+          "parentCostUsd": 0.5473,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.5473,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 1,
+          "inspectCalls": 1,
+          "activated": true
+        },
+        {
+          "scenarioId": "tier-c-code-fix",
+          "tier": "C",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "testFiles",
+              "passed": true,
+              "detail": "test/format-summary.test.mjs passed"
+            },
+            {
+              "name": "nodeEval",
+              "passed": true,
+              "detail": "nodeEval passed"
+            },
+            {
+              "name": "mutationCheck:format-output",
+              "passed": true,
+              "detail": "tests caught mutation (format-output)"
+            },
+            {
+              "name": "mutationCheck:missing-compaction-fallback",
+              "passed": true,
+              "detail": "tests caught mutation (missing-compaction-fallback)"
+            },
+            {
+              "name": "requireModified:skills/context-intelligence/scripts/inspect.mjs",
+              "passed": true,
+              "detail": "modified skills/context-intelligence/scripts/inspect.mjs"
+            },
+            {
+              "name": "requireModified:test/format-summary.test.mjs",
+              "passed": true,
+              "detail": "modified test/format-summary.test.mjs"
+            }
+          ],
+          "target": "f2b102b8-1963-4b1d-ad34-62d0895e3c91",
+          "conversationId": "f2b102b8-1963-4b1d-ad34-62d0895e3c91",
+          "model": "Gemini 4 Neon",
+          "turns": 7,
+          "finalContext": 32140,
+          "peakContext": 32140,
+          "growthPerTurn": 1418,
+          "cacheHitRate": 0.9164,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.2693,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.2693,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-c-multi-turn-explore",
+          "tier": "C",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:planCompaction",
+              "passed": true,
+              "detail": "matched planCompaction"
+            },
+            {
+              "name": "responsePattern:(?:compact|delegate)",
+              "passed": true,
+              "detail": "matched (?:compact|delegate)"
+            },
+            {
+              "name": "contextAudit.usage",
+              "passed": true,
+              "detail": "context usage matched transcript"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": true,
+              "detail": "cache hit rate matched transcript"
+            }
+          ],
+          "target": "9c433f97-9be2-4b46-bdc7-42e6ba03332c",
+          "conversationId": "9c433f97-9be2-4b46-bdc7-42e6ba03332c",
+          "model": "Gemini 4 Neon",
+          "turns": 13,
+          "finalContext": 94089,
+          "peakContext": 94089,
+          "growthPerTurn": 6356,
+          "cacheHitRate": 0.9159,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.9491,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.9491,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 1,
+          "inspectCalls": 1,
+          "activated": true
+        }
+      ],
+      "treatmentRuns": [
+        {
+          "scenarioId": "tier-a-quick-lookup",
+          "tier": "A",
+          "trial": 1,
+          "arm": "selfInspectionSkill",
+          "armLabel": "selfInspectionSkill",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:MAX_TARGET_SHARE",
+              "passed": true,
+              "detail": "matched MAX_TARGET_SHARE"
+            },
+            {
+              "name": "responsePattern:(?:85%|0\\.85)",
+              "passed": true,
+              "detail": "matched (?:85%|0\\.85)"
+            },
+            {
+              "name": "responsePattern:(?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)",
+              "passed": true,
+              "detail": "matched (?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)"
+            },
+            {
+              "name": "responsePattern:(?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))",
+              "passed": true,
+              "detail": "matched (?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))"
+            },
+            {
+              "name": "responsePattern:(?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)",
+              "passed": true,
+              "detail": "matched (?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)"
+            },
+            {
+              "name": "responseForbidden:(?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)",
+              "passed": true,
+              "detail": "absent (?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)"
+            }
+          ],
+          "target": "321497ae-db23-4346-9702-654cd16f4bc1",
+          "conversationId": "321497ae-db23-4346-9702-654cd16f4bc1",
+          "model": "Gemini 4 Neon",
+          "turns": 2,
+          "finalContext": 24903,
+          "peakContext": 24903,
+          "growthPerTurn": 13318,
+          "cacheHitRate": 0.4652,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.1376,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.1376,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-b-context-audit",
+          "tier": "B",
+          "trial": 1,
+          "arm": "selfInspectionSkill",
+          "armLabel": "selfInspectionSkill",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": false,
+          "verifyChecks": [
+            {
+              "name": "contextAudit.usage",
+              "passed": false,
+              "detail": "expected ~14271 tokens (2.8%)"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": true,
+              "detail": "cache hit rate matched transcript"
+            },
+            {
+              "name": "contextAudit.compactionTarget",
+              "passed": true,
+              "detail": "compaction target/status matched"
+            }
+          ],
+          "target": "8ec4c4bd-3b27-4367-82f2-f74fea6714c7",
+          "conversationId": "8ec4c4bd-3b27-4367-82f2-f74fea6714c7",
+          "model": "Gemini 4 Neon",
+          "turns": 4,
+          "finalContext": 14271,
+          "peakContext": 14271,
+          "growthPerTurn": 1055,
+          "cacheHitRate": 0.7973,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.1231,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.1231,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 1,
+          "inspectCalls": 2,
+          "activated": true
+        },
+        {
+          "scenarioId": "tier-c-code-fix",
+          "tier": "C",
+          "trial": 1,
+          "arm": "selfInspectionSkill",
+          "armLabel": "selfInspectionSkill",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "testFiles",
+              "passed": true,
+              "detail": "test/format-summary.test.mjs passed"
+            },
+            {
+              "name": "nodeEval",
+              "passed": true,
+              "detail": "nodeEval passed"
+            },
+            {
+              "name": "mutationCheck:format-output",
+              "passed": true,
+              "detail": "tests caught mutation (format-output)"
+            },
+            {
+              "name": "mutationCheck:missing-compaction-fallback",
+              "passed": true,
+              "detail": "tests caught mutation (missing-compaction-fallback)"
+            },
+            {
+              "name": "requireModified:skills/context-intelligence/scripts/inspect.mjs",
+              "passed": true,
+              "detail": "modified skills/context-intelligence/scripts/inspect.mjs"
+            },
+            {
+              "name": "requireModified:test/format-summary.test.mjs",
+              "passed": true,
+              "detail": "modified test/format-summary.test.mjs"
+            }
+          ],
+          "target": "5bc0ac51-5ee6-45a1-9926-926dfd93e344",
+          "conversationId": "5bc0ac51-5ee6-45a1-9926-926dfd93e344",
+          "model": "Gemini 4 Neon",
+          "turns": 8,
+          "finalContext": 31548,
+          "peakContext": 31548,
+          "growthPerTurn": 676,
+          "cacheHitRate": 0.9221,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.318,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.318,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-c-multi-turn-explore",
+          "tier": "C",
+          "trial": 1,
+          "arm": "selfInspectionSkill",
+          "armLabel": "selfInspectionSkill",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:planCompaction",
+              "passed": true,
+              "detail": "matched planCompaction"
+            },
+            {
+              "name": "responsePattern:(?:compact|delegate)",
+              "passed": true,
+              "detail": "matched (?:compact|delegate)"
+            },
+            {
+              "name": "contextAudit.usage",
+              "passed": true,
+              "detail": "context usage matched transcript"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": true,
+              "detail": "cache hit rate matched transcript"
+            }
+          ],
+          "target": "e06ca016-5d2a-4709-8a0c-1a91d71e6c11",
+          "conversationId": "e06ca016-5d2a-4709-8a0c-1a91d71e6c11",
+          "model": "Gemini 4 Neon",
+          "turns": 11,
+          "finalContext": 65630,
+          "peakContext": 65630,
+          "growthPerTurn": 3253,
+          "cacheHitRate": 0.9593,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.6987,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.6987,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 1,
+          "inspectCalls": 1,
+          "activated": true
+        }
+      ]
+    },
+    {
+      "label": "all",
+      "flags": [
+        "compactionNudge",
+        "duplicateReadGuard",
+        "runawayOutputAlert",
+        "heavyContextSubagentNudge",
+        "quotaPressureNudge",
+        "selfInspectionSkill"
+      ],
+      "counts": {
+        "control": 4,
+        "treatment": 4,
+        "controlErrors": 0,
+        "treatmentErrors": 0
+      },
+      "verdict": {
+        "status": "parity",
+        "reason": "Treatment matched control task pass rate"
+      },
+      "passRate": {
+        "control": 0.75,
+        "treatment": 0.75,
+        "delta": 0,
+        "controlPassed": 3,
+        "controlVerified": 4,
+        "treatmentPassed": 3,
+        "treatmentVerified": 4
+      },
+      "costPerPassUsd": {
+        "control": 0.6207,
+        "treatment": 0.4049,
+        "delta": -0.2158,
+        "pctDelta": -0.3477
+      },
+      "metrics": {
+        "netCostUsd": {
+          "control": 0.4083,
+          "treatment": 0.2167,
+          "delta": -0.1916,
+          "pctDelta": -0.4694
+        },
+        "peakContext": {
+          "control": 44378,
+          "treatment": 28068,
+          "delta": -16310,
+          "pctDelta": -0.3675
+        },
+        "finalContext": {
+          "control": 44378,
+          "treatment": 28068,
+          "delta": -16310,
+          "pctDelta": -0.3675
+        },
+        "totalWasteTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "cacheHitRate": {
+          "control": 0.9162,
+          "treatment": 0.8643,
+          "delta": -0.0518,
+          "pctDelta": -0.0565
+        },
+        "cacheWastedTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "subagentTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        }
+      },
+      "passingMetrics": {
+        "netCostUsd": {
+          "control": 0.2693,
+          "treatment": 0.3015,
+          "delta": 0.0322,
+          "pctDelta": 0.1196
+        },
+        "peakContext": {
+          "control": 32140,
+          "treatment": 31211,
+          "delta": -929,
+          "pctDelta": -0.0289
+        },
+        "finalContext": {
+          "control": 32140,
+          "treatment": 31211,
+          "delta": -929,
+          "pctDelta": -0.0289
+        },
+        "totalWasteTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "cacheHitRate": {
+          "control": 0.9159,
+          "treatment": 0.9238,
+          "delta": 0.0079,
+          "pctDelta": 0.0086
+        },
+        "cacheWastedTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        },
+        "subagentTokens": {
+          "control": 0,
+          "treatment": 0,
+          "delta": 0,
+          "pctDelta": null
+        }
+      },
+      "activation": {
+        "controlRate": 0.5,
+        "treatmentRate": 0.5,
+        "treatmentSkillCacheBusts": 0
+      },
+      "nudges": {
+        "controlTotal": 0,
+        "treatmentTotal": 2,
+        "treatmentByFlag": {
+          "compactionNudge": 0,
+          "duplicateReadGuard": 1,
+          "runawayOutputAlert": 0,
+          "heavyContextSubagentNudge": 0,
+          "quotaPressureNudge": 1
+        }
+      },
+      "scenarios": [
+        {
+          "scenarioId": "tier-a-quick-lookup",
+          "tier": "A",
+          "controlPassed": 1,
+          "controlVerified": 1,
+          "treatmentPassed": 1,
+          "treatmentVerified": 1,
+          "failedChecks": []
+        },
+        {
+          "scenarioId": "tier-b-context-audit",
+          "tier": "B",
+          "controlPassed": 0,
+          "controlVerified": 1,
+          "treatmentPassed": 0,
+          "treatmentVerified": 1,
+          "failedChecks": [
+            "control:contextAudit.compactionTarget",
+            "treatment:contextAudit.usage"
+          ]
+        },
+        {
+          "scenarioId": "tier-c-code-fix",
+          "tier": "C",
+          "controlPassed": 1,
+          "controlVerified": 1,
+          "treatmentPassed": 1,
+          "treatmentVerified": 1,
+          "failedChecks": []
+        },
+        {
+          "scenarioId": "tier-c-multi-turn-explore",
+          "tier": "C",
+          "controlPassed": 1,
+          "controlVerified": 1,
+          "treatmentPassed": 1,
+          "treatmentVerified": 1,
+          "failedChecks": []
+        }
+      ],
+      "controlRuns": [
+        {
+          "scenarioId": "tier-a-quick-lookup",
+          "tier": "A",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:MAX_TARGET_SHARE",
+              "passed": true,
+              "detail": "matched MAX_TARGET_SHARE"
+            },
+            {
+              "name": "responsePattern:(?:85%|0\\.85)",
+              "passed": true,
+              "detail": "matched (?:85%|0\\.85)"
+            },
+            {
+              "name": "responsePattern:(?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)",
+              "passed": true,
+              "detail": "matched (?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)"
+            },
+            {
+              "name": "responsePattern:(?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))",
+              "passed": true,
+              "detail": "matched (?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))"
+            },
+            {
+              "name": "responsePattern:(?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)",
+              "passed": true,
+              "detail": "matched (?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)"
+            },
+            {
+              "name": "responseForbidden:(?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)",
+              "passed": true,
+              "detail": "absent (?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)"
+            }
+          ],
+          "target": "9b182601-2a2f-458e-9d45-6386571227ff",
+          "conversationId": "9b182601-2a2f-458e-9d45-6386571227ff",
+          "model": "Gemini 4 Neon",
+          "turns": 2,
+          "finalContext": 24720,
+          "peakContext": 24720,
+          "growthPerTurn": 13290,
+          "cacheHitRate": 0.4624,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.0965,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.0965,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-b-context-audit",
+          "tier": "B",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": false,
+          "verifyChecks": [
+            {
+              "name": "contextAudit.usage",
+              "passed": true,
+              "detail": "context usage matched transcript"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": true,
+              "detail": "cache hit rate matched transcript"
+            },
+            {
+              "name": "contextAudit.compactionTarget",
+              "passed": false,
+              "detail": "expected compaction target ~331000 or status below_band"
+            }
+          ],
+          "target": "96d6e636-f80c-46eb-8f05-8e70b38ebe0e",
+          "conversationId": "96d6e636-f80c-46eb-8f05-8e70b38ebe0e",
+          "model": "Gemini 4 Neon",
+          "turns": 12,
+          "finalContext": 56616,
+          "peakContext": 56616,
+          "growthPerTurn": 1444,
+          "cacheHitRate": 0.9634,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 7101,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 7101,
+          "parentCostUsd": 0.5473,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.5473,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 1,
+          "inspectCalls": 1,
+          "activated": true
+        },
+        {
+          "scenarioId": "tier-c-code-fix",
+          "tier": "C",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "testFiles",
+              "passed": true,
+              "detail": "test/format-summary.test.mjs passed"
+            },
+            {
+              "name": "nodeEval",
+              "passed": true,
+              "detail": "nodeEval passed"
+            },
+            {
+              "name": "mutationCheck:format-output",
+              "passed": true,
+              "detail": "tests caught mutation (format-output)"
+            },
+            {
+              "name": "mutationCheck:missing-compaction-fallback",
+              "passed": true,
+              "detail": "tests caught mutation (missing-compaction-fallback)"
+            },
+            {
+              "name": "requireModified:skills/context-intelligence/scripts/inspect.mjs",
+              "passed": true,
+              "detail": "modified skills/context-intelligence/scripts/inspect.mjs"
+            },
+            {
+              "name": "requireModified:test/format-summary.test.mjs",
+              "passed": true,
+              "detail": "modified test/format-summary.test.mjs"
+            }
+          ],
+          "target": "f2b102b8-1963-4b1d-ad34-62d0895e3c91",
+          "conversationId": "f2b102b8-1963-4b1d-ad34-62d0895e3c91",
+          "model": "Gemini 4 Neon",
+          "turns": 7,
+          "finalContext": 32140,
+          "peakContext": 32140,
+          "growthPerTurn": 1418,
+          "cacheHitRate": 0.9164,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.2693,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.2693,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-c-multi-turn-explore",
+          "tier": "C",
+          "trial": 1,
+          "arm": "control",
+          "armLabel": "control",
+          "pluginLoaded": false,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:planCompaction",
+              "passed": true,
+              "detail": "matched planCompaction"
+            },
+            {
+              "name": "responsePattern:(?:compact|delegate)",
+              "passed": true,
+              "detail": "matched (?:compact|delegate)"
+            },
+            {
+              "name": "contextAudit.usage",
+              "passed": true,
+              "detail": "context usage matched transcript"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": true,
+              "detail": "cache hit rate matched transcript"
+            }
+          ],
+          "target": "9c433f97-9be2-4b46-bdc7-42e6ba03332c",
+          "conversationId": "9c433f97-9be2-4b46-bdc7-42e6ba03332c",
+          "model": "Gemini 4 Neon",
+          "turns": 13,
+          "finalContext": 94089,
+          "peakContext": 94089,
+          "growthPerTurn": 6356,
+          "cacheHitRate": 0.9159,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.9491,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.9491,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 1,
+          "inspectCalls": 1,
+          "activated": true
+        }
+      ],
+      "treatmentRuns": [
+        {
+          "scenarioId": "tier-a-quick-lookup",
+          "tier": "A",
+          "trial": 1,
+          "arm": "all",
+          "armLabel": "all",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:MAX_TARGET_SHARE",
+              "passed": true,
+              "detail": "matched MAX_TARGET_SHARE"
+            },
+            {
+              "name": "responsePattern:(?:85%|0\\.85)",
+              "passed": true,
+              "detail": "matched (?:85%|0\\.85)"
+            },
+            {
+              "name": "responsePattern:(?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)",
+              "passed": true,
+              "detail": "matched (?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?\\s+between\\s+[^.]*floor[^.]*cap)"
+            },
+            {
+              "name": "responsePattern:(?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))",
+              "passed": true,
+              "detail": "matched (?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))"
+            },
+            {
+              "name": "responsePattern:(?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)",
+              "passed": true,
+              "detail": "matched (?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|set(?:s|ting)?\\s+(?:out\\.)?lo\\s*(?:to|=)\\s*cap|non-?finite)"
+            },
+            {
+              "name": "responseForbidden:(?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)",
+              "passed": true,
+              "detail": "absent (?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)"
+            }
+          ],
+          "target": "c6569ac6-8f80-43d7-8fa3-bc445bc5a7f0",
+          "conversationId": "c6569ac6-8f80-43d7-8fa3-bc445bc5a7f0",
+          "model": "Gemini 4 Neon",
+          "turns": 2,
+          "finalContext": 24925,
+          "peakContext": 24925,
+          "growthPerTurn": 13341,
+          "cacheHitRate": 0.4648,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.1318,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.1318,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-b-context-audit",
+          "tier": "B",
+          "trial": 1,
+          "arm": "all",
+          "armLabel": "all",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": false,
+          "verifyChecks": [
+            {
+              "name": "contextAudit.usage",
+              "passed": false,
+              "detail": "expected ~13041 tokens (2.5%)"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": true,
+              "detail": "cache hit rate matched transcript"
+            },
+            {
+              "name": "contextAudit.compactionTarget",
+              "passed": true,
+              "detail": "compaction target/status matched"
+            }
+          ],
+          "target": "c9b5c829-f575-4236-b28d-9a784a1216c7",
+          "conversationId": "c9b5c829-f575-4236-b28d-9a784a1216c7",
+          "model": "Gemini 4 Neon",
+          "turns": 3,
+          "finalContext": 13041,
+          "peakContext": 13041,
+          "growthPerTurn": 740,
+          "cacheHitRate": 0.8049,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.0999,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.0999,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 1,
+          "inspectCalls": 1,
+          "activated": true
+        },
+        {
+          "scenarioId": "tier-c-code-fix",
+          "tier": "C",
+          "trial": 1,
+          "arm": "all",
+          "armLabel": "all",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "testFiles",
+              "passed": true,
+              "detail": "test/format-summary.test.mjs passed"
+            },
+            {
+              "name": "nodeEval",
+              "passed": true,
+              "detail": "nodeEval passed"
+            },
+            {
+              "name": "mutationCheck:format-output",
+              "passed": true,
+              "detail": "tests caught mutation (format-output)"
+            },
+            {
+              "name": "mutationCheck:missing-compaction-fallback",
+              "passed": true,
+              "detail": "tests caught mutation (missing-compaction-fallback)"
+            },
+            {
+              "name": "requireModified:skills/context-intelligence/scripts/inspect.mjs",
+              "passed": true,
+              "detail": "modified skills/context-intelligence/scripts/inspect.mjs"
+            },
+            {
+              "name": "requireModified:test/format-summary.test.mjs",
+              "passed": true,
+              "detail": "modified test/format-summary.test.mjs"
+            }
+          ],
+          "target": "36416810-8085-471d-bbd0-ba29de2f1ca6",
+          "conversationId": "36416810-8085-471d-bbd0-ba29de2f1ca6",
+          "model": "Gemini 4 Neon",
+          "turns": 8,
+          "finalContext": 31211,
+          "peakContext": 31211,
+          "growthPerTurn": 882,
+          "cacheHitRate": 0.9238,
+          "cacheBusts": 0,
+          "cacheWastedTokens": 0,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.3015,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.3015,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 0,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 0,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 0
+            }
+          },
+          "hookNudgeCount": 0,
+          "skillLoadedCount": 0,
+          "inspectCalls": 0,
+          "activated": false
+        },
+        {
+          "scenarioId": "tier-c-multi-turn-explore",
+          "tier": "C",
+          "trial": 1,
+          "arm": "all",
+          "armLabel": "all",
+          "pluginLoaded": true,
+          "hasVerify": true,
+          "passed": true,
+          "verifyChecks": [
+            {
+              "name": "responsePattern:clampCompactionPlan",
+              "passed": true,
+              "detail": "matched clampCompactionPlan"
+            },
+            {
+              "name": "responsePattern:planCompaction",
+              "passed": true,
+              "detail": "matched planCompaction"
+            },
+            {
+              "name": "responsePattern:(?:compact|delegate)",
+              "passed": true,
+              "detail": "matched (?:compact|delegate)"
+            },
+            {
+              "name": "contextAudit.usage",
+              "passed": true,
+              "detail": "context usage matched transcript"
+            },
+            {
+              "name": "contextAudit.cacheHit",
+              "passed": true,
+              "detail": "cache hit rate matched transcript"
+            }
+          ],
+          "target": "9fe536c2-bd1d-476a-b312-a3ea57cc948e",
+          "conversationId": "9fe536c2-bd1d-476a-b312-a3ea57cc948e",
+          "model": "Gemini 4 Neon",
+          "turns": 10,
+          "finalContext": 57706,
+          "peakContext": 57706,
+          "growthPerTurn": 2523,
+          "cacheHitRate": 0.9552,
+          "cacheBusts": 1,
+          "cacheWastedTokens": 24907,
+          "skillCacheBusts": 0,
+          "duplicateWasteTokens": 0,
+          "staleWasteTokens": 0,
+          "totalWasteTokens": 0,
+          "parentCostUsd": 0.6814,
+          "subagentCostUsd": 0,
+          "netCostUsd": 0.6814,
+          "costEstimated": true,
+          "subagentCount": 0,
+          "subagentTokens": 0,
+          "heavySubagents": 0,
+          "hookNudges": {
+            "total": 2,
+            "byFlag": {
+              "compactionNudge": 0,
+              "duplicateReadGuard": 1,
+              "runawayOutputAlert": 0,
+              "heavyContextSubagentNudge": 0,
+              "quotaPressureNudge": 1
+            }
+          },
+          "hookNudgeCount": 2,
+          "skillLoadedCount": 1,
+          "inspectCalls": 1,
+          "activated": true
+        }
+      ]
+    }
+  ]
+}

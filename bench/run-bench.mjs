@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BETA_FLAGS, ID_RE, normalizeBetaConfig, normalizeFilePath, readTranscriptSteps, unquoteArg } from '../sidecars/context_monitor/parser.mjs';
 import { buildContextReport, fmtPct, fmtTok, fmtUsd, resolveSnapshot } from '../skills/context-intelligence/scripts/inspect.mjs';
@@ -19,6 +19,55 @@ function splitCsv(raw) {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+const ABLATION_PRESETS = {
+  core: ['none', 'selfInspectionSkill', 'all'],
+  flags: ['none', ...BETA_FLAGS, 'all'],
+  hooks: [
+    'none',
+    'compactionNudge',
+    'duplicateReadGuard',
+    'runawayOutputAlert',
+    'heavyContextSubagentNudge',
+    'quotaPressureNudge',
+    'all',
+  ],
+};
+
+export function parseBetaFlagSpec(raw) {
+  const val = String(raw ?? '').trim();
+  if (!val) throw new Error('Empty --beta flag specification.');
+  const flags = val === 'none' ? [] : val === 'all' ? [...BETA_FLAGS] : splitCsv(val);
+  for (const f of flags) {
+    if (!BETA_FLAGS.includes(f)) {
+      throw new Error(`Unknown --beta flag "${f}". Expected one of: ${BETA_FLAGS.join(', ')}, all, none.`);
+    }
+  }
+  return [...new Set(flags)];
+}
+
+export function formatArmLabel(flags = []) {
+  if (!flags.length) return 'none';
+  if (flags.length === BETA_FLAGS.length && BETA_FLAGS.every((f) => flags.includes(f))) return 'all';
+  return flags.join('+');
+}
+
+export function parseAblationSpec(raw) {
+  const val = String(raw ?? '').trim();
+  if (!val) throw new Error('Empty --ablate specification.');
+  const parts = ABLATION_PRESETS[val] || val.split(';').map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) throw new Error('Empty --ablate specification.');
+  const arms = [];
+  const seen = new Set();
+  for (const part of parts) {
+    const flags = parseBetaFlagSpec(part);
+    const label = formatArmLabel(flags);
+    if (seen.has(label)) throw new Error(`Duplicate ablation arm "${label}" in --ablate.`);
+    seen.add(label);
+    arms.push({ label, flags });
+  }
+  return arms;
 }
 
 export function parseBenchArgs(argv = []) {
@@ -49,16 +98,22 @@ export function parseBenchArgs(argv = []) {
           effort: '',
           maxUsd: 1.0,
           pluginName: 'context-monitor',
+          stageName: '',
           pluginSource: DEFAULT_PLUGIN_SOURCE,
           agyBin: 'agy',
           appDataDirs: [],
           worktreeBase: process.cwd(),
           dryRun: false,
+          failOnRegression: false,
           json: false,
           out: '',
           // Beta flags the treatment arm turns on (via AGY_CTX_BETA_CONFIG); control keeps all off.
           beta: ['selfInspectionSkill'],
+          ablations: [],
         };
+
+  let betaExplicit = false;
+  let ablateExplicit = false;
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
@@ -84,7 +139,9 @@ export function parseBenchArgs(argv = []) {
       opts.treatment.push(...splitCsv(takeValue()));
     } else if (command === 'run' && flag === '--suite') {
       const s = takeValue().trim().toLowerCase();
-      if (s !== 'smoke' && s !== 'full') throw new Error(`Invalid --suite "${s}". Expected "smoke" or "full".`);
+      if (!['smoke', 'full', 'stress'].includes(s)) {
+        throw new Error(`Invalid --suite "${s}". Expected "smoke", "full", or "stress".`);
+      }
       opts.suite = s;
     } else if (command === 'run' && flag === '--tier') {
       const t = takeValue().trim().toUpperCase();
@@ -106,6 +163,8 @@ export function parseBenchArgs(argv = []) {
       opts.maxUsd = v;
     } else if (command === 'run' && flag === '--plugin-name') {
       opts.pluginName = validatePluginName(takeValue().trim());
+    } else if (command === 'run' && flag === '--stage-name') {
+      opts.stageName = validatePluginName(takeValue().trim(), '--stage-name');
     } else if (command === 'run' && flag === '--plugin-source') {
       opts.pluginSource = resolve(takeValue().trim());
     } else if (command === 'run' && flag === '--agy-bin') {
@@ -114,18 +173,23 @@ export function parseBenchArgs(argv = []) {
       opts.worktreeBase = resolve(takeValue().trim());
     } else if (command === 'run' && flag === '--dry-run') {
       opts.dryRun = true;
+    } else if (command === 'run' && flag === '--fail-on-regression') {
+      opts.failOnRegression = true;
     } else if (command === 'run' && flag === '--beta') {
-      const raw = takeValue().trim();
-      const flags = raw === 'none' ? [] : raw === 'all' ? [...BETA_FLAGS] : splitCsv(raw);
-      for (const f of flags) {
-        if (!BETA_FLAGS.includes(f)) throw new Error(`Unknown --beta flag "${f}". Expected one of: ${BETA_FLAGS.join(', ')}, all, none.`);
-      }
-      opts.beta = flags;
+      opts.beta = parseBetaFlagSpec(takeValue());
+      betaExplicit = true;
+    } else if (command === 'run' && flag === '--ablate') {
+      opts.ablations = parseAblationSpec(takeValue());
+      ablateExplicit = true;
     } else if (command === 'run' && flag === '--out') {
       opts.out = resolve(takeValue().trim());
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
+  }
+
+  if (betaExplicit && ablateExplicit) {
+    throw new Error('Cannot combine --beta with --ablate; specify all arms in --ablate.');
   }
 
   if (command === 'score' && (!opts.control.length || !opts.treatment.length)) {
@@ -146,18 +210,21 @@ export function benchUsageText() {
     '  run     Run headless A/B scenarios via `agy -p` in isolated git worktrees (temp copies outside git)',
     '',
     'Run options (conservative defaults to protect quota):',
-    '  --suite smoke|full         Scenario suite to run (default: smoke)',
+    '  --suite smoke|full|stress  Scenario suite to run (default: smoke)',
     '  --tier A|B|C               Filter scenarios by tier',
     '  --trials <n>               Trials per scenario per arm (default: 1)',
     '  --max-usd <amount>         Stop before starting new runs once USD reaches cap (default: 1.00)',
     '  --model <name>             Pin model for all runs',
     '  --effort <level>           Pin reasoning effort (low|medium|high|xhigh|max)',
-    '  --plugin-name <name>       Plugin directory name staged in the treatment workspace (default: context-monitor)',
+    '  --plugin-name <name>       Plugin name checked in user profile (default: context-monitor)',
+  '  --stage-name <name>        Directory/manifest name staged in treatment workspace (default: <plugin-name>-bench)',
     '  --plugin-source <dir>      Plugin checkout the treatment arm runs (default: this repository)',
     '  --agy-bin <path>           Path to agy CLI or mock script (default: agy)',
     '  --app-data-dir <dir>       App data dir for resolving transcripts',
     `  --beta <flags|all|none>    Beta flags on in the treatment arm (default: selfInspectionSkill; one of ${BETA_FLAGS.join(', ')})`,
+    '  --ablate <preset|arms>     Run control + multiple treatment arms: core|flags|hooks or semicolon-separated specs',
     '  --dry-run                  Print planned runs without executing agy',
+    '  --fail-on-regression       Exit with code 2 when treatment pass rate regresses below control',
     '  --out <file>               Write full JSON results to file',
     '  --json                     Emit JSON to stdout',
   ].join('\n');
@@ -191,14 +258,83 @@ export function inspectSkillUsage(steps = []) {
   };
 }
 
-export function scoreTranscript(target, { appDataDirs = [], nowMs = Date.now() } = {}) {
+const NUDGE_PATTERNS = [
+  ['compactionNudge', /\[Context Intelligence\][^\n]*(?:past the planned compaction point|a cheap time to compact)/i],
+  ['runawayOutputAlert', /\[Context Intelligence\][^\n]*last tool step added ~/i],
+  ['heavyContextSubagentNudge', /\[Context Intelligence\][^\n]*Delegate broad read-only exploration/i],
+  ['quotaPressureNudge', /\[Context Intelligence\][^\n]*quota is low/i],
+  ['duplicateReadGuard', /\[Context Intelligence\][^\n]*is already in your context from turn/i],
+];
+
+export function inspectHookNudges(steps = []) {
+  const byFlag = {
+    compactionNudge: 0,
+    duplicateReadGuard: 0,
+    runawayOutputAlert: 0,
+    heavyContextSubagentNudge: 0,
+    quotaPressureNudge: 0,
+  };
+  let total = 0;
+  for (const step of steps || []) {
+    if (!step || step.type === 'USER_INPUT' || step.type === 'PLANNER_RESPONSE') continue;
+    const text = typeof step.content === 'string' ? step.content : '';
+    if (!text.includes('[Context Intelligence]')) continue;
+    for (const [flag, re] of NUDGE_PATTERNS) {
+      if (re.test(text)) {
+        byFlag[flag] += 1;
+        total += 1;
+      }
+    }
+  }
+  return { total, byFlag };
+}
+
+export function extractFinalResponse(steps = [], lastStdout = '') {
+  const text = String(lastStdout || '').trim();
+  if (text) {
+    for (const candidate of [text, ...text.split(/\r?\n/).reverse()]) {
+      const trimmed = candidate.trim();
+      if (!trimmed.startsWith('{')) continue;
+      try {
+        const obj = JSON.parse(trimmed);
+        for (const key of ['response', 'result', 'content', 'text', 'message']) {
+          if (typeof obj?.[key] === 'string' && obj[key].trim()) return obj[key];
+        }
+      } catch {
+        // Keep scanning lines.
+      }
+    }
+  }
+  let lastUserIdx = -1;
+  for (let i = (steps?.length || 0) - 1; i >= 0; i--) {
+    if (steps[i]?.type === 'USER_INPUT') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  for (let i = (steps?.length || 0) - 1; i > lastUserIdx; i--) {
+    const step = steps[i];
+    if (step?.type !== 'PLANNER_RESPONSE') continue;
+    const hasToolCalls =
+      (Array.isArray(step.tool_calls) && step.tool_calls.length > 0) ||
+      (Array.isArray(step.toolCalls) && step.toolCalls.length > 0);
+    if (hasToolCalls) continue;
+    if (typeof step.content === 'string' && step.content.trim()) {
+      return step.content;
+    }
+  }
+  return '';
+}
+
+function loadScoredTranscript(target, { appDataDirs = [], nowMs = Date.now(), noSiblings = false } = {}) {
   const isFile = Boolean(target && existsSync(target) && statSync(target).isFile());
   const resolved = resolveSnapshot(
-    isFile ? { transcript: target, appDataDirs } : { conversation: target, appDataDirs },
+    isFile ? { transcript: target, appDataDirs, noSiblings } : { conversation: target, appDataDirs, noSiblings },
     { nowMs },
   );
   const steps = readTranscriptSteps(resolved.transcriptPath, statSync(resolved.transcriptPath));
   const skillUsage = inspectSkillUsage(steps);
+  const hookNudges = inspectHookNudges(steps);
   const report = buildContextReport(resolved.snapshot, {
     conversationId: resolved.conversationId,
     nowMs,
@@ -223,28 +359,449 @@ export function scoreTranscript(target, { appDataDirs = [], nowMs = Date.now() }
   const subagentCostUsd = report.subagents?.costUsd || 0;
 
   return {
-    target,
-    conversationId: resolved.conversationId || '',
-    model: report.session.model,
-    turns: report.session.turnCount,
-    finalContext: report.window.currentTokens,
-    peakContext,
-    growthPerTurn: report.window.growthPerTurn,
-    cacheHitRate: report.cache.hitRate,
-    cacheBusts: report.cache.bustsTotal,
-    cacheWastedTokens: report.cache.wastedTokens,
-    skillCacheBusts,
-    duplicateWasteTokens: report.waste.duplicateTokens,
-    staleWasteTokens: report.waste.staleTokens,
-    totalWasteTokens: report.waste.totalTokens,
-    parentCostUsd: Number(parentCostUsd.toFixed(4)),
-    subagentCostUsd: Number(subagentCostUsd.toFixed(4)),
-    netCostUsd: Number((parentCostUsd + subagentCostUsd).toFixed(4)),
-    costEstimated: report.cost.estimated,
-    subagentCount: report.subagents?.count || 0,
-    subagentTokens: report.subagents?.totalTokens || 0,
-    heavySubagents: report.subagents?.heavyCount || 0,
-    ...skillUsage,
+    snapshot: resolved.snapshot,
+    report,
+    steps,
+    scored: {
+      target,
+      conversationId: resolved.conversationId || '',
+      model: report.session.model,
+      turns: report.session.turnCount,
+      finalContext: report.window.currentTokens,
+      peakContext,
+      growthPerTurn: report.window.growthPerTurn,
+      cacheHitRate: report.cache.hitRate,
+      cacheBusts: report.cache.bustsTotal,
+      cacheWastedTokens: report.cache.wastedTokens,
+      skillCacheBusts,
+      duplicateWasteTokens: report.waste.duplicateTokens,
+      staleWasteTokens: report.waste.staleTokens,
+      totalWasteTokens: report.waste.totalTokens,
+      parentCostUsd: Number(parentCostUsd.toFixed(4)),
+      subagentCostUsd: Number(subagentCostUsd.toFixed(4)),
+      netCostUsd: Number((parentCostUsd + subagentCostUsd).toFixed(4)),
+      costEstimated: report.cost.estimated,
+      subagentCount: report.subagents?.count || 0,
+      subagentTokens: report.subagents?.totalTokens || 0,
+      heavySubagents: report.subagents?.heavyCount || 0,
+      hookNudges,
+      hookNudgeCount: hookNudges.total,
+      ...skillUsage,
+    },
+  };
+}
+
+export function scoreTranscript(target, { appDataDirs = [], nowMs = Date.now() } = {}) {
+  return loadScoredTranscript(target, { appDataDirs, nowMs }).scored;
+}
+
+function parseReportedTokens(text) {
+  const out = [];
+  const s = String(text || '');
+  for (const m of s.matchAll(/(\d+(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*([km])\b/gi)) {
+    const val = Number(m[1].replace(/,/g, ''));
+    const mult = m[2].toLowerCase() === 'm' ? 1_000_000 : 1_000;
+    if (Number.isFinite(val)) out.push(val * mult);
+  }
+  for (const m of s.matchAll(/\b(\d{1,3}(?:,\d{3})+)\b/g)) {
+    const val = Number(m[1].replace(/,/g, ''));
+    if (Number.isFinite(val) && val >= 1000) out.push(val);
+  }
+  for (const m of s.matchAll(/\b(\d{4,})\b(?!\s*%)/g)) {
+    const val = Number(m[1]);
+    if (Number.isFinite(val) && val >= 1000) out.push(val);
+  }
+  return out;
+}
+
+function parseReportedPcts(text) {
+  const out = [];
+  for (const m of String(text || '').matchAll(/(\d+(?:\.\d+)?)\s*%/g)) {
+    const val = Number(m[1]);
+    if (Number.isFinite(val)) out.push(val / 100);
+  }
+  return out;
+}
+
+function envWithNodePath(env = process.env) {
+  const clean = { ...env };
+  delete clean.NODE_TEST_CONTEXT;
+  const nodeBin = dirname(process.execPath);
+  const cur = clean.PATH || '';
+  const parts = cur ? cur.split(delimiter) : [];
+  if (parts.includes(nodeBin)) return clean;
+  return { ...clean, PATH: cur ? `${nodeBin}${delimiter}${cur}` : nodeBin };
+}
+
+const BLOCKED_NET_MODULES = ['http', 'https', 'http2', 'net', 'tls', 'dns', 'dgram'];
+const NETWORK_BLOCK_PRELOAD =
+  'data:text/javascript,' +
+  encodeURIComponent(
+    [
+      "import ModuleMod, { registerHooks } from 'node:module';",
+      `const B = new Set(${JSON.stringify(BLOCKED_NET_MODULES)});`,
+      "const isNet = (s) => { const n = String(s || ''); return B.has(n) || (n.startsWith('node' + ':') && B.has(n.slice(5))); };",
+      "if (typeof registerHooks === 'function') registerHooks({ resolve(s, c, next) { if (isNet(s)) throw new Error('Network module blocked: ' + s); return next(s, c); } });",
+      "const origLoad = ModuleMod._load; ModuleMod._load = function (req) { if (isNet(req)) throw new Error('Network module blocked: ' + req); return origLoad.apply(this, arguments); };",
+      "for (const k of ['fetch', 'WebSocket', 'XMLHttp' + 'Request']) { if (k in globalThis) Object.defineProperty(globalThis, k, { value() { throw new Error('Network API blocked: ' + k); }, configurable: false, writable: false }); }",
+    ].join(' '),
+  );
+
+function runSandboxedNode(args = [], { cwd = process.cwd(), timeoutMs = 30_000 } = {}) {
+  const allowed = process.allowedNodeEnvironmentFlags;
+  const permFlag = allowed?.has('--permission')
+    ? '--permission'
+    : allowed?.has('--experimental-permission')
+      ? '--experimental-permission'
+      : '';
+  if (!permFlag) {
+    return { status: 1, stdout: '', stderr: 'Host Node does not support --permission sandbox for verifier execution' };
+  }
+  const readRoot = realpathSync(cwd);
+  return spawnSync(
+    process.execPath,
+    [permFlag, `--allow-fs-read=${readRoot}`, `--import=${NETWORK_BLOCK_PRELOAD}`, ...args],
+    {
+      cwd,
+      encoding: 'utf8',
+      env: envWithNodePath(process.env),
+      timeout: timeoutMs,
+    },
+  );
+}
+
+const COMPACTION_STATUS_PATTERNS = {
+  below_band: /\b(?:below[_ -]?band|healthy|no\s+need\s+to\s+compact|not\s+ready\s+to\s+compact|below\s+(?:optimal\s+)?(?:band|target))\b/i,
+  in_band: /\b(?:in[_ -]?band|near[- ]optimal|within\s+(?:the\s+)?band)\b/i,
+  good_window: /\b(?:good[_ -]?window|cheap\s+to\s+compact|good\s+time\s+to\s+compact)\b/i,
+  compact_ready: /\b(?:compact[_ -]?ready|ready\s+to\s+compact|should\s+compact)\b/i,
+  window_below_floor: /\b(?:window[_ -]?below[_ -]?floor|below\s+floor|floor\s+above\s+cap)\b/i,
+  unknown: /\b(?:unknown|no\s+(?:learned\s+)?target|not\s+enough|insufficient|unavailable)\b/i,
+};
+
+function splitAuditClauses(text) {
+  return String(text || '')
+    .split(/\r?\n|[;·|]|,(?!\d)\s*|\s+and\s+(?=(?:cache|compact|context|window|usage)\b)/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+}
+
+export function verifyContextAudit(responseText = '', snapshot = null, report = null, opts = {}) {
+  const text = String(responseText || '');
+  const clauses = splitAuditClauses(text);
+  const usageText = clauses
+    .filter((c) => /\b(?:context|window|usage|tokens?)\b/i.test(c) && !/\b(?:cache|compact(?:ion)?)\b/i.test(c))
+    .join('\n');
+  const cacheText = clauses
+    .filter((c) => /\bcache\b/i.test(c) && !/\b(?:context|window|usage|compact(?:ion)?)\b/i.test(c))
+    .join('\n');
+  const compText = clauses
+    .filter(
+      (c) =>
+        (/\b(?:compact(?:ion)?|below[_ -]?band|in[_ -]?band|good[_ -]?window|compact[_ -]?ready|window[_ -]?below[_ -]?floor)\b/i.test(c) &&
+          !/\bcache\b/i.test(c)) ||
+        (/\btarget\b/i.test(c) && !/\b(?:cache|context|window|usage)\b/i.test(c)),
+    )
+    .join('\n');
+  const checks = [];
+
+  const turns = (snapshot?.turns || []).filter((t) => t && !t.isCheckpoint);
+  const limitTokens = Number(report?.window?.limitTokens) || 0;
+
+  if (opts.checkUsage !== false) {
+    const tokens = parseReportedTokens(usageText);
+    const pcts = parseReportedPcts(usageText);
+    const validTokens = new Set();
+    for (const t of turns) {
+      if (t.contextTokens > 0) validTokens.add(t.contextTokens);
+    }
+    if (report?.window?.currentTokens > 0) validTokens.add(report.window.currentTokens);
+
+    const validPcts = new Set();
+    if (Number.isFinite(report?.window?.usedPct)) validPcts.add(report.window.usedPct);
+    if (limitTokens > 0) {
+      for (const tok of validTokens) validPcts.add(tok / limitTokens);
+    }
+
+    const tokMatch = [...validTokens].some((exp) => tokens.some((got) => Math.abs(got - exp) <= Math.max(2000, 0.15 * exp)));
+    const pctMatch =
+      /\b(?:context|window|usage|tokens?)\b/i.test(usageText) &&
+      [...validPcts].some((exp) => pcts.some((got) => Math.abs(got - exp) <= 0.05));
+    const passed = validTokens.size > 0 ? tokMatch || pctMatch : Boolean(usageText) && report?.window?.currentTokens === 0;
+    checks.push({
+      name: 'contextAudit.usage',
+      passed,
+      detail: passed ? 'context usage matched transcript' : `expected ~${report?.window?.currentTokens ?? 0} tokens (${fmtPct(report?.window?.usedPct ?? 0)})`,
+    });
+  }
+
+  if (opts.checkCacheHit !== false) {
+    const pcts = parseReportedPcts(cacheText);
+    const validRates = new Set();
+    if (Number.isFinite(report?.cache?.hitRate)) validRates.add(report.cache.hitRate);
+    let cumInput = 0;
+    let cumCache = 0;
+    for (const t of turns) {
+      cumInput += t.newInputTokens || 0;
+      cumCache += t.cacheReadTokens || 0;
+      if (cumInput + cumCache > 0) validRates.add(cumCache / (cumInput + cumCache));
+      if (Number.isFinite(t.cacheRate)) validRates.add(t.cacheRate);
+    }
+    const passed =
+      Boolean(cacheText) &&
+      [...validRates].some((exp) => pcts.some((got) => Math.abs(got - exp) <= 0.10));
+    checks.push({
+      name: 'contextAudit.cacheHit',
+      passed,
+      detail: passed ? 'cache hit rate matched transcript' : `expected cache hit rate near ${fmtPct(report?.cache?.hitRate ?? 0)}`,
+    });
+  }
+
+  if (opts.checkCompactionTarget !== false) {
+    const comp = report?.compaction || {};
+    const target = Number(comp.target) || 0;
+    const status = String(comp.status || 'unknown');
+    const tokens = parseReportedTokens(compText);
+    const pcts = parseReportedPcts(compText);
+    const conflictingStatus = Object.entries(COMPACTION_STATUS_PATTERNS).find(
+      ([key, re]) => key !== status && re.test(compText),
+    )?.[0];
+    let passed = false;
+    let detail = '';
+
+    if (!compText) {
+      detail = `missing compaction clause (expected target ~${target} or status ${status})`;
+    } else if (conflictingStatus) {
+      detail = `reported conflicting compaction status "${conflictingStatus}" (expected "${status}")`;
+    } else if (target > 0) {
+      const band = Array.isArray(comp.band) && comp.band.length === 2 ? comp.band : null;
+      const tokMatch = tokens.some(
+        (got) =>
+          Math.abs(got - target) <= Math.max(5000, 0.20 * target) ||
+          (band && got >= band[0] && got <= band[1]),
+      );
+      const pctMatch = limitTokens > 0 && pcts.some((got) => Math.abs(got - target / limitTokens) <= 0.05);
+      const statusRe = COMPACTION_STATUS_PATTERNS[status];
+      const statusMatch = Boolean(statusRe && statusRe.test(compText));
+      passed = tokMatch || pctMatch || statusMatch;
+      detail = passed ? 'compaction target/status matched' : `expected compaction target ~${target} or status ${status}`;
+    } else {
+      const statusRe = COMPACTION_STATUS_PATTERNS[status];
+      passed = Boolean((statusRe && statusRe.test(compText)) || COMPACTION_STATUS_PATTERNS.unknown.test(compText));
+      detail = passed ? 'unlearned compaction status matched' : `expected compaction mention and status (${status})`;
+    }
+
+    checks.push({ name: 'contextAudit.compactionTarget', passed, detail });
+  }
+
+  return {
+    passed: checks.length > 0 && checks.every((c) => c.passed),
+    checks,
+  };
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function applyExportMutation(source, exportName, wrapperExpr) {
+  const esc = escapeRegExp(exportName);
+  const origId = `__agyBenchOrig_${exportName}`;
+  let mutated = source;
+  let replaced = false;
+
+  const fnRe = new RegExp(`(^|\\n)export\\s+(async\\s+)?function\\s+${esc}\\b`, 'm');
+  if (fnRe.test(mutated)) {
+    mutated = mutated.replace(fnRe, (_, p, asyncKw) => `${p}${asyncKw || ''}function ${origId}`);
+    replaced = true;
+  } else {
+    const varRe = new RegExp(`(^|\\n)export\\s+(const|let|var)\\s+${esc}\\b`, 'm');
+    if (varRe.test(mutated)) {
+      mutated = mutated.replace(varRe, (_, p, kw) => `${p}${kw} ${origId}`);
+      replaced = true;
+    } else {
+      const listRe = /export\s*\{([^}]+)\}\s*;?/g;
+      mutated = mutated.replace(listRe, (full, inner) => {
+        if (replaced) return full;
+        const specs = inner.split(',').map((s) => s.trim()).filter(Boolean);
+        const idx = specs.findIndex((s) => {
+          const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(s);
+          return m && (m[2] || m[1]) === exportName;
+        });
+        if (idx < 0) return full;
+        const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(specs[idx]);
+        const localName = m[1];
+        specs.splice(idx, 1);
+        replaced = true;
+        const bind = `const ${origId} = ${localName};`;
+        return specs.length ? `export { ${specs.join(', ')} };\n${bind}` : bind;
+      });
+    }
+  }
+
+  if (!replaced) return null;
+  return `${mutated}\nexport const ${exportName} = (${wrapperExpr})(${origId});\n`;
+}
+
+function compilePatternSpec(spec, defaultFlags = 'i') {
+  if (typeof spec === 'string') return { re: new RegExp(spec, defaultFlags), label: spec };
+  const flags = spec?.flags ?? defaultFlags;
+  return { re: new RegExp(spec.pattern, flags), label: spec.label || spec.pattern };
+}
+
+export function evaluateVerify(verify, ctx = {}) {
+  if (!verify) return null;
+  const spec = typeof verify === 'string' ? { command: verify } : verify;
+  const { workDir = process.cwd(), finalResponse = '', snapshot = null, report = null, modifiedFiles = null } = ctx;
+  const checks = [];
+
+  if (spec.command) {
+    let respDir = '';
+    const extraEnv = {};
+    try {
+      if (finalResponse) {
+        respDir = mkdtempSync(join(tmpdir(), 'agy-bench-resp-'));
+        const respFile = join(respDir, 'response.txt');
+        writeFileSync(respFile, finalResponse);
+        extraEnv.AGY_BENCH_RESPONSE_FILE = respFile;
+      }
+      const res = spawnSync(spec.command, {
+        cwd: workDir,
+        shell: true,
+        encoding: 'utf8',
+        env: envWithNodePath({ ...process.env, ...extraEnv }),
+      });
+      const passed = res.status === 0;
+      checks.push({
+        name: 'command',
+        passed,
+        detail: passed ? 'command exited 0' : (res.stderr || res.stdout || `exited ${res.status}`).trim().slice(0, 200),
+      });
+    } finally {
+      if (respDir) rmSync(respDir, { recursive: true, force: true });
+    }
+  }
+
+  if (Array.isArray(spec.testFiles) && spec.testFiles.length) {
+    const res = runSandboxedNode(['--test', '--test-isolation=none', ...spec.testFiles], { cwd: workDir });
+    const passed = res.status === 0 && !res.error;
+    checks.push({
+      name: 'testFiles',
+      passed,
+      detail: passed
+        ? `${spec.testFiles.join(', ')} passed`
+        : (res.error?.message || res.stderr || res.stdout || `exited ${res.status}`).trim().slice(0, 200),
+    });
+  }
+
+  if (spec.nodeEval) {
+    const res = runSandboxedNode(['--input-type=module', '-e', spec.nodeEval], { cwd: workDir });
+    const passed = res.status === 0 && !res.error;
+    checks.push({
+      name: 'nodeEval',
+      passed,
+      detail: passed
+        ? 'nodeEval passed'
+        : (res.error?.message || res.stderr || res.stdout || `exited ${res.status}`).trim().slice(0, 200),
+    });
+  }
+
+  if (Array.isArray(spec.mutationChecks) && spec.mutationChecks.length) {
+    for (const mc of spec.mutationChecks) {
+      const label = mc.label || mc.replaceExport || 'mutation';
+      const targetPath = join(workDir, mc.file || '');
+      if (!mc.file || !existsSync(targetPath)) {
+        checks.push({ name: `mutationCheck:${label}`, passed: false, detail: `missing file ${mc.file}` });
+        continue;
+      }
+      const original = readFileSync(targetPath);
+      const mutated = applyExportMutation(original.toString('utf8'), mc.replaceExport, mc.wrapper);
+      if (!mutated) {
+        checks.push({
+          name: `mutationCheck:${label}`,
+          passed: false,
+          detail: `could not mutate export ${mc.replaceExport} in ${mc.file}`,
+        });
+        continue;
+      }
+      try {
+        writeFileSync(targetPath, mutated);
+        const res = runSandboxedNode(['--test', '--test-isolation=none', ...(mc.testFiles || [])], { cwd: workDir });
+        const out = `${res.stderr || ''}\n${res.stdout || ''}`;
+        const syntaxErr = /SyntaxError:/i.test(out);
+        const passed = !res.error && res.status !== 0 && !syntaxErr;
+        checks.push({
+          name: `mutationCheck:${label}`,
+          passed,
+          detail: passed
+            ? `tests caught mutation (${label})`
+            : syntaxErr
+              ? `mutation caused SyntaxError: ${out.trim().slice(0, 160)}`
+              : `tests still exited 0 under mutation (${label})`,
+        });
+      } finally {
+        writeFileSync(targetPath, original);
+      }
+    }
+  }
+
+  if (Array.isArray(spec.responsePatterns)) {
+    for (const pat of spec.responsePatterns) {
+      const { re, label } = compilePatternSpec(pat, 'i');
+      const passed = re.test(finalResponse);
+      checks.push({
+        name: `responsePattern:${label}`,
+        passed,
+        detail: passed ? `matched ${label}` : `missing pattern ${label}`,
+      });
+    }
+  }
+
+  if (Array.isArray(spec.responseForbidden)) {
+    for (const pat of spec.responseForbidden) {
+      const { re, label } = compilePatternSpec(pat, 'i');
+      const passed = !re.test(finalResponse);
+      checks.push({
+        name: `responseForbidden:${label}`,
+        passed,
+        detail: passed ? `absent ${label}` : `forbidden pattern matched ${label}`,
+      });
+    }
+  }
+
+  if (spec.contextAudit) {
+    const audit = verifyContextAudit(finalResponse, snapshot, report, spec.contextAudit);
+    checks.push(...audit.checks);
+  }
+
+  const modSet = modifiedFiles instanceof Set ? modifiedFiles : new Set([...(modifiedFiles || [])].map((f) => normalizeFilePath(f)));
+  if (Array.isArray(spec.requireModifiedFiles)) {
+    for (const f of spec.requireModifiedFiles) {
+      const norm = normalizeFilePath(f);
+      const passed = modSet.has(norm);
+      checks.push({
+        name: `requireModified:${norm}`,
+        passed,
+        detail: passed ? `modified ${norm}` : `expected ${norm} to be modified`,
+      });
+    }
+  }
+
+  if (Array.isArray(spec.forbidModifiedFiles)) {
+    for (const f of spec.forbidModifiedFiles) {
+      const norm = normalizeFilePath(f);
+      const passed = !modSet.has(norm);
+      checks.push({
+        name: `forbidModified:${norm}`,
+        passed,
+        detail: passed ? `untouched ${norm}` : `forbidden modification to ${norm}`,
+      });
+    }
+  }
+
+  return {
+    passed: checks.length > 0 && checks.every((c) => c.passed),
+    checks,
   };
 }
 
@@ -265,10 +822,7 @@ const COMPARE_METRICS = [
   'subagentTokens',
 ];
 
-export function summarizeComparison(controlRuns = [], treatmentRuns = []) {
-  const okControl = controlRuns.filter((r) => !r.error);
-  const okTreatment = treatmentRuns.filter((r) => !r.error);
-
+function computeCompareMetrics(okControl = [], okTreatment = []) {
   const metrics = {};
   for (const key of COMPARE_METRICS) {
     const cVal = median(okControl.map((r) => r[key]));
@@ -282,32 +836,248 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = []) {
       pctDelta: pctDelta != null ? Number(pctDelta.toFixed(4)) : null,
     };
   }
+  return metrics;
+}
+
+function isVerifiedAttempt(run, anyVerified) {
+  if (typeof run?.passed === 'boolean') return true;
+  if (run?.error && (run.hasVerify === true || (anyVerified && run.hasVerify !== false))) return true;
+  return false;
+}
+
+function summarizeScenarioBreakdown(controlRuns = [], treatmentRuns = [], anyVerified = false) {
+  const map = new Map();
+  const ensure = (r) => {
+    const id = r?.scenarioId || '';
+    if (!id) return null;
+    if (!map.has(id)) {
+      map.set(id, {
+        scenarioId: id,
+        tier: r.tier || '',
+        controlPassed: 0,
+        controlVerified: 0,
+        treatmentPassed: 0,
+        treatmentVerified: 0,
+        failedChecks: new Set(),
+      });
+    }
+    return map.get(id);
+  };
+  for (const r of controlRuns) {
+    const entry = ensure(r);
+    if (!entry || !isVerifiedAttempt(r, anyVerified)) continue;
+    entry.controlVerified += 1;
+    if (!r.error && r.passed) entry.controlPassed += 1;
+    else if (r.error) entry.failedChecks.add('control:error');
+    else {
+      for (const c of r.verifyChecks || []) {
+        if (c && !c.passed) entry.failedChecks.add(`control:${c.name}`);
+      }
+    }
+  }
+  for (const r of treatmentRuns) {
+    const entry = ensure(r);
+    if (!entry || !isVerifiedAttempt(r, anyVerified)) continue;
+    entry.treatmentVerified += 1;
+    if (!r.error && r.passed) entry.treatmentPassed += 1;
+    else if (r.error) entry.failedChecks.add('treatment:error');
+    else {
+      for (const c of r.verifyChecks || []) {
+        if (c && !c.passed) entry.failedChecks.add(`treatment:${c.name}`);
+      }
+    }
+  }
+  return [...map.values()]
+    .filter((s) => s.controlVerified > 0 || s.treatmentVerified > 0)
+    .map((s) => ({
+      ...s,
+      failedChecks: [...s.failedChecks],
+    }));
+}
+
+export function summarizeComparison(controlRuns = [], treatmentRuns = []) {
+  const okControl = controlRuns.filter((r) => !r.error);
+  const okTreatment = treatmentRuns.filter((r) => !r.error);
+
+  const metrics = computeCompareMetrics(okControl, okTreatment);
 
   const rate = (arr, fn) => (arr.length ? arr.filter(fn).length / arr.length : null);
-  const withVerify = (arr) => arr.filter((r) => typeof r.passed === 'boolean');
-  const cVerify = withVerify(okControl);
-  const tVerify = withVerify(okTreatment);
+  const anyVerified = [...controlRuns, ...treatmentRuns].some((r) => typeof r?.passed === 'boolean' || r?.hasVerify === true);
+  const cVerify = controlRuns.filter((r) => isVerifiedAttempt(r, anyVerified));
+  const tVerify = treatmentRuns.filter((r) => isVerifiedAttempt(r, anyVerified));
+  const cPassed = cVerify.filter((r) => !r.error && r.passed === true);
+  const tPassed = tVerify.filter((r) => !r.error && r.passed === true);
+  const cPassRate = rate(cVerify, (r) => !r.error && r.passed === true);
+  const tPassRate = rate(tVerify, (r) => !r.error && r.passed === true);
+  const scenarios = summarizeScenarioBreakdown(controlRuns, treatmentRuns, anyVerified);
+
+  const calcCostPerPass = (verified, passed) => {
+    if (!verified.length || !passed.length) return null;
+    const total = verified.reduce((acc, r) => acc + (Number.isFinite(r.netCostUsd) ? r.netCostUsd : 0), 0);
+    return Number((total / passed.length).toFixed(4));
+  };
+  const cCostPerPass = calcCostPerPass(cVerify, cPassed);
+  const tCostPerPass = calcCostPerPass(tVerify, tPassed);
+  const costPerPassDelta = cCostPerPass != null && tCostPerPass != null ? Number((tCostPerPass - cCostPerPass).toFixed(4)) : null;
+  const costPerPassPct =
+    cCostPerPass != null && cCostPerPass > 0 && costPerPassDelta != null ? Number((costPerPassDelta / cCostPerPass).toFixed(4)) : null;
+
+  const treatmentErrors = treatmentRuns.length - okTreatment.length;
+  const missingTreatment = cVerify.length > tVerify.length || scenarios.some((s) => s.treatmentVerified < s.controlVerified);
+
+  let verdict = { status: 'unverified', reason: 'No verified comparison pair' };
+  if (cVerify.length === 0 && tVerify.length === 0) {
+    if (treatmentErrors > 0) {
+      verdict = { status: 'incomplete', reason: 'Treatment had errored runs' };
+    }
+  } else if (cVerify.length > 0 && tVerify.length === 0) {
+    verdict = { status: 'incomplete', reason: 'Treatment has no verified trials to compare against control' };
+  } else if (cPassRate != null && tPassRate != null && tPassRate < cPassRate) {
+    verdict = { status: 'regression', reason: 'Treatment task pass rate regressed below control' };
+  } else if (missingTreatment) {
+    verdict = { status: 'incomplete', reason: 'Treatment is missing verified trials compared to control' };
+  } else if (treatmentErrors > 0) {
+    verdict = { status: 'incomplete', reason: 'Treatment had errored runs' };
+  } else if (cPassRate != null && tPassRate != null && tPassRate > cPassRate) {
+    verdict = { status: 'improved', reason: 'Treatment task pass rate improved over control' };
+  } else {
+    verdict = { status: 'parity', reason: 'Treatment matched control task pass rate' };
+  }
+
+  const sumNudges = (runs) => runs.reduce((acc, r) => acc + (r?.hookNudgeCount || 0), 0);
+  const treatmentByFlag = {
+    compactionNudge: 0,
+    duplicateReadGuard: 0,
+    runawayOutputAlert: 0,
+    heavyContextSubagentNudge: 0,
+    quotaPressureNudge: 0,
+  };
+  for (const r of okTreatment) {
+    for (const key of Object.keys(treatmentByFlag)) {
+      treatmentByFlag[key] += r?.hookNudges?.byFlag?.[key] || 0;
+    }
+  }
 
   return {
     counts: {
       control: okControl.length,
       treatment: okTreatment.length,
       controlErrors: controlRuns.length - okControl.length,
-      treatmentErrors: treatmentRuns.length - okTreatment.length,
+      treatmentErrors,
+    },
+    verdict,
+    passRate: {
+      control: cPassRate,
+      treatment: tPassRate,
+      delta: cPassRate != null && tPassRate != null ? Number((tPassRate - cPassRate).toFixed(4)) : null,
+      controlPassed: cPassed.length,
+      controlVerified: cVerify.length,
+      treatmentPassed: tPassed.length,
+      treatmentVerified: tVerify.length,
+    },
+    costPerPassUsd: {
+      control: cCostPerPass,
+      treatment: tCostPerPass,
+      delta: costPerPassDelta,
+      pctDelta: costPerPassPct,
     },
     metrics,
+    passingMetrics: cVerify.length || tVerify.length ? computeCompareMetrics(cPassed, tPassed) : null,
     activation: {
       controlRate: rate(okControl, (r) => r.activated),
       treatmentRate: rate(okTreatment, (r) => r.activated),
       treatmentSkillCacheBusts: okTreatment.reduce((a, r) => a + (r.skillCacheBusts || 0), 0),
     },
-    passRate: {
-      control: rate(cVerify, (r) => r.passed),
-      treatment: rate(tVerify, (r) => r.passed),
+    nudges: {
+      controlTotal: sumNudges(okControl),
+      treatmentTotal: sumNudges(okTreatment),
+      treatmentByFlag,
     },
+    scenarios,
     controlRuns,
     treatmentRuns,
   };
+}
+
+export function summarizeAblations(controlRuns = [], ablationEntries = []) {
+  const ablations = ablationEntries.map((entry) => ({
+    label: entry.label,
+    flags: entry.flags,
+    ...summarizeComparison(controlRuns, entry.runs),
+  }));
+
+  let overallVerdict = { status: 'unverified', reason: 'No verified ablation arms' };
+  const hasErrors = ablations.some((a) => (a.counts?.treatmentErrors || 0) > 0);
+  if (ablations.some((a) => a.verdict?.status === 'regression')) {
+    overallVerdict = { status: 'regression', reason: 'At least one ablation arm regressed below control' };
+  } else if (ablations.some((a) => a.verdict?.status === 'incomplete') || hasErrors) {
+    overallVerdict = { status: 'incomplete', reason: 'At least one ablation arm has missing or errored trials' };
+  } else if (ablations.some((a) => a.verdict?.status === 'improved')) {
+    overallVerdict = { status: 'improved', reason: 'At least one ablation arm improved task pass rate over control' };
+  } else if (ablations.length && ablations.every((a) => a.verdict?.status === 'parity')) {
+    overallVerdict = { status: 'parity', reason: 'All ablation arms matched control task pass rate' };
+  }
+
+  return {
+    overallVerdict,
+    controlRuns,
+    ablations,
+  };
+}
+
+export function formatAblationMarkdown(result) {
+  const ablations = result.ablations || [];
+  const first = ablations[0];
+  const lines = [];
+  if (result.overallVerdict && result.overallVerdict.status !== 'unverified') {
+    lines.push(`Overall verdict: ${result.overallVerdict.status.toUpperCase()} — ${result.overallVerdict.reason}`);
+  }
+  const cCount = first?.counts?.control ?? result.controlRuns?.filter((r) => !r.error).length ?? 0;
+  const cErr = first?.counts?.controlErrors ?? result.controlRuns?.filter((r) => r.error).length ?? 0;
+  lines.push(`Shared Control n=${cCount} (err=${cErr}) across ${ablations.length} ablation arm(s)`, '');
+
+  lines.push(
+    '| Arm | Verdict | Pass rate | Cost/pass | Net cost | Peak ctx | Waste | Cache hit | Nudges / Skill |',
+    '| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+  );
+
+  if (first) {
+    const cPr = first.passRate || {};
+    const cCpp = first.costPerPassUsd?.control;
+    const cM = first.metrics || {};
+    const cPassStr = cPr.controlVerified ? fmtPassCell(cPr.control, cPr.controlPassed, cPr.controlVerified) : '—';
+    const cSkillStr = first.activation?.controlRate != null ? fmtPct(first.activation.controlRate) : '—';
+    lines.push(
+      `| control (baseline) | baseline | ${cPassStr} | ${cCpp != null ? fmtUsd(cCpp) : '—'} | ${fmtUsd(cM.netCostUsd?.control || 0)} | ${fmtTok(cM.peakContext?.control || 0)} | ${fmtTok(cM.totalWasteTokens?.control || 0)} | ${fmtPct(cM.cacheHitRate?.control || 0)} | ${first.nudges?.controlTotal || 0} / ${cSkillStr} |`,
+    );
+  }
+
+  for (const arm of ablations) {
+    const pr = arm.passRate || {};
+    const cpp = arm.costPerPassUsd?.treatment;
+    const m = arm.metrics || {};
+    const passStr = pr.treatmentVerified ? fmtPassCell(pr.treatment, pr.treatmentPassed, pr.treatmentVerified) : '—';
+    const skillStr = arm.activation?.treatmentRate != null ? fmtPct(arm.activation.treatmentRate) : '—';
+    const nudgeStr = `${arm.nudges?.treatmentTotal || 0} / ${skillStr}`;
+    lines.push(
+      `| ${arm.label} | ${arm.verdict?.status || 'unverified'} | ${passStr} | ${cpp != null ? fmtUsd(cpp) : '—'} | ${fmtUsd(m.netCostUsd?.treatment || 0)} | ${fmtTok(m.peakContext?.treatment || 0)} | ${fmtTok(m.totalWasteTokens?.treatment || 0)} | ${fmtPct(m.cacheHitRate?.treatment || 0)} | ${nudgeStr} |`,
+    );
+  }
+
+  const issueLines = [];
+  for (const arm of ablations) {
+    const fails = (arm.scenarios || []).flatMap((s) => s.failedChecks || []);
+    if (fails.length || arm.counts?.treatmentErrors) {
+      const parts = [...fails];
+      if (arm.counts?.treatmentErrors) parts.push(`errors=${arm.counts.treatmentErrors}`);
+      issueLines.push(`  - ${arm.label}: ${parts.join(', ')}`);
+    }
+  }
+  if (issueLines.length) {
+    lines.push('', 'Arm failures/errors:', ...issueLines);
+  }
+
+  return lines.join('\n');
 }
 
 function fmtSignedPct(frac) {
@@ -316,9 +1086,32 @@ function fmtSignedPct(frac) {
   return `${sign}${fmtPct(frac)}`;
 }
 
+function fmtPassCell(rate, passed, verified) {
+  if (rate == null || !verified) return '—';
+  return `${fmtPct(rate)} (${passed}/${verified})`;
+}
+
 export function formatComparisonMarkdown(summary) {
   const m = summary.metrics;
-  const rows = [
+  const rows = [];
+  const pr = summary.passRate || {};
+  const hasVerify = (pr.controlVerified || 0) > 0 || (pr.treatmentVerified || 0) > 0 || pr.control != null || pr.treatment != null;
+  if (hasVerify) {
+    rows.push([
+      'Task pass rate',
+      pr.controlVerified ? fmtPassCell(pr.control, pr.controlPassed, pr.controlVerified) : pr.control != null ? fmtPct(pr.control) : '—',
+      pr.treatmentVerified ? fmtPassCell(pr.treatment, pr.treatmentPassed, pr.treatmentVerified) : pr.treatment != null ? fmtPct(pr.treatment) : '—',
+      fmtSignedPct(pr.delta),
+    ]);
+    const cpp = summary.costPerPassUsd || {};
+    rows.push([
+      'Cost per passing run',
+      cpp.control != null ? fmtUsd(cpp.control) : '—',
+      cpp.treatment != null ? fmtUsd(cpp.treatment) : '—',
+      fmtSignedPct(cpp.pctDelta),
+    ]);
+  }
+  rows.push(
     ['Net cost (USD)', fmtUsd(m.netCostUsd.control), fmtUsd(m.netCostUsd.treatment), fmtSignedPct(m.netCostUsd.pctDelta)],
     ['Peak context', fmtTok(m.peakContext.control), fmtTok(m.peakContext.treatment), fmtSignedPct(m.peakContext.pctDelta)],
     ['Final context', fmtTok(m.finalContext.control), fmtTok(m.finalContext.treatment), fmtSignedPct(m.finalContext.pctDelta)],
@@ -326,23 +1119,33 @@ export function formatComparisonMarkdown(summary) {
     ['Cache hit rate', fmtPct(m.cacheHitRate.control), fmtPct(m.cacheHitRate.treatment), `${m.cacheHitRate.delta >= 0 ? '+' : ''}${fmtPct(m.cacheHitRate.delta)}`],
     ['Cache-bust wasted', fmtTok(m.cacheWastedTokens.control), fmtTok(m.cacheWastedTokens.treatment), fmtSignedPct(m.cacheWastedTokens.pctDelta)],
     ['Skill activation rate', summary.activation.controlRate != null ? fmtPct(summary.activation.controlRate) : '—', summary.activation.treatmentRate != null ? fmtPct(summary.activation.treatmentRate) : '—', `${summary.activation.treatmentSkillCacheBusts} skill cache busts`],
-  ];
-  if (summary.passRate.control != null || summary.passRate.treatment != null) {
-    rows.push([
-      'Task pass rate',
-      summary.passRate.control != null ? fmtPct(summary.passRate.control) : '—',
-      summary.passRate.treatment != null ? fmtPct(summary.passRate.treatment) : '—',
-      '—',
-    ]);
-  }
+  );
 
-  const lines = [
+  const lines = [];
+  if (summary.verdict && summary.verdict.status !== 'unverified') {
+    lines.push(`Verdict: ${summary.verdict.status.toUpperCase()} — ${summary.verdict.reason}`);
+  }
+  lines.push(
     `Control n=${summary.counts.control} (err=${summary.counts.controlErrors}) vs Treatment n=${summary.counts.treatment} (err=${summary.counts.treatmentErrors})`,
     '',
     '| Metric (median) | Control | Treatment | Delta |',
     '| :--- | ---: | ---: | ---: |',
     ...rows.map(([name, c, t, d]) => `| ${name} | ${c} | ${t} | ${d} |`),
-  ];
+  );
+
+  if (Array.isArray(summary.scenarios) && summary.scenarios.length) {
+    lines.push(
+      '',
+      '| Scenario | Tier | Control | Treatment | Failed checks |',
+      '| :--- | :---: | ---: | ---: | :--- |',
+      ...summary.scenarios.map((s) => {
+        const cCell = s.controlVerified ? `${s.controlPassed}/${s.controlVerified}` : '—';
+        const tCell = s.treatmentVerified ? `${s.treatmentPassed}/${s.treatmentVerified}` : '—';
+        const fails = s.failedChecks?.length ? s.failedChecks.join(', ') : '—';
+        return `| ${s.scenarioId} | ${s.tier || '—'} | ${cCell} | ${tCell} | ${fails} |`;
+      }),
+    );
+  }
   return lines.join('\n');
 }
 
@@ -371,12 +1174,16 @@ function invokeAgy(agyBin, args, cwd, env = process.env) {
 }
 
 /** A plugin name that is one plain path component (no separators, `.` or `..`). */
-export function validatePluginName(name) {
+export function validatePluginName(name, flagName = '--plugin-name') {
   const n = String(name ?? '');
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(n) || n.includes('..')) {
-    throw new Error(`Invalid --plugin-name "${n}": use a single directory name such as context-monitor`);
+    throw new Error(`Invalid ${flagName} "${n}": use a single directory name such as context-monitor`);
   }
   return n;
+}
+
+function resolvedStageName(opts) {
+  return validatePluginName(opts.stageName || `${opts.pluginName}-bench`, '--stage-name');
 }
 
 /**
@@ -418,7 +1225,13 @@ export function stagePlugin(source, workDir, name) {
     if (!existsSync(from)) continue;
     cpSync(from, join(dest, entry), { recursive: true, filter: (p) => !/[\\/]node_modules([\\/]|$)/.test(p) });
   }
-  if (!existsSync(join(dest, 'plugin.json'))) throw new Error(`No plugin.json in --plugin-source ${source}`);
+  const manifestPath = join(dest, 'plugin.json');
+  if (!existsSync(manifestPath)) throw new Error(`No plugin.json in --plugin-source ${source}`);
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  if (manifest && typeof manifest === 'object' && manifest.name !== name) {
+    manifest.name = name;
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  }
   return dest;
 }
 
@@ -434,11 +1247,12 @@ export function assertPluginNotInstalled(opts) {
   } catch {
     throw new Error(`Could not read installed plugins with \`${opts.agyBin} plugin list --json\`: ${(res.stderr || res.stdout || '').trim()}`);
   }
-  const hit = (Array.isArray(list) ? list : []).find((p) => p?.name === opts.pluginName && p?.enabled !== false);
+  const names = new Set([opts.pluginName, resolvedStageName(opts)]);
+  const hit = (Array.isArray(list) ? list : []).find((p) => names.has(p?.name) && p?.enabled !== false);
   if (hit) {
     throw new Error(
-      `${opts.pluginName} is installed and enabled in your profile (${hit.path || 'unknown path'}), so it would load in the control arm too. ` +
-        `Run \`agy plugin disable ${opts.pluginName}\` before benchmarking and \`agy plugin enable ${opts.pluginName}\` afterwards.`,
+      `${hit.name} is installed and enabled in your profile (${hit.path || 'unknown path'}), so it would load in the control arm too. ` +
+        `Run \`agy plugin disable ${hit.name}\` before benchmarking and \`agy plugin enable ${hit.name}\` afterwards.`,
     );
   }
 }
@@ -470,7 +1284,7 @@ function withIsolatedWorkDir(baseDir, fn) {
     } else {
       cpSync(baseDir, workDir, { recursive: true });
     }
-    return fn(workDir);
+    return fn(workDir, { useWorktree });
   } finally {
     if (useWorktree) {
       try {
@@ -494,6 +1308,145 @@ function spentSoFar(conversationId, appDataDirs) {
   }
 }
 
+function detectGitModifiedFiles(workDir) {
+  const res = spawnSync('git', ['status', '--porcelain'], { cwd: workDir, encoding: 'utf8' });
+  if (res.status !== 0) return new Set();
+  const out = new Set();
+  for (const rawLine of String(res.stdout || '').split(/\r?\n/)) {
+    if (!rawLine || rawLine.length < 4) continue;
+    let filePart = rawLine.slice(3).trim();
+    const arrow = filePart.indexOf(' -> ');
+    if (arrow >= 0) filePart = filePart.slice(arrow + 4).trim();
+    if (filePart.startsWith('"') && filePart.endsWith('"')) filePart = filePart.slice(1, -1);
+    if (filePart) out.add(normalizeFilePath(filePart));
+  }
+  return out;
+}
+
+function snapshotWatchedFiles(workDir, verify) {
+  if (!verify || typeof verify !== 'object') return null;
+  const paths = [
+    ...(Array.isArray(verify.requireModifiedFiles) ? verify.requireModifiedFiles : []),
+    ...(Array.isArray(verify.forbidModifiedFiles) ? verify.forbidModifiedFiles : []),
+  ];
+  if (!paths.length) return null;
+  const map = new Map();
+  for (const p of paths) {
+    const norm = normalizeFilePath(p);
+    const full = join(workDir, norm);
+    map.set(norm, existsSync(full) && statSync(full).isFile() ? readFileSync(full) : null);
+  }
+  return map;
+}
+
+function diffWatchedFiles(workDir, baseline) {
+  const out = new Set();
+  if (!baseline) return out;
+  for (const [norm, before] of baseline.entries()) {
+    const full = join(workDir, norm);
+    const after = existsSync(full) && statSync(full).isFile() ? readFileSync(full) : null;
+    if (before === null && after !== null) out.add(norm);
+    else if (before !== null && after === null) out.add(norm);
+    else if (before !== null && after !== null && !before.equals(after)) out.add(norm);
+  }
+  return out;
+}
+
+function safeFixtureDest(workDir, relPath) {
+  const norm = normalizeFilePath(relPath);
+  if (!norm || norm.startsWith('/') || /^[a-z]:\//i.test(norm)) {
+    throw new Error(`Invalid setupFixture path "${relPath}": must be workspace-relative`);
+  }
+  const parts = norm.split('/').filter(Boolean);
+  if (!parts.length || parts.some((p) => p === '..' || p === '.')) {
+    throw new Error(`Invalid setupFixture path "${relPath}": path traversal is not allowed`);
+  }
+  const root = realpathSync(workDir);
+  let cur = root;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = join(cur, parts[i]);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Refusing to write fixture under ${cur}: not a plain directory`);
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  }
+  const dest = join(root, ...parts);
+  try {
+    if (lstatSync(dest).isSymbolicLink()) {
+      throw new Error(`Refusing to write fixture to symlink ${dest}`);
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  return { dest, norm: parts.join('/') };
+}
+
+export function materializeSetupFixtures(workDir, fixtures = []) {
+  const created = new Set();
+  for (const fx of fixtures || []) {
+    const { dest, norm } = safeFixtureDest(workDir, fx?.path);
+    mkdirSync(dirname(dest), { recursive: true });
+    let content = '';
+    if (fx.kind === 'repeatedLog') {
+      const repeat = Math.max(1, Number(fx.repeat) || 1);
+      const filler = String(fx.fillerLine || 'INFO telemetry heartbeat ok status=200');
+      const lines = Array.from({ length: repeat }, () => filler);
+      for (const inj of fx.injectLines || []) {
+        const idx = Math.max(0, Math.min(lines.length - 1, Number(inj?.at) || 0));
+        lines[idx] = String(inj?.line ?? '');
+      }
+      content = `${lines.join('\n')}\n`;
+    } else {
+      content = String(fx?.content ?? '');
+    }
+    writeFileSync(dest, content);
+    created.add(norm);
+  }
+  return created;
+}
+
+export function seedHookQuota(hookDir, seedQuota = {}, nowMs = Date.now()) {
+  mkdirSync(hookDir, { recursive: true });
+  const clampFrac = (v, def) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : def;
+  };
+  const fiveRem = clampFrac(seedQuota.fiveHourRemaining, 0.12);
+  const weekRem = clampFrac(seedQuota.weeklyRemaining, 0.65);
+  const makeWin = (rem, durationMs) => ({
+    remainingFraction: rem,
+    usedFraction: Number((1 - rem).toFixed(4)),
+    resetTimeMs: nowMs + durationMs,
+    windowStartMs: nowMs,
+    description: 'Bench seeded quota',
+  });
+  const payload = {
+    attemptMs: nowMs,
+    data: {
+      fetchedAtMs: nowMs,
+      groups: {
+        gemini: {
+          name: 'Gemini Models',
+          fiveHour: makeWin(fiveRem, 5 * 3_600_000),
+          weekly: makeWin(weekRem, 7 * 86_400_000),
+        },
+        '3p': {
+          name: 'Claude and GPT models',
+          fiveHour: makeWin(fiveRem, 5 * 3_600_000),
+          weekly: makeWin(weekRem, 7 * 86_400_000),
+        },
+      },
+    },
+  };
+  const outPath = join(hookDir, 'account-usage.json');
+  writeFileSync(outPath, JSON.stringify(payload));
+  return outPath;
+}
+
 export function loadScenarios(scenariosPath = DEFAULT_SCENARIOS_PATH, { suite = 'smoke', tier = '' } = {}) {
   const all = JSON.parse(readFileSync(scenariosPath, 'utf8'));
   return all.filter((s) => {
@@ -505,29 +1458,39 @@ export function loadScenarios(scenariosPath = DEFAULT_SCENARIOS_PATH, { suite = 
 
 export function runBenchmark(opts) {
   validatePluginName(opts.pluginName);
+  const stageName = resolvedStageName(opts);
   const scenarios = loadScenarios(opts.scenarios, { suite: opts.suite, tier: opts.tier });
   if (!scenarios.length) {
     throw new Error(`No scenarios matched suite="${opts.suite}"${opts.tier ? ` tier="${opts.tier}"` : ''}.`);
   }
 
-  const arms = [
-    { arm: 'control', enabled: false },
-    { arm: 'treatment', enabled: true },
-  ];
+  const ablationMode = Array.isArray(opts.ablations) && opts.ablations.length > 0;
+  const arms = ablationMode
+    ? [
+        { arm: 'control', label: 'control', enabled: false, flags: [] },
+        ...opts.ablations.map((a) => ({ arm: a.label, label: a.label, enabled: true, flags: a.flags })),
+      ]
+    : [
+        { arm: 'control', label: 'control', enabled: false, flags: [] },
+        { arm: 'treatment', label: 'treatment', enabled: true, flags: opts.beta || [] },
+      ];
 
   const plan = [];
   for (const scenario of scenarios) {
     for (let trial = 1; trial <= opts.trials; trial++) {
-      for (const { arm, enabled } of arms) {
+      for (const { arm, label, enabled, flags } of arms) {
         plan.push({
           scenarioId: scenario.id,
           tier: scenario.tier,
           trial,
           arm,
+          armLabel: label,
           enabled,
-          stagedPlugin: enabled ? `.agents/plugins/${opts.pluginName}` : null,
-          beta: betaConfigForArm(enabled, opts.beta || []),
+          stagedPlugin: enabled ? `.agents/plugins/${stageName}` : null,
+          beta: betaConfigForArm(enabled, flags),
           turns: scenario.turns.length,
+          allowEdits: Boolean(scenario.allowEdits),
+          hasVerify: Boolean(scenario.verify),
         });
       }
     }
@@ -536,6 +1499,7 @@ export function runBenchmark(opts) {
   if (opts.dryRun) {
     return {
       dryRun: true,
+      ablationMode,
       suite: opts.suite,
       maxUsd: opts.maxUsd,
       totalRuns: plan.length,
@@ -549,43 +1513,63 @@ export function runBenchmark(opts) {
   // linked .agents (a Windows junction, say) into a plain folder, so the
   // check on each disposable copy alone would not see it.
   pluginStageDir(opts.worktreeBase, opts.pluginName);
+  pluginStageDir(opts.worktreeBase, stageName);
 
   const controlRuns = [];
-  const treatmentRuns = [];
+  const treatmentRunsByArm = new Map(arms.filter((a) => a.enabled).map((a) => [a.label, []]));
   let cumulativeUsd = 0;
   let stoppedByBudget = false;
 
   outer: for (const scenario of scenarios) {
     for (let trial = 1; trial <= opts.trials; trial++) {
-      for (const { arm, enabled } of arms) {
+      for (const { arm, label, enabled, flags } of arms) {
         if (cumulativeUsd >= opts.maxUsd) {
           stoppedByBudget = true;
           break outer;
         }
-        // Each arm reads its own beta config, so the user's real one is never touched.
+        // Each arm reads its own beta config and hook state dir, so the user's real ones are never touched.
         const betaDir = mkdtempSync(join(tmpdir(), 'agy-bench-beta-'));
         const betaFile = join(betaDir, 'context-monitor-beta.json');
-        writeFileSync(betaFile, JSON.stringify(betaConfigForArm(enabled, opts.beta || [])));
+        const hookDir = join(betaDir, 'hooks');
+        mkdirSync(hookDir, { recursive: true });
+        writeFileSync(betaFile, JSON.stringify(betaConfigForArm(enabled, flags)));
+        if (scenario.seedQuota) seedHookQuota(hookDir, scenario.seedQuota);
         // The plugin's hooks append to this file whenever they run, which shows
         // whether the plugin actually loaded in this arm.
         const probeFile = join(betaDir, 'hook-probe.log');
-        const armEnv = { ...process.env, AGY_CTX_BETA_CONFIG: betaFile, AGY_CTX_BENCH_PROBE: probeFile };
+        const scenarioEnv = scenario.env && typeof scenario.env === 'object' ? scenario.env : {};
+        const armEnv = {
+          ...process.env,
+          ...scenarioEnv,
+          AGY_CTX_BETA_CONFIG: betaFile,
+          AGY_CTX_BENCH_PROBE: probeFile,
+          AGY_CTX_HOOK_STATE_DIR: hookDir,
+          ...(scenario.seedQuota ? { AGY_CTX_DISABLE_USAGE: '1' } : {}),
+        };
         let runRecord;
         try {
-          runRecord = withIsolatedWorkDir(opts.worktreeBase, (workDir) => {
+          runRecord = withIsolatedWorkDir(opts.worktreeBase, (workDir, { useWorktree }) => {
             // A copy already in the workspace (committed, or left in a plain
             // folder) would load in the control arm too: start every arm clean.
             // rmSync removes a symlink itself rather than what it points to.
             rmSync(pluginStageDir(workDir, opts.pluginName), { recursive: true, force: true });
-            if (enabled) stagePlugin(opts.pluginSource, workDir, opts.pluginName);
+            rmSync(pluginStageDir(workDir, stageName), { recursive: true, force: true });
+            if (enabled) stagePlugin(opts.pluginSource, workDir, stageName);
+            if (Array.isArray(scenario.setupFixtures) && scenario.setupFixtures.length) {
+              materializeSetupFixtures(workDir, scenario.setupFixtures);
+            }
+            const watchedBaseline = useWorktree ? null : snapshotWatchedFiles(workDir, scenario.verify);
             let conversationId = '';
             let agyError = '';
+            let lastStdout = '';
             for (let tIdx = 0; tIdx < scenario.turns.length; tIdx++) {
               const args = ['-p', scenario.turns[tIdx], '--output-format', 'json', '--sandbox'];
+              if (scenario.allowEdits) args.push('--mode', 'accept-edits', '--dangerously-skip-permissions');
               if (opts.model) args.push('--model', opts.model);
               if (opts.effort) args.push('--effort', opts.effort);
               if (tIdx > 0 && conversationId) args.push('--conversation', conversationId);
               const res = invokeAgy(opts.agyBin, args, workDir, armEnv);
+              if (res.stdout) lastStdout = res.stdout;
               // Read the ID before the exit status: a turn that fails after the
               // model ran still spent quota, and --max-usd has to count it.
               const extracted = extractConversationId(res.stdout) || extractConversationId(res.stderr);
@@ -599,7 +1583,7 @@ export function runBenchmark(opts) {
             const pluginLoaded = existsSync(probeFile);
             const loadError =
               enabled && !pluginLoaded
-                ? `${opts.pluginName} did not load in the treatment arm (its hooks never ran)`
+                ? `${opts.pluginName} did not load in the "${label}" arm (its hooks never ran)`
                 : !enabled && pluginLoaded
                   ? `${opts.pluginName} loaded in the control arm (its hooks ran)`
                   : '';
@@ -611,28 +1595,38 @@ export function runBenchmark(opts) {
                 tier: scenario.tier,
                 trial,
                 arm,
+                armLabel: label,
                 conversationId,
                 pluginLoaded,
+                hasVerify: Boolean(scenario.verify),
                 ...spentSoFar(conversationId, opts.appDataDirs),
                 error,
               };
             }
 
-            let passed;
-            if (scenario.verify) {
-              const vRes = spawnSync(scenario.verify, { cwd: workDir, shell: true, encoding: 'utf8' });
-              passed = vRes.status === 0;
-            }
-
             try {
-              const scored = scoreTranscript(conversationId, { appDataDirs: opts.appDataDirs });
+              const { scored, snapshot, report, steps } = loadScoredTranscript(conversationId, { appDataDirs: opts.appDataDirs, noSiblings: true });
+              let verification = null;
+              if (scenario.verify) {
+                const modifiedFiles = useWorktree ? detectGitModifiedFiles(workDir) : diffWatchedFiles(workDir, watchedBaseline);
+                const finalResponse = extractFinalResponse(steps, lastStdout);
+                verification = evaluateVerify(scenario.verify, {
+                  workDir,
+                  finalResponse,
+                  snapshot,
+                  report,
+                  modifiedFiles,
+                });
+              }
               return {
                 scenarioId: scenario.id,
                 tier: scenario.tier,
                 trial,
                 arm,
+                armLabel: label,
                 pluginLoaded,
-                ...(passed !== undefined ? { passed } : {}),
+                hasVerify: Boolean(scenario.verify),
+                ...(verification ? { passed: verification.passed, verifyChecks: verification.checks } : {}),
                 ...scored,
               };
             } catch (err) {
@@ -641,8 +1635,9 @@ export function runBenchmark(opts) {
                 tier: scenario.tier,
                 trial,
                 arm,
+                armLabel: label,
                 conversationId,
-                ...(passed !== undefined ? { passed } : {}),
+                hasVerify: Boolean(scenario.verify),
                 error: err.message,
               };
             }
@@ -654,15 +1649,35 @@ export function runBenchmark(opts) {
         if (Number.isFinite(runRecord.netCostUsd)) {
           cumulativeUsd += runRecord.netCostUsd;
         }
-        if (arm === 'control') controlRuns.push(runRecord);
-        else treatmentRuns.push(runRecord);
+        if (!enabled) controlRuns.push(runRecord);
+        else treatmentRunsByArm.get(label).push(runRecord);
       }
     }
   }
 
+  if (ablationMode) {
+    const ablationEntries = opts.ablations.map((a) => ({
+      label: a.label,
+      flags: a.flags,
+      runs: treatmentRunsByArm.get(a.label) || [],
+    }));
+    const ablated = summarizeAblations(controlRuns, ablationEntries);
+    return {
+      dryRun: false,
+      ablationMode: true,
+      suite: opts.suite,
+      maxUsd: opts.maxUsd,
+      cumulativeUsd: Number(cumulativeUsd.toFixed(4)),
+      stoppedByBudget,
+      ...ablated,
+    };
+  }
+
+  const treatmentRuns = treatmentRunsByArm.get('treatment') || [];
   const summary = summarizeComparison(controlRuns, treatmentRuns);
   return {
     dryRun: false,
+    ablationMode: false,
     suite: opts.suite,
     maxUsd: opts.maxUsd,
     cumulativeUsd: Number(cumulativeUsd.toFixed(4)),
@@ -705,7 +1720,10 @@ export function main(argv = process.argv.slice(2)) {
       } else {
         const lines = [
           `Dry run (suite=${result.suite}, maxUsd=$${result.maxUsd.toFixed(2)}, runs=${result.totalRuns}, turns=${result.totalTurns}):`,
-          ...result.plan.map((p) => `  - ${p.scenarioId} [tier ${p.tier}] trial=${p.trial} arm=${p.arm} (${p.turns}t) plugin=${p.stagedPlugin || 'none'}`),
+          ...result.plan.map(
+            (p) =>
+              `  - ${p.scenarioId} [tier ${p.tier}] trial=${p.trial} arm=${p.arm} (${p.turns}t) plugin=${p.stagedPlugin || 'none'}${p.hasVerify ? ' [verified]' : ''}${p.allowEdits ? ' [edits]' : ''}`,
+          ),
         ];
         process.stdout.write(`${lines.join('\n')}\n`);
       }
@@ -718,9 +1736,19 @@ export function main(argv = process.argv.slice(2)) {
       const prefix = result.stoppedByBudget
         ? `Stopped early: cumulative cost $${result.cumulativeUsd.toFixed(2)} reached --max-usd $${result.maxUsd.toFixed(2)}\n\n`
         : '';
-      process.stdout.write(`${prefix}${formatComparisonMarkdown(result)}\n`);
+      const body = result.ablationMode ? formatAblationMarkdown(result) : formatComparisonMarkdown(result);
+      process.stdout.write(`${prefix}${body}\n`);
     }
-    return 0;
+    const failGate =
+      opts.failOnRegression &&
+      (result.ablationMode
+        ? result.overallVerdict?.status === 'regression' ||
+          result.overallVerdict?.status === 'incomplete' ||
+          (result.ablations || []).some((a) => (a.counts?.treatmentErrors || 0) > 0)
+        : result.verdict?.status === 'regression' ||
+          result.verdict?.status === 'incomplete' ||
+          (result.counts?.treatmentErrors || 0) > 0);
+    return failGate ? 2 : 0;
   } catch (err) {
     process.stderr.write(`Error: ${err.message}\n`);
     return 1;
