@@ -2345,8 +2345,13 @@ export function runBenchmark(opts) {
               };
             }
 
+            // Kept outside the try so a verifier that throws after scoring
+            // still reports (and counts toward --max-usd) what the run spent.
+            let scored = null;
             try {
-              const { scored, snapshot, report, steps } = loadScoredTranscript(conversationId, { appDataDirs: opts.appDataDirs, noSiblings: true });
+              const loaded = loadScoredTranscript(conversationId, { appDataDirs: opts.appDataDirs, noSiblings: true });
+              scored = loaded.scored;
+              const { snapshot, report, steps } = loaded;
               let verification = null;
               if (scenario.verify) {
                 const modifiedFiles = useWorktree ? detectGitModifiedFiles(workDir) : diffWatchedFiles(workDir, watchedBaseline);
@@ -2382,7 +2387,11 @@ export function runBenchmark(opts) {
                 arm,
                 armLabel: label,
                 conversationId,
+                pluginLoaded,
                 hasVerify: Boolean(scenario.verify),
+                ...(scored && Number.isFinite(scored.netCostUsd)
+                  ? { netCostUsd: scored.netCostUsd }
+                  : spentSoFar(conversationId, opts.appDataDirs)),
                 error: err.message,
               };
             }
