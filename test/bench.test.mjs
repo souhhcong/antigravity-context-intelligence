@@ -335,14 +335,19 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     assert.equal(cmdRes.passed, true);
 
     assert.equal(
-      resolveTestIsolationFlag(new Set(['--test-isolation', '--experimental-test-isolation'])),
+      resolveTestIsolationFlag(new Set(['--test-isolation', '--experimental-test-isolation']), '24.0.0'),
       '--test-isolation=none',
     );
     assert.equal(
-      resolveTestIsolationFlag(new Set(['--experimental-test-isolation'])),
+      resolveTestIsolationFlag(new Set(['--experimental-test-isolation']), '22.23.5'),
       '--experimental-test-isolation=none',
     );
-    assert.equal(resolveTestIsolationFlag(new Set()), '');
+    assert.equal(
+      resolveTestIsolationFlag(new Set(), '22.23.5'),
+      '--experimental-test-isolation=none',
+    );
+    assert.equal(resolveTestIsolationFlag(new Set(), '22.7.0'), '');
+    assert.equal(resolveTestIsolationFlag(new Set(), '20.18.0'), '');
 
     const okTestRes = evaluateVerify({ testFiles: ['ok.test.mjs'] }, { workDir: tempDir });
     assert.equal(okTestRes.passed, true, JSON.stringify(okTestRes.checks));

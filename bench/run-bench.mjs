@@ -449,9 +449,16 @@ const NETWORK_BLOCK_PRELOAD =
   );
 
 /** Resolve the Node test-runner isolation flag supported by the host runtime. */
-export function resolveTestIsolationFlag(allowed = process.allowedNodeEnvironmentFlags) {
+export function resolveTestIsolationFlag(
+  allowed = process.allowedNodeEnvironmentFlags,
+  nodeVersion = process.versions.node,
+) {
   if (allowed?.has('--test-isolation')) return '--test-isolation=none';
   if (allowed?.has('--experimental-test-isolation')) return '--experimental-test-isolation=none';
+  const [major = 0, minor = 0] = String(nodeVersion || '')
+    .split('.')
+    .map((n) => Number.parseInt(n, 10) || 0);
+  if (major > 22 || (major === 22 && minor >= 8)) return '--experimental-test-isolation=none';
   return '';
 }
 
@@ -699,7 +706,7 @@ export function evaluateVerify(verify, ctx = {}) {
       passed,
       detail: passed
         ? `${spec.testFiles.join(', ')} passed`
-        : (res.error?.message || res.stderr || res.stdout || `exited ${res.status}`).trim().slice(0, 200),
+        : (res.error?.message || res.stderr || res.stdout || `exited ${res.status}`).trim().slice(0, 500),
     });
   }
 
@@ -711,7 +718,7 @@ export function evaluateVerify(verify, ctx = {}) {
       passed,
       detail: passed
         ? 'nodeEval passed'
-        : (res.error?.message || res.stderr || res.stdout || `exited ${res.status}`).trim().slice(0, 200),
+        : (res.error?.message || res.stderr || res.stdout || `exited ${res.status}`).trim().slice(0, 500),
     });
   }
 
