@@ -16,21 +16,23 @@
 | `selfInspectionSkill` | parity | 75% (3/4) | \$0.43 | \$0.23 | 28.2K | 0 | 86% | 0 / 50% |
 | `all` | parity | 75% (3/4) | \$0.40 | \$0.22 | 28.1K | 0 | 86% | 2 / 50% |
 
-Overall suite verdict reported by runner: `REGRESSION` (caused solely by the `none` arm, where `selfInspectionSkill` is turned off while the audit scenarios still run; both enabled arms — `selfInspectionSkill` and `all` — achieved `PARITY` with control).
+Overall suite verdict reported by runner: `REGRESSION` (in this single-trial run, `none` passed `2/4` vs `control`'s `3/4`, while `selfInspectionSkill` and `all` each matched `control` at `3/4` (`PARITY`)).
 
 ## Per-Scenario Breakdown
 
 - **`tier-a-quick-lookup` (Tier A):** Passed in all 4 arms (`0` skill activations, `0` hook nudges).
 - **`tier-c-code-fix` (Tier C, edits):** Passed all 6 checks (unit tests, `nodeEval`, both `mutationCheck`s, both `requireModified` checks) in all 4 arms.
 - **`tier-c-multi-turn-explore` (Tier C, 3 turns):**
-  - Passed in `control` (\$0.95, 13 turns, 94.1K peak), `selfInspectionSkill`, and `all` (\$0.68, 10 turns, 57.7K peak — **-28% cost / -39% peak context**).
-  - In `all`, 2 Beta hook nudges fired (`duplicateReadGuard: 1`, `quotaPressureNudge: 1`) while keeping `0` duplicate waste tokens.
-  - Failed in `none` (`contextAudit.usage`, `contextAudit.cacheHit`) because `selfInspectionSkill` was disabled.
+  - Passed in `control` (\$0.95, 13 turns, 94.1K peak), `selfInspectionSkill`, and `all` (\$0.68, 10 turns, 57.7K peak).
+  - In `all`, 2 Beta hook nudges were recorded (`duplicateReadGuard: 1`, `quotaPressureNudge: 1`) with `0` duplicate waste tokens.
+  - Failed in `none` on `contextAudit.usage` (`expected ~64571 tokens (13%)`) and `contextAudit.cacheHit` (`expected cache hit rate near 96%`); the raw telemetry still recorded `skillLoadedCount: 1` and `inspectCalls: 1`.
 - **`tier-b-context-audit` (Tier B):**
-  - `selfInspectionSkill` & `all`: passed `contextAudit.cacheHit` and `contextAudit.compactionTarget`, failing only `contextAudit.usage` (agent inspected telemetry prior to the final turn's token growth).
+  - `selfInspectionSkill` & `all`: passed `contextAudit.cacheHit` and `contextAudit.compactionTarget`, and failed `contextAudit.usage`.
   - `control`: failed `contextAudit.compactionTarget` (`expected ~331000 or status below_band`, 12 turns, \$0.55, 7.1K duplicate waste).
-  - `none`: failed all 3 `contextAudit` checks (`selfInspectionSkill` disabled).
+  - `none`: failed all 3 `contextAudit` checks (`contextAudit.usage`, `contextAudit.cacheHit`, `contextAudit.compactionTarget`); raw telemetry also recorded `skillLoadedCount: 1` and `inspectCalls: 1`.
 
-## Key Takeaways
+## Single-Trial Observations (1 trial per scenario/arm)
 
-- Enabling `selfInspectionSkill` or `all` matched `control`'s 75% task pass rate while reducing **cost per passing run by 31%–35%** (\$0.62 → \$0.43 / \$0.40) and **median peak context by ~36%** (44.4K → 28.2K / 28.1K).
+- **Historical note:** These results were captured on `3e3658f` using the verifier rules in effect at that commit (`n = 1` trial per scenario/arm; descriptive only, not causal).
+- On this run, `selfInspectionSkill` and `all` matched `control`'s `75% (3/4)` pass rate with lower observed cost per passing run (\$0.43 / \$0.40 vs \$0.62 in `control`) and lower observed median peak context (28.2K / 28.1K vs 44.4K in `control`).
+- Multi-trial runs under the tightened snapshot-bound verifier are needed before drawing causal conclusions about cost or pass-rate differences.

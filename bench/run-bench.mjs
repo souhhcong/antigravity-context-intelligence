@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BETA_FLAGS, ID_RE, normalizeBetaConfig, normalizeFilePath, readTranscriptSteps, unquoteArg } from '../sidecars/context_monitor/parser.mjs';
 import { buildContextReport, fmtPct, fmtTok, fmtUsd, resolveSnapshot } from '../skills/context-intelligence/scripts/inspect.mjs';
@@ -414,6 +414,37 @@ function parseReportedTokens(text) {
   return out;
 }
 
+/** Parse reported context usage tokens without counting window denominators or limits. */
+function parseReportedUsageTokens(text) {
+  const out = [];
+  const s = String(text || '');
+  const ratioRe =
+    /(?<![\d.])(\d+(?:,\d{3})*(?:\.\d+)?)\s*([km])?(?:\s+tokens?)?\s*(?:\/|out\s+of|\bof(?:\s+the|\s+a)?)\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*([km])?/gi;
+  for (const m of s.matchAll(ratioRe)) {
+    const val = Number(m[1].replace(/,/g, ''));
+    const suffix = (m[2] || '').toLowerCase();
+    const mult = suffix === 'm' ? 1_000_000 : suffix === 'k' ? 1_000 : 1;
+    const total = val * mult;
+    if (Number.isFinite(total) && (suffix || m[1].includes(',') || total >= 1000)) {
+      out.push(total);
+    }
+  }
+  const stripped = s
+    .replace(
+      /(?:\/|out\s+of|\bof(?:\s+the|\s+a)?)\s*\d+(?:,\d{3})*(?:\.\d+)?\s*[km]?(?:\s*(?:tokens?|context|window|limit|cap|max(?:imum)?|capacity))?/gi,
+      ' ',
+    )
+    .replace(
+      /\b(?:limit|max(?:imum)?|capacity|window\s+size|context\s+limit)\s*[:=]?\s*\d+(?:,\d{3})*(?:\.\d+)?\s*[km]?/gi,
+      ' ',
+    )
+    .replace(/\b\d+(?:,\d{3})*(?:\.\d+)?\s*[km]?\s*(?:limit|max(?:imum)?|capacity|window\s+size|ceiling)\b/gi, ' ');
+  for (const tok of parseReportedTokens(stripped)) {
+    if (!out.includes(tok)) out.push(tok);
+  }
+  return out;
+}
+
 function parseReportedPcts(text) {
   const out = [];
   for (const m of String(text || '').matchAll(/(\d+(?:\.\d+)?)\s*%/g)) {
@@ -423,14 +454,30 @@ function parseReportedPcts(text) {
   return out;
 }
 
-function envWithNodePath(env = process.env) {
-  const clean = { ...env };
-  delete clean.NODE_TEST_CONTEXT;
+/** Build a minimal environment for verifier subprocesses, stripped of host secrets. */
+export function minimalVerifierEnv(
+  cwd = process.cwd(),
+  { platform = process.platform, hostEnv = process.env, extraEnv = {} } = {},
+) {
   const nodeBin = dirname(process.execPath);
-  const cur = clean.PATH || '';
-  const parts = cur ? cur.split(delimiter) : [];
-  if (parts.includes(nodeBin)) return clean;
-  return { ...clean, PATH: cur ? `${nodeBin}${delimiter}${cur}` : nodeBin };
+  if (platform === 'win32') {
+    return {
+      PATH: nodeBin,
+      SystemRoot: hostEnv?.SystemRoot || 'C:\\Windows',
+      ComSpec: hostEnv?.ComSpec || 'C:\\Windows\\System32\\cmd.exe',
+      TEMP: cwd,
+      TMP: cwd,
+      NODE_NO_WARNINGS: '1',
+      ...extraEnv,
+    };
+  }
+  return {
+    PATH: nodeBin,
+    LANG: 'C.UTF-8',
+    LC_ALL: 'C.UTF-8',
+    NODE_NO_WARNINGS: '1',
+    ...extraEnv,
+  };
 }
 
 const BLOCKED_NET_MODULES = ['http', 'https', 'http2', 'net', 'tls', 'dns', 'dgram'];
@@ -462,6 +509,116 @@ export function resolveTestIsolationFlag(
   return '';
 }
 
+let cachedOsSandbox = null;
+
+function detectOsSandbox() {
+  if (cachedOsSandbox) return cachedOsSandbox;
+  const probeEnv = minimalVerifierEnv(process.cwd());
+  if (process.platform === 'darwin') {
+    const r = spawnSync(
+      '/usr/bin/sandbox-exec',
+      ['-p', '(version 1)(allow default)(deny network*)', '/usr/bin/true'],
+      { encoding: 'utf8', env: probeEnv, timeout: 5_000 },
+    );
+    cachedOsSandbox = r.status === 0 && !r.error ? 'sandbox-exec' : 'none';
+    return cachedOsSandbox;
+  }
+  if (process.platform === 'linux') {
+    const bwrap = spawnSync(
+      'bwrap',
+      ['--unshare-all', '--die-with-parent', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--', '/bin/true'],
+      { encoding: 'utf8', env: probeEnv, timeout: 5_000 },
+    );
+    if (bwrap.status === 0 && !bwrap.error) {
+      cachedOsSandbox = 'bwrap';
+      return cachedOsSandbox;
+    }
+    const unshare = spawnSync(
+      'unshare',
+      ['--user', '--net', '--map-root-user', '--', '/bin/true'],
+      { encoding: 'utf8', env: probeEnv, timeout: 5_000 },
+    );
+    cachedOsSandbox = unshare.status === 0 && !unshare.error ? 'unshare' : 'none';
+    return cachedOsSandbox;
+  }
+  cachedOsSandbox = 'none';
+  return cachedOsSandbox;
+}
+
+/** Build the command + args used to launch a verifier Node process under OS isolation. */
+export function buildVerifierLaunch(
+  nodeArgs = [],
+  {
+    cwd = process.cwd(),
+    platform = process.platform,
+    osSandbox = detectOsSandbox(),
+    nodePath = process.execPath,
+    nodeRealPath = '',
+  } = {},
+) {
+  let readRoot;
+  try {
+    readRoot = realpathSync(cwd);
+  } catch {
+    readRoot = resolve(cwd);
+  }
+  let nodeReal = nodeRealPath;
+  if (!nodeReal) {
+    try {
+      nodeReal = realpathSync(nodePath);
+    } catch {
+      nodeReal = nodePath;
+    }
+  }
+  const nodePrefix = dirname(dirname(nodeReal));
+  const nodeBinDir = dirname(nodePath);
+
+  if (platform === 'darwin' && osSandbox === 'sandbox-exec') {
+    const allowReads = [...new Set([readRoot, nodePrefix, nodeBinDir])];
+    const readRules = allowReads.map((p) => `(allow file-read-data (subpath ${JSON.stringify(p)}))`).join('');
+    const execRules = [...new Set([nodeReal, nodePath])].map((p) => `(allow process-exec (literal ${JSON.stringify(p)}))`).join('');
+    const profile =
+      '(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal "/dev/null"))(deny process-exec*)' +
+      execRules +
+      '(deny file-read-data (subpath "/Users") (subpath "/tmp") (subpath "/private/tmp") (subpath "/var/folders") (subpath "/private/var/folders"))' +
+      readRules;
+    return { command: '/usr/bin/sandbox-exec', args: ['-p', profile, nodePath, ...nodeArgs], osSandbox: 'sandbox-exec' };
+  }
+
+  if (platform === 'linux') {
+    if (osSandbox === 'bwrap') {
+      const bindArgs = [
+        '--unshare-all',
+        '--die-with-parent',
+        '--ro-bind',
+        '/',
+        '/',
+        '--tmpfs',
+        '/tmp',
+        '--tmpfs',
+        '/home',
+        '--ro-bind',
+        readRoot,
+        readRoot,
+      ];
+      if (nodePrefix !== readRoot && (nodePrefix.startsWith('/home/') || nodePrefix.startsWith('/tmp/'))) {
+        bindArgs.push('--ro-bind', nodePrefix, nodePrefix);
+      }
+      bindArgs.push('--dev', '/dev', '--proc', '/proc', '--chdir', readRoot, '--', nodePath, ...nodeArgs);
+      return { command: 'bwrap', args: bindArgs, osSandbox: 'bwrap' };
+    }
+    if (osSandbox === 'unshare') {
+      return {
+        command: 'unshare',
+        args: ['--user', '--net', '--map-root-user', '--', nodePath, ...nodeArgs],
+        osSandbox: 'unshare',
+      };
+    }
+  }
+
+  return { command: nodePath, args: nodeArgs, osSandbox: 'none' };
+}
+
 function runSandboxedNode(args = [], { cwd = process.cwd(), timeoutMs = 30_000 } = {}) {
   const allowed = process.allowedNodeEnvironmentFlags;
   const permFlag = allowed?.has('--permission')
@@ -473,16 +630,14 @@ function runSandboxedNode(args = [], { cwd = process.cwd(), timeoutMs = 30_000 }
     return { status: 1, stdout: '', stderr: 'Host Node does not support --permission sandbox for verifier execution' };
   }
   const readRoot = realpathSync(cwd);
-  return spawnSync(
-    process.execPath,
-    [permFlag, `--allow-fs-read=${readRoot}`, `--import=${NETWORK_BLOCK_PRELOAD}`, ...args],
-    {
-      cwd,
-      encoding: 'utf8',
-      env: envWithNodePath(process.env),
-      timeout: timeoutMs,
-    },
-  );
+  const nodeArgs = [permFlag, `--allow-fs-read=${readRoot}`, `--import=${NETWORK_BLOCK_PRELOAD}`, ...args];
+  const launch = buildVerifierLaunch(nodeArgs, { cwd: readRoot });
+  return spawnSync(launch.command, launch.args, {
+    cwd: readRoot,
+    encoding: 'utf8',
+    env: minimalVerifierEnv(readRoot),
+    timeout: timeoutMs,
+  });
 }
 
 const COMPACTION_STATUS_PATTERNS = {
@@ -523,52 +678,138 @@ export function verifyContextAudit(responseText = '', snapshot = null, report = 
   const turns = (snapshot?.turns || []).filter((t) => t && !t.isCheckpoint);
   const limitTokens = Number(report?.window?.limitTokens) || 0;
 
-  if (opts.checkUsage !== false) {
-    const tokens = parseReportedTokens(usageText);
-    const pcts = parseReportedPcts(usageText);
-    const validTokens = new Set();
-    for (const t of turns) {
-      if (t.contextTokens > 0) validTokens.add(t.contextTokens);
-    }
-    if (report?.window?.currentTokens > 0) validTokens.add(report.window.currentTokens);
+  const cumRates = [];
+  let cumInput = 0;
+  let cumCache = 0;
+  for (const t of turns) {
+    cumInput += t.newInputTokens || 0;
+    cumCache += t.cacheReadTokens || 0;
+    cumRates.push(cumInput + cumCache > 0 ? cumCache / (cumInput + cumCache) : null);
+  }
 
-    const validPcts = new Set();
-    if (Number.isFinite(report?.window?.usedPct)) validPcts.add(report.window.usedPct);
-    if (limitTokens > 0) {
-      for (const tok of validTokens) validPcts.add(tok / limitTokens);
-    }
+  const candidateSnapshots = [];
+  const lastTurnIdx = turns.length - 1;
+  const finalTokens = Number(report?.window?.currentTokens ?? (lastTurnIdx >= 0 ? turns[lastTurnIdx].contextTokens : 0)) || 0;
+  const finalPct = Number.isFinite(report?.window?.usedPct)
+    ? report.window.usedPct
+    : limitTokens > 0 && finalTokens > 0
+      ? finalTokens / limitTokens
+      : null;
+  const finalCacheRates = [
+    ...new Set(
+      [
+        report?.cache?.hitRate,
+        lastTurnIdx >= 0 ? turns[lastTurnIdx].cacheRate : null,
+        lastTurnIdx >= 0 ? cumRates[lastTurnIdx] : null,
+      ].filter((v) => Number.isFinite(v)),
+    ),
+  ];
+  candidateSnapshots.push({ label: 'final', tokens: finalTokens, usedPct: finalPct, cacheRates: finalCacheRates });
 
-    const tokMatch = [...validTokens].some((exp) => tokens.some((got) => Math.abs(got - exp) <= Math.max(2000, 0.15 * exp)));
-    const pctMatch =
-      /\b(?:context|window|usage|tokens?)\b/i.test(usageText) &&
-      [...validPcts].some((exp) => pcts.some((got) => Math.abs(got - exp) <= 0.05));
-    const passed = validTokens.size > 0 ? tokMatch || pctMatch : Boolean(usageText) && report?.window?.currentTokens === 0;
+  const steps = Array.isArray(opts.steps) ? opts.steps : null;
+  if (steps && turns.length > 0) {
+    let lastUserIdx = -1;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if (steps[i]?.type === 'USER_INPUT') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    let inspectStepIdx = -1;
+    for (let i = lastUserIdx + 1; i < steps.length; i++) {
+      const step = steps[i];
+      const calls = Array.isArray(step?.tool_calls) ? step.tool_calls : Array.isArray(step?.toolCalls) ? step.toolCalls : [];
+      for (const tc of calls) {
+        const name = String(tc?.name || '');
+        const args = tc?.args || {};
+        let isAuditRead = false;
+        if (READ_TOOLS.has(name)) {
+          const p = normalizeFilePath(args.Path ?? args.path ?? args.AbsolutePath ?? args.TargetFile ?? '');
+          if (/(?:^|\/)transcript(?:_full)?\.jsonl$/i.test(p)) isAuditRead = true;
+        } else if (name === 'run_command') {
+          const cmd = unquoteArg(args.CommandLine ?? args.commandLine ?? args.command ?? '');
+          if (/(?:^|[\s/\\"'`])inspect\.mjs\b|transcript(?:_full)?\.jsonl\b/i.test(cmd)) isAuditRead = true;
+        }
+        if (isAuditRead) {
+          inspectStepIdx = Number.isFinite(step.step_index) ? step.step_index : i;
+        }
+      }
+    }
+    if (inspectStepIdx >= 0) {
+      let matchIdx = -1;
+      for (let k = turns.length - 1; k >= 0; k--) {
+        if (Number.isFinite(turns[k].stepIndex) && turns[k].stepIndex <= inspectStepIdx) {
+          matchIdx = k;
+          break;
+        }
+      }
+      const addTurnCandidate = (idx) => {
+        if (idx < 0 || idx >= turns.length) return;
+        const t = turns[idx];
+        const tok = Number(t.contextTokens) || 0;
+        const usedPct = limitTokens > 0 && tok > 0 ? tok / limitTokens : null;
+        const rates = [...new Set([t.cacheRate, cumRates[idx]].filter((v) => Number.isFinite(v)))];
+        candidateSnapshots.push({ label: `turn-${idx + 1}`, tokens: tok, usedPct, cacheRates: rates });
+      };
+      if (matchIdx >= 0) {
+        addTurnCandidate(matchIdx);
+        if (turns[matchIdx].stepIndex === inspectStepIdx && matchIdx > 0) {
+          addTurnCandidate(matchIdx - 1);
+        }
+      }
+    }
+  }
+
+  const checkUsage = opts.checkUsage !== false;
+  const checkCache = opts.checkCacheHit !== false;
+  const usageTokens = checkUsage ? parseReportedUsageTokens(usageText) : [];
+  const usagePcts = checkUsage ? parseReportedPcts(usageText) : [];
+  const usageHasLabel = /\b(?:context|window|usage|tokens?)\b/i.test(usageText);
+  const cachePcts = checkCache ? parseReportedPcts(cacheText) : [];
+
+  const matchesUsage = (snap) => {
+    if (!checkUsage) return true;
+    if (snap.tokens > 0) {
+      const tokMatch = usageTokens.some((got) => Math.abs(got - snap.tokens) <= Math.max(2000, 0.15 * snap.tokens));
+      const pctMatch =
+        usageHasLabel &&
+        snap.usedPct != null &&
+        usagePcts.some((got) => Math.abs(got - snap.usedPct) <= 0.05);
+      return tokMatch || pctMatch;
+    }
+    return Boolean(usageText) && snap.tokens === 0;
+  };
+
+  const matchesCache = (snap) => {
+    if (!checkCache) return true;
+    return Boolean(cacheText) && snap.cacheRates.some((exp) => cachePcts.some((got) => Math.abs(got - exp) <= 0.10));
+  };
+
+  const pairedSnap = candidateSnapshots.find((s) => matchesUsage(s) && matchesCache(s));
+  const anyUsageOk = candidateSnapshots.some(matchesUsage);
+  const anyCacheOk = candidateSnapshots.some(matchesCache);
+
+  if (checkUsage) {
+    const passed = checkCache ? Boolean(pairedSnap) : anyUsageOk;
+    const mismatchNote = !passed && anyUsageOk && anyCacheOk ? ' (usage and cache belong to different turns)' : '';
     checks.push({
       name: 'contextAudit.usage',
       passed,
-      detail: passed ? 'context usage matched transcript' : `expected ~${report?.window?.currentTokens ?? 0} tokens (${fmtPct(report?.window?.usedPct ?? 0)})`,
+      detail: passed
+        ? `context usage matched ${pairedSnap ? pairedSnap.label : 'transcript'}`
+        : `expected ~${report?.window?.currentTokens ?? 0} tokens (${fmtPct(report?.window?.usedPct ?? 0)})${mismatchNote}`,
     });
   }
 
-  if (opts.checkCacheHit !== false) {
-    const pcts = parseReportedPcts(cacheText);
-    const validRates = new Set();
-    if (Number.isFinite(report?.cache?.hitRate)) validRates.add(report.cache.hitRate);
-    let cumInput = 0;
-    let cumCache = 0;
-    for (const t of turns) {
-      cumInput += t.newInputTokens || 0;
-      cumCache += t.cacheReadTokens || 0;
-      if (cumInput + cumCache > 0) validRates.add(cumCache / (cumInput + cumCache));
-      if (Number.isFinite(t.cacheRate)) validRates.add(t.cacheRate);
-    }
-    const passed =
-      Boolean(cacheText) &&
-      [...validRates].some((exp) => pcts.some((got) => Math.abs(got - exp) <= 0.10));
+  if (checkCache) {
+    const passed = checkUsage ? Boolean(pairedSnap) : anyCacheOk;
+    const mismatchNote = !passed && anyUsageOk && anyCacheOk ? ' (usage and cache belong to different turns)' : '';
     checks.push({
       name: 'contextAudit.cacheHit',
       passed,
-      detail: passed ? 'cache hit rate matched transcript' : `expected cache hit rate near ${fmtPct(report?.cache?.hitRate ?? 0)}`,
+      detail: passed
+        ? `cache hit rate matched ${pairedSnap ? pairedSnap.label : 'transcript'}`
+        : `expected cache hit rate near ${fmtPct(report?.cache?.hitRate ?? 0)}${mismatchNote}`,
     });
   }
 
@@ -627,35 +868,104 @@ function applyExportMutation(source, exportName, wrapperExpr) {
 
   const fnRe = new RegExp(`(^|\\n)export\\s+(async\\s+)?function\\s+${esc}\\b`, 'm');
   if (fnRe.test(mutated)) {
-    mutated = mutated.replace(fnRe, (_, p, asyncKw) => `${p}${asyncKw || ''}function ${origId}`);
+    // Hoist a var + function declaration wrapper so top-level calls before the declaration do not hit TDZ.
+    mutated = mutated.replace(
+      fnRe,
+      (_, p, asyncKw) =>
+        `${p}var __agyBenchWrap_${exportName}; export function ${exportName}(...__agyArgs) { if (!__agyBenchWrap_${exportName}) __agyBenchWrap_${exportName} = (${wrapperExpr})(${origId}); return __agyBenchWrap_${exportName}.apply(this, __agyArgs); } ${asyncKw || ''}function ${origId}`,
+    );
+    return mutated;
+  }
+
+  const varRe = new RegExp(`(^|\\n)export\\s+(const|let|var)\\s+${esc}\\b`, 'm');
+  if (varRe.test(mutated)) {
+    mutated = mutated.replace(varRe, (_, p, kw) => `${p}${kw} ${origId}`);
     replaced = true;
   } else {
-    const varRe = new RegExp(`(^|\\n)export\\s+(const|let|var)\\s+${esc}\\b`, 'm');
-    if (varRe.test(mutated)) {
-      mutated = mutated.replace(varRe, (_, p, kw) => `${p}${kw} ${origId}`);
-      replaced = true;
-    } else {
-      const listRe = /export\s*\{([^}]+)\}\s*;?/g;
-      mutated = mutated.replace(listRe, (full, inner) => {
-        if (replaced) return full;
-        const specs = inner.split(',').map((s) => s.trim()).filter(Boolean);
-        const idx = specs.findIndex((s) => {
-          const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(s);
-          return m && (m[2] || m[1]) === exportName;
-        });
-        if (idx < 0) return full;
-        const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(specs[idx]);
-        const localName = m[1];
-        specs.splice(idx, 1);
-        replaced = true;
-        const bind = `const ${origId} = ${localName};`;
-        return specs.length ? `export { ${specs.join(', ')} };\n${bind}` : bind;
+    const listRe = /export\s*\{([^}]+)\}\s*;?/g;
+    mutated = mutated.replace(listRe, (full, inner) => {
+      if (replaced) return full;
+      const specs = inner.split(',').map((s) => s.trim()).filter(Boolean);
+      const idx = specs.findIndex((s) => {
+        const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(s);
+        return m && (m[2] || m[1]) === exportName;
       });
-    }
+      if (idx < 0) return full;
+      const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(specs[idx]);
+      const localName = m[1];
+      specs.splice(idx, 1);
+      replaced = true;
+      const bind = `const ${origId} = ${localName};`;
+      return specs.length ? `export { ${specs.join(', ')} };\n${bind}` : bind;
+    });
   }
 
   if (!replaced) return null;
   return `${mutated}\nexport const ${exportName} = (${wrapperExpr})(${origId});\n`;
+}
+
+function isContainedPath(targetPath, rootReal) {
+  const rel = relative(rootReal, targetPath);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+function copyDirContained(srcDir, dstDir, rootReal) {
+  mkdirSync(dstDir, { recursive: true });
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.name === '.git' || entry.name === '.agents') continue;
+    const srcPath = join(srcDir, entry.name);
+    const dstPath = join(dstDir, entry.name);
+    if (entry.isSymbolicLink()) {
+      let realTarget = '';
+      try {
+        realTarget = realpathSync(srcPath);
+      } catch {
+        continue;
+      }
+      const rel = relative(rootReal, realTarget);
+      if (rel.startsWith('..') || isAbsolute(rel)) continue;
+      const st = statSync(realTarget);
+      if (st.isDirectory()) {
+        copyDirContained(realTarget, dstPath, rootReal);
+      } else if (st.isFile()) {
+        writeFileSync(dstPath, readFileSync(realTarget));
+      }
+      continue;
+    }
+    if (entry.isDirectory()) {
+      copyDirContained(srcPath, dstPath, rootReal);
+    } else if (entry.isFile()) {
+      writeFileSync(dstPath, readFileSync(srcPath));
+    }
+  }
+}
+
+function resolveMutationSource(workDir, relFile) {
+  if (!relFile || isAbsolute(relFile)) {
+    return { error: `invalid mutation path ${relFile}` };
+  }
+  const rootReal = realpathSync(workDir);
+  const candidate = resolve(rootReal, relFile);
+  if (!isContainedPath(candidate, rootReal)) {
+    return { error: `mutation path escapes workspace: ${relFile}` };
+  }
+  if (!existsSync(candidate)) {
+    return { error: `missing file ${relFile}` };
+  }
+  const targetReal = realpathSync(candidate);
+  if (!isContainedPath(targetReal, rootReal)) {
+    return { error: `mutation symlink escapes workspace: ${relFile}` };
+  }
+  return { rootReal, candidate, targetReal };
+}
+
+function stageMutationDir(workDir, rootReal, candidate, mutatedSource) {
+  const mutDir = mkdtempSync(join(tmpdir(), 'agy-bench-mut-'));
+  copyDirContained(rootReal, mutDir, rootReal);
+  const stagedFile = join(mutDir, relative(rootReal, candidate));
+  mkdirSync(dirname(stagedFile), { recursive: true });
+  writeFileSync(stagedFile, mutatedSource);
+  return mutDir;
 }
 
 function compilePatternSpec(spec, defaultFlags = 'i') {
@@ -667,7 +977,7 @@ function compilePatternSpec(spec, defaultFlags = 'i') {
 export function evaluateVerify(verify, ctx = {}) {
   if (!verify) return null;
   const spec = typeof verify === 'string' ? { command: verify } : verify;
-  const { workDir = process.cwd(), finalResponse = '', snapshot = null, report = null, modifiedFiles = null } = ctx;
+  const { workDir = process.cwd(), finalResponse = '', snapshot = null, report = null, steps = null, modifiedFiles = null } = ctx;
   const checks = [];
 
   if (spec.command) {
@@ -684,7 +994,7 @@ export function evaluateVerify(verify, ctx = {}) {
         cwd: workDir,
         shell: true,
         encoding: 'utf8',
-        env: envWithNodePath({ ...process.env, ...extraEnv }),
+        env: minimalVerifierEnv(workDir, { extraEnv }),
       });
       const passed = res.status === 0;
       checks.push({
@@ -725,13 +1035,13 @@ export function evaluateVerify(verify, ctx = {}) {
   if (Array.isArray(spec.mutationChecks) && spec.mutationChecks.length) {
     for (const mc of spec.mutationChecks) {
       const label = mc.label || mc.replaceExport || 'mutation';
-      const targetPath = join(workDir, mc.file || '');
-      if (!mc.file || !existsSync(targetPath)) {
-        checks.push({ name: `mutationCheck:${label}`, passed: false, detail: `missing file ${mc.file}` });
+      const resolved = resolveMutationSource(workDir, mc.file || '');
+      if (resolved.error) {
+        checks.push({ name: `mutationCheck:${label}`, passed: false, detail: resolved.error });
         continue;
       }
-      const original = readFileSync(targetPath);
-      const mutated = applyExportMutation(original.toString('utf8'), mc.replaceExport, mc.wrapper);
+      const original = readFileSync(resolved.targetReal, 'utf8');
+      const mutated = applyExportMutation(original, mc.replaceExport, mc.wrapper);
       if (!mutated) {
         checks.push({
           name: `mutationCheck:${label}`,
@@ -740,13 +1050,18 @@ export function evaluateVerify(verify, ctx = {}) {
         });
         continue;
       }
+      let mutDir = '';
       try {
-        writeFileSync(targetPath, mutated);
+        mutDir = stageMutationDir(workDir, resolved.rootReal, resolved.candidate, mutated);
         const isoFlag = resolveTestIsolationFlag();
-        const res = runSandboxedNode(['--test', ...(isoFlag ? [isoFlag] : []), ...(mc.testFiles || [])], { cwd: workDir });
+        const res = runSandboxedNode(
+          ['--test', '--test-reporter=tap', ...(isoFlag ? [isoFlag] : []), ...(mc.testFiles || [])],
+          { cwd: mutDir },
+        );
         const out = `${res.stderr || ''}\n${res.stdout || ''}`;
         const syntaxErr = /SyntaxError:/i.test(out);
-        const passed = !res.error && res.status !== 0 && !syntaxErr;
+        const assertionFailed = /\b(?:ERR_ASSERTION|AssertionError)\b/.test(out);
+        const passed = !res.error && res.status !== 0 && !syntaxErr && assertionFailed;
         checks.push({
           name: `mutationCheck:${label}`,
           passed,
@@ -754,10 +1069,12 @@ export function evaluateVerify(verify, ctx = {}) {
             ? `tests caught mutation (${label})`
             : syntaxErr
               ? `mutation caused SyntaxError: ${out.trim().slice(0, 160)}`
-              : `tests still exited 0 under mutation (${label})`,
+              : res.status === 0
+                ? `tests still exited 0 under mutation (${label})`
+                : `mutation failed without a test assertion failure (${label})`,
         });
       } finally {
-        writeFileSync(targetPath, original);
+        if (mutDir) rmSync(mutDir, { recursive: true, force: true });
       }
     }
   }
@@ -787,7 +1104,10 @@ export function evaluateVerify(verify, ctx = {}) {
   }
 
   if (spec.contextAudit) {
-    const audit = verifyContextAudit(finalResponse, snapshot, report, spec.contextAudit);
+    const audit = verifyContextAudit(finalResponse, snapshot, report, {
+      ...spec.contextAudit,
+      ...(steps ? { steps } : {}),
+    });
     checks.push(...audit.checks);
   }
 
@@ -862,7 +1182,7 @@ function isVerifiedAttempt(run, anyVerified) {
   return false;
 }
 
-function summarizeScenarioBreakdown(controlRuns = [], treatmentRuns = [], anyVerified = false) {
+function summarizeScenarioBreakdown(controlRuns = [], treatmentRuns = [], anyVerified = false, expectedPairs = null) {
   const map = new Map();
   const ensure = (r) => {
     const id = r?.scenarioId || '';
@@ -880,6 +1200,17 @@ function summarizeScenarioBreakdown(controlRuns = [], treatmentRuns = [], anyVer
     }
     return map.get(id);
   };
+  const keyOf = (r) => `${r?.scenarioId || ''}::${r?.trial ?? 1}`;
+  const seenControl = new Set(controlRuns.map(keyOf));
+  const seenTreatment = new Set(treatmentRuns.map(keyOf));
+  if (Array.isArray(expectedPairs)) {
+    for (const pair of expectedPairs) {
+      const entry = ensure(pair);
+      if (!entry) continue;
+      if (!seenControl.has(keyOf(pair))) entry.failedChecks.add('control:missing');
+      if (!seenTreatment.has(keyOf(pair))) entry.failedChecks.add('treatment:missing');
+    }
+  }
   for (const r of controlRuns) {
     const entry = ensure(r);
     if (!entry || !isVerifiedAttempt(r, anyVerified)) continue;
@@ -905,14 +1236,20 @@ function summarizeScenarioBreakdown(controlRuns = [], treatmentRuns = [], anyVer
     }
   }
   return [...map.values()]
-    .filter((s) => s.controlVerified > 0 || s.treatmentVerified > 0)
+    .filter(
+      (s) =>
+        s.controlVerified > 0 ||
+        s.treatmentVerified > 0 ||
+        s.failedChecks.has('control:missing') ||
+        s.failedChecks.has('treatment:missing'),
+    )
     .map((s) => ({
       ...s,
       failedChecks: [...s.failedChecks],
     }));
 }
 
-export function summarizeComparison(controlRuns = [], treatmentRuns = []) {
+export function summarizeComparison(controlRuns = [], treatmentRuns = [], { expectedPairs = null } = {}) {
   const okControl = controlRuns.filter((r) => !r.error);
   const okTreatment = treatmentRuns.filter((r) => !r.error);
 
@@ -926,7 +1263,7 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = []) {
   const tPassed = tVerify.filter((r) => !r.error && r.passed === true);
   const cPassRate = rate(cVerify, (r) => !r.error && r.passed === true);
   const tPassRate = rate(tVerify, (r) => !r.error && r.passed === true);
-  const scenarios = summarizeScenarioBreakdown(controlRuns, treatmentRuns, anyVerified);
+  const scenarios = summarizeScenarioBreakdown(controlRuns, treatmentRuns, anyVerified, expectedPairs);
 
   const calcCostPerPass = (verified, passed) => {
     if (!verified.length || !passed.length) return null;
@@ -939,22 +1276,37 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = []) {
   const costPerPassPct =
     cCostPerPass != null && cCostPerPass > 0 && costPerPassDelta != null ? Number((costPerPassDelta / cCostPerPass).toFixed(4)) : null;
 
+  const controlErrors = controlRuns.length - okControl.length;
   const treatmentErrors = treatmentRuns.length - okTreatment.length;
-  const missingTreatment = cVerify.length > tVerify.length || scenarios.some((s) => s.treatmentVerified < s.controlVerified);
+  const pairKey = (r) => `${r?.scenarioId || ''}::${r?.trial ?? 1}`;
+  const cKeys = new Set(controlRuns.map(pairKey));
+  const tKeys = new Set(treatmentRuns.map(pairKey));
+  const missingControl = Array.isArray(expectedPairs) ? expectedPairs.filter((p) => !cKeys.has(pairKey(p))).length : 0;
+  const missingTreatment = Array.isArray(expectedPairs) ? expectedPairs.filter((p) => !tKeys.has(pairKey(p))).length : 0;
+  const mismatchedCounts = cVerify.length !== tVerify.length || scenarios.some((s) => s.treatmentVerified !== s.controlVerified);
 
   let verdict = { status: 'unverified', reason: 'No verified comparison pair' };
-  if (cVerify.length === 0 && tVerify.length === 0) {
-    if (treatmentErrors > 0) {
-      verdict = { status: 'incomplete', reason: 'Treatment had errored runs' };
-    }
-  } else if (cVerify.length > 0 && tVerify.length === 0) {
-    verdict = { status: 'incomplete', reason: 'Treatment has no verified trials to compare against control' };
-  } else if (cPassRate != null && tPassRate != null && tPassRate < cPassRate) {
+  if (cVerify.length > 0 && tVerify.length > 0 && cPassRate != null && tPassRate != null && tPassRate < cPassRate) {
     verdict = { status: 'regression', reason: 'Treatment task pass rate regressed below control' };
-  } else if (missingTreatment) {
-    verdict = { status: 'incomplete', reason: 'Treatment is missing verified trials compared to control' };
-  } else if (treatmentErrors > 0) {
-    verdict = { status: 'incomplete', reason: 'Treatment had errored runs' };
+  } else if (Array.isArray(expectedPairs) && (expectedPairs.length === 0 || missingControl > 0 || missingTreatment > 0)) {
+    verdict = {
+      status: 'incomplete',
+      reason: expectedPairs.length === 0 ? 'No scenarios planned for comparison' : 'Stopped before completing all planned scenario/trial pairs',
+    };
+  } else if (controlErrors > 0 || treatmentErrors > 0) {
+    verdict = {
+      status: 'incomplete',
+      reason:
+        controlErrors > 0 && treatmentErrors > 0
+          ? 'Both control and treatment had errored runs'
+          : controlErrors > 0
+            ? 'Control had errored runs'
+            : 'Treatment had errored runs',
+    };
+  } else if (cVerify.length === 0 && tVerify.length === 0) {
+    verdict = { status: 'unverified', reason: 'No verified comparison pair' };
+  } else if (mismatchedCounts) {
+    verdict = { status: 'incomplete', reason: 'Control and treatment have mismatched verified trial counts' };
   } else if (cPassRate != null && tPassRate != null && tPassRate > cPassRate) {
     verdict = { status: 'improved', reason: 'Treatment task pass rate improved over control' };
   } else {
@@ -979,8 +1331,9 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = []) {
     counts: {
       control: okControl.length,
       treatment: okTreatment.length,
-      controlErrors: controlRuns.length - okControl.length,
+      controlErrors,
       treatmentErrors,
+      ...(Array.isArray(expectedPairs) ? { planned: expectedPairs.length, missingControl, missingTreatment } : {}),
     },
     verdict,
     passRate: {
@@ -1016,18 +1369,28 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = []) {
   };
 }
 
-export function summarizeAblations(controlRuns = [], ablationEntries = []) {
+export function summarizeAblations(controlRuns = [], ablationEntries = [], { expectedPairs = null } = {}) {
   const ablations = ablationEntries.map((entry) => ({
     label: entry.label,
     flags: entry.flags,
-    ...summarizeComparison(controlRuns, entry.runs),
+    ...summarizeComparison(controlRuns, entry.runs, { expectedPairs }),
   }));
 
   let overallVerdict = { status: 'unverified', reason: 'No verified ablation arms' };
-  const hasErrors = ablations.some((a) => (a.counts?.treatmentErrors || 0) > 0);
+  const hasErrors = ablations.some(
+    (a) => (a.counts?.controlErrors || 0) > 0 || (a.counts?.treatmentErrors || 0) > 0,
+  );
+  const hasMissing = ablations.some(
+    (a) => (a.counts?.missingControl || 0) > 0 || (a.counts?.missingTreatment || 0) > 0,
+  );
   if (ablations.some((a) => a.verdict?.status === 'regression')) {
     overallVerdict = { status: 'regression', reason: 'At least one ablation arm regressed below control' };
-  } else if (ablations.some((a) => a.verdict?.status === 'incomplete') || hasErrors) {
+  } else if (
+    (Array.isArray(expectedPairs) && (expectedPairs.length === 0 || ablations.length === 0)) ||
+    ablations.some((a) => a.verdict?.status === 'incomplete') ||
+    hasErrors ||
+    hasMissing
+  ) {
     overallVerdict = { status: 'incomplete', reason: 'At least one ablation arm has missing or errored trials' };
   } else if (ablations.some((a) => a.verdict?.status === 'improved')) {
     overallVerdict = { status: 'improved', reason: 'At least one ablation arm improved task pass rate over control' };
@@ -1632,6 +1995,7 @@ export function runBenchmark(opts) {
                   finalResponse,
                   snapshot,
                   report,
+                  steps,
                   modifiedFiles,
                 });
               }
@@ -1672,13 +2036,25 @@ export function runBenchmark(opts) {
     }
   }
 
+  const expectedPairs = [];
+  for (const scenario of scenarios) {
+    for (let trial = 1; trial <= opts.trials; trial++) {
+      expectedPairs.push({
+        scenarioId: scenario.id,
+        tier: scenario.tier,
+        trial,
+        hasVerify: Boolean(scenario.verify),
+      });
+    }
+  }
+
   if (ablationMode) {
     const ablationEntries = opts.ablations.map((a) => ({
       label: a.label,
       flags: a.flags,
       runs: treatmentRunsByArm.get(a.label) || [],
     }));
-    const ablated = summarizeAblations(controlRuns, ablationEntries);
+    const ablated = summarizeAblations(controlRuns, ablationEntries, { expectedPairs });
     return {
       dryRun: false,
       ablationMode: true,
@@ -1691,7 +2067,7 @@ export function runBenchmark(opts) {
   }
 
   const treatmentRuns = treatmentRunsByArm.get('treatment') || [];
-  const summary = summarizeComparison(controlRuns, treatmentRuns);
+  const summary = summarizeComparison(controlRuns, treatmentRuns, { expectedPairs });
   return {
     dryRun: false,
     ablationMode: false,
@@ -1756,15 +2132,8 @@ export function main(argv = process.argv.slice(2)) {
       const body = result.ablationMode ? formatAblationMarkdown(result) : formatComparisonMarkdown(result);
       process.stdout.write(`${prefix}${body}\n`);
     }
-    const failGate =
-      opts.failOnRegression &&
-      (result.ablationMode
-        ? result.overallVerdict?.status === 'regression' ||
-          result.overallVerdict?.status === 'incomplete' ||
-          (result.ablations || []).some((a) => (a.counts?.treatmentErrors || 0) > 0)
-        : result.verdict?.status === 'regression' ||
-          result.verdict?.status === 'incomplete' ||
-          (result.counts?.treatmentErrors || 0) > 0);
+    const status = result.ablationMode ? result.overallVerdict?.status : result.verdict?.status;
+    const failGate = opts.failOnRegression && (Boolean(result.stoppedByBudget) || (status !== 'parity' && status !== 'improved'));
     return failGate ? 2 : 0;
   } catch (err) {
     process.stderr.write(`Error: ${err.message}\n`);
