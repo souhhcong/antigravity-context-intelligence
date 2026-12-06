@@ -6,7 +6,7 @@ import { basename, dirname, join } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 17;
+const PARSER_VERSION = 18;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -3055,16 +3055,13 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       }
     } else {
       const sameModel = !prevModel || (step.model || rawModel) === prevModel;
-      // A drop on a hand-off to another model only means compaction if that
-      // model's own context shrank; otherwise it is just a smaller context.
-      const prevOwnCtx = lastCtxByModel.get(normalizeModelKey(step.model || rawModel));
-      // On the same model a compaction rewrites the conversation: the context
-      // shrinks a lot, or it shrinks and the cached prefix is lost with it. A
-      // small drop served mostly from cache is the same conversation.
-      compacted = sameModel
-        ? ctx < prevCtx * COMPACTION_SHRINK || cacheRead < ctx * 0.5
-        : prevOwnCtx != null && ctx < prevOwnCtx * COMPACTION_SHRINK;
-      if (compacted) compactBefore = sameModel || prevOwnCtx == null ? prevCtx : prevOwnCtx;
+      // Without a checkpoint only a large shrink of the model's own context
+      // means compaction. A small drop is the same conversation (a cold cache
+      // on it is an ordinary cache miss, attributed below), and a drop on a
+      // hand-off to another model is just that model's smaller context.
+      const before = sameModel ? prevCtx : lastCtxByModel.get(normalizeModelKey(step.model || rawModel));
+      compacted = before != null && ctx < before * COMPACTION_SHRINK;
+      if (compacted) compactBefore = before;
       buckets.systemPrompt = Math.min(buckets.systemPrompt, ctx);
       const rem = Math.max(0, ctx - buckets.systemPrompt);
       const priorNonSys = SCALABLE_KEYS.reduce((acc, k) => acc + buckets[k], 0);

@@ -1419,10 +1419,26 @@ test('a small same-model drop served from cache is not a compaction and keeps th
   assert.equal(big.growth.turnsSinceCompact, 2);
   assert.deepEqual(big.growth.models[0], { modelName: 'Gemini 4 Hydrogen', contextTokens: 30_000, perTurn: 5_000, sampleTurns: 1 });
 
-  // A small drop that also loses the cached prefix means the conversation was rewritten.
-  const rewritten = parseTranscript([user, step(1, 100_000, 0), step(2, 10_000, 100_000), step(3, 90_000, 5_000)].join('\n'));
-  assert.equal(rewritten.turns[2].compacted, true);
-  assert.equal(rewritten.growth.turnsSinceCompact, 1);
+});
+
+test('a small dip after the cache expires is a cache miss, not a compaction', () => {
+  const user = JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi', created_at: '2026-12-06T10:00:00Z' });
+  const at = (min) => new Date(Date.parse('2026-12-06T10:00:10Z') + min * 60_000).toISOString();
+  const step = (i, min, input, cached) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(min), model: 'gemini-4-hydrogen-high', input_tokens: input, cache_read_tokens: cached, output_tokens: 50 });
+  // 70K..130K a minute apart, then after a ten-minute idle gap 128K with nothing cached.
+  const lines = [user, step(1, 0, 70_000, 0)];
+  for (let k = 1; k < 7; k++) lines.push(step(k + 1, k, 10_000, 60_000 + k * 10_000));
+  lines.push(step(8, 16, 128_000, 0));
+  const res = parseTranscript(lines.join('\n'));
+  const dip = res.turns[7];
+  assert.equal(dip.deltaTokens, -2_000);
+  assert.equal(dip.compacted, false);
+  assert.equal(dip.compaction, undefined);
+  assert.ok(['ttl_expired', 'likely_ttl_expired', 'cache_miss', 'cache_evicted'].includes(dip.cacheEvent), dip.cacheEvent);
+  assert.equal(res.compactionCount, 0);
+  assert.equal(res.growth.turnsSinceCompact, 8, 'growth history survives the dip');
+  assert.equal(res.growth.models[0].perTurn, 10_000);
 });
 
 test('parseTranscript reports growth alongside turns', () => {
