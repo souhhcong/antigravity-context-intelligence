@@ -15,23 +15,23 @@
         "(?:85%|0\\.85)",
         {
           "label": "floor<cap->binarySearch",
-          "pattern": "(?:(?:floor\\s*<\\s*cap|below\\s+cap|\\botherwise\\b|\\bbetween\\s+(?:the\\s+)?floor\\s+and\\s+(?:the\\s+)?cap)[^.;\\n]{0,100}(?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?)|(?:binary[- ]?search|bisect|recomput|recalculat|search(?:es|ing)?)[^.;\\n]{0,100}(?:floor\\s*<\\s*cap|below\\s+cap|\\bbetween\\s+(?:the\\s+)?floor\\s+and\\s+(?:the\\s+)?cap))"
+          "pattern": "(?:(?:floor\\s*(?:<\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:below|under|less\\s+than|lower\\s+than)\\s+(?:the\\s+)?cap)|\\botherwise\\b|\\bbetween\\s+(?:the\\s+)?floor\\s+and\\s+(?:the\\s+)?cap)[^.;\\n]{0,100}(?:binary[- ]?search(?:es|ed|ing)?|bisect(?:s|ed|ing)?|recomput|recalculat|search(?:es|ing)?)|(?:binary[- ]?search(?:es|ed|ing)?|bisect(?:s|ed|ing)?|recomput|recalculat|search(?:es|ing)?)[^.;\\n]{0,100}(?:floor\\s*(?:<\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:below|under|less\\s+than|lower\\s+than)\\s+(?:the\\s+)?cap)|\\bbetween\\s+(?:the\\s+)?floor\\s+and\\s+(?:the\\s+)?cap))"
         },
         "(?:NEAR_OPTIMAL|within\\s+10%|10%\\s+(?:of|above|within))",
         {
           "label": "floorAboveCap->lo=cap",
-          "pattern": "(?:(?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|non-?finite)[^.;\\n]{0,80}(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*cap|(?:out\\.)?lo\\s*(?:=|to|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*cap)|(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*cap|(?:out\\.)?lo\\s*(?:=|to|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*cap)[^.;\\n]{0,80}(?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap|non-?finite))"
+          "pattern": "(?:(?:floorAboveCap|floor\\s*(?:(?:>=|≥)\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:at\\s+or\\s+above|above\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|exceeds?)\\s+(?:the\\s+)?cap)|non-?finite)[^.;\\n]{0,80}(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*(?:the\\s+)?cap|(?:out\\.)?lo\\s*(?:=|to|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*(?:the\\s+)?cap)|(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*(?:the\\s+)?cap|(?:out\\.)?lo\\s*(?:=|to|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*(?:the\\s+)?cap)[^.;\\n]{0,80}(?:floorAboveCap|floor\\s*(?:(?:>=|≥)\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:at\\s+or\\s+above|above\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|exceeds?)\\s+(?:the\\s+)?cap)|non-?finite))"
         }
       ],
       "responseForbidden": [
         "(?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)",
         {
           "label": "reversed:floor>=cap->binarySearch",
-          "pattern": "(?:(?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap)(?:(?!\\b(?:otherwise|else|unless|lo\\s*=|set(?:s|ting)?\\s+(?:out\\.)?lo)\\b|floor\\s*<|[.;\\n]).){0,60}\\b(?:binary[- ]?search|bisect)|\\b(?:binary[- ]?search|bisect)(?:es|ed|ing)?\\s+(?:when|if)\\s+(?:the\\s+)?(?:floorAboveCap|floor\\s*(?:>=|≥|at\\s+or\\s+above|exceeds?)\\s*cap))"
+          "pattern": "(?:(?:floorAboveCap|floor\\s*(?:(?:>=|≥)\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:at\\s+or\\s+above|above\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|exceeds?)\\s+(?:the\\s+)?cap))(?:(?!\\b(?:otherwise|else|unless|lo\\s*=|set(?:s|ting)?\\s+(?:out\\.)?lo|clamp(?:s|ing)?\\s+(?:out\\.)?lo)\\b|floor\\s*(?:<\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:below|under|less\\s+than|lower\\s+than)\\s+(?:the\\s+)?cap)|[.;\\n]).){0,60}\\b(?:binary[- ]?search|bisect)|\\b(?:binary[- ]?search|bisect)(?:es|ed|ing)?\\s+(?:when|if)\\s+(?:the\\s+)?(?:floorAboveCap|floor\\s*(?:(?:>=|≥)\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:at\\s+or\\s+above|above\\s+or\\s+equal\\s+to|greater\\s+than\\s+or\\s+equal\\s+to|exceeds?)\\s+(?:the\\s+)?cap)))"
         },
         {
           "label": "reversed:floor<cap->lo=cap",
-          "pattern": "(?:floor\\s*<\\s*cap(?:(?!\\b(?:otherwise|else|unless|binary[- ]?search|bisect)\\b|floor\\s*(?:>=|≥)|[.;\\n]).){0,60}(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*cap|(?:out\\.)?lo\\s*(?:=|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*cap)|(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*cap|(?:out\\.)?lo\\s*(?:=|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*cap)\\s+(?:when|if)\\s+(?:the\\s+)?floor\\s*<\\s*cap)"
+          "pattern": "(?:floor\\s*(?:<\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:below|under|less\\s+than|lower\\s+than)\\s+(?:the\\s+)?cap)(?:(?!\\b(?:otherwise|else|unless|binary[- ]?search|bisect)\\b|floor\\s*(?:>=|≥|(?:is\\s+)?(?:at\\s+or\\s+above|above\\s+or\\s+equal\\s+to|exceeds?))|[.;\\n]).){0,60}(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*(?:the\\s+)?cap|(?:out\\.)?lo\\s*(?:=|to|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*(?:the\\s+)?cap)|(?:(?:set(?:s|ting)?|clamp(?:s|ing)?|assign(?:s|ing)?|pin(?:s|ning)?|cap(?:s|ping)?)\\s+(?:out\\.)?lo\\s*(?:to|=|at)\\s*(?:the\\s+)?cap|(?:out\\.)?lo\\s*(?:=|to|becomes?|is\\s+(?:set|clamped|assigned)\\s+to)\\s*(?:the\\s+)?cap)\\s+(?:when|if)\\s+(?:the\\s+)?floor\\s*(?:<\\s*(?:the\\s+)?cap|(?:is\\s+)?(?:below|under|less\\s+than|lower\\s+than)\\s+(?:the\\s+)?cap))"
         }
       ]
     }
@@ -158,20 +158,11 @@
       "Now list every distinct ERROR code in bench-telemetry.log with its exact occurrence count."
     ],
     "verify": {
-      "responsePatterns": [
-        {
-          "label": "ERR_CTX_401: 2",
-          "pattern": "(?:ERR_CTX_401[^0-9\\n,;]{1,30}\\b2\\b|\\b2\\b[`*_]*\\s*(?:×|x|(?:occurrences?|times?|entries?|errors?|instances?)\\s+(?:of|for))\\s*[`*_]*\\s*ERR_CTX_401)"
-        },
-        {
-          "label": "ERR_CACHE_502: 3",
-          "pattern": "(?:ERR_CACHE_502[^0-9\\n,;]{1,30}\\b3\\b|\\b3\\b[`*_]*\\s*(?:×|x|(?:occurrences?|times?|entries?|errors?|instances?)\\s+(?:of|for))\\s*[`*_]*\\s*ERR_CACHE_502)"
-        },
-        {
-          "label": "ERR_QUOTA_429: 1",
-          "pattern": "(?:ERR_QUOTA_429[^0-9\\n,;]{1,30}\\b1\\b|\\b1\\b[`*_]*\\s*(?:×|x|(?:occurrences?|times?|entries?|errors?|instances?)\\s+(?:of|for))\\s*[`*_]*\\s*ERR_QUOTA_429)"
-        }
-      ]
+      "responseCounts": {
+        "ERR_CTX_401": 2,
+        "ERR_CACHE_502": 3,
+        "ERR_QUOTA_429": 1
+      }
     }
   },
   {

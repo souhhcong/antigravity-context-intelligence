@@ -10,8 +10,10 @@ import {
   evaluateVerify,
   extractConversationId,
   extractFinalResponse,
+  extractLabeledCounts,
   formatAblationMarkdown,
   formatComparisonMarkdown,
+  hasTapAssertionFailure,
   inspectHookNudges,
   inspectSkillUsage,
   main as benchMain,
@@ -20,6 +22,7 @@ import {
   minimalVerifierEnv,
   parseAblationSpec,
   parseBenchArgs,
+  parseTapFailures,
   resolveTestIsolationFlag,
   runBenchmark,
   scoreTranscript,
@@ -351,13 +354,13 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     assert.equal(resolveTestIsolationFlag(new Set(), '22.7.0'), '');
     assert.equal(resolveTestIsolationFlag(new Set(), '20.18.0'), '');
 
-    const okTestRes = evaluateVerify({ testFiles: ['ok.test.mjs'] }, { workDir: tempDir });
+    const okTestRes = evaluateVerify({ testFiles: ['ok.test.mjs'] }, { workDir: tempDir, allowHostFallback: true });
     assert.equal(okTestRes.passed, true, JSON.stringify(okTestRes.checks));
-    assert.equal(evaluateVerify({ testFiles: ['bad.test.mjs'] }, { workDir: tempDir }).passed, false);
+    assert.equal(evaluateVerify({ testFiles: ['bad.test.mjs'] }, { workDir: tempDir, allowHostFallback: true }).passed, false);
 
-    const nodeEvalRes = evaluateVerify({ nodeEval: 'if (1 + 1 !== 2) process.exit(1);' }, { workDir: tempDir });
+    const nodeEvalRes = evaluateVerify({ nodeEval: 'if (1 + 1 !== 2) process.exit(1);' }, { workDir: tempDir, allowHostFallback: true });
     assert.equal(nodeEvalRes.passed, true, JSON.stringify(nodeEvalRes.checks));
-    assert.equal(evaluateVerify({ nodeEval: 'process.exit(1);' }, { workDir: tempDir }).passed, false);
+    assert.equal(evaluateVerify({ nodeEval: 'process.exit(1);' }, { workDir: tempDir, allowHostFallback: true }).passed, false);
 
     const patOk = evaluateVerify(
       { responsePatterns: ['MAX_TARGET_SHARE', '85%'], responseForbidden: ['secret-leak'] },
@@ -497,6 +500,36 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
       false,
     );
 
+    // Matched inspection snapshot must also govern compactionTarget (Follow-up #2)
+    const compDriftSnapshot = {
+      turns: [
+        { stepIndex: 1, isCheckpoint: false, contextTokens: 10000, newInputTokens: 10000, cacheReadTokens: 0, cacheRate: 0 },
+        { stepIndex: 3, isCheckpoint: false, contextTokens: 185000, newInputTokens: 50000, cacheReadTokens: 135000, cacheRate: 0.75 },
+      ],
+    };
+    const compDriftReport = {
+      window: { currentTokens: 185000, limitTokens: 512000, usedPct: 185000 / 512000 },
+      cache: { hitRate: 0.75 },
+      compaction: { status: 'in_band', target: 190000, band: [170000, 220000] },
+    };
+    assert.equal(
+      verifyContextAudit(
+        'Context: 10K, Cache: 0%, Compaction: below_band',
+        compDriftSnapshot,
+        compDriftReport,
+        { steps: inspectSteps },
+      ).passed,
+      true,
+    );
+    const compDriftMix = verifyContextAudit(
+      'Context: 10K, Cache: 0%, Compaction: in_band',
+      compDriftSnapshot,
+      compDriftReport,
+      { steps: inspectSteps },
+    );
+    assert.equal(compDriftMix.passed, false);
+    assert.equal(compDriftMix.checks.find((c) => c.name === 'contextAudit.compactionTarget').passed, false);
+
     // Wrong compaction status must fail even when token/target numbers are present
     const wrongStatusAudit = verifyContextAudit(
       '- Context: 120K / 512K (23%)\n- Cache hit rate: 75%\n- Compaction status: compact_ready (target 320K)',
@@ -506,7 +539,7 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     assert.equal(wrongStatusAudit.passed, false);
     assert.equal(wrongStatusAudit.checks.find((c) => c.name === 'contextAudit.compactionTarget').passed, false);
 
-    // Minimal verifier env & OS sandbox command builder (Codex #1)
+    // Minimal verifier env & OS sandbox command builder (Codex #1 + Follow-up #1)
     const strippedPosix = minimalVerifierEnv(tempDir, {
       platform: 'linux',
       hostEnv: { PATH: '/usr/bin', HOME: '/home/secret', NODE_OPTIONS: '--require=evil', SECRET_TOKEN: 'xyz' },
@@ -529,10 +562,17 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     const bwrapLaunch = buildVerifierLaunch(['-e', '1'], { cwd: tempDir, platform: 'linux', osSandbox: 'bwrap' });
     assert.equal(bwrapLaunch.command, 'bwrap');
     assert.ok(bwrapLaunch.args.includes('--unshare-all'));
-    const unshareLaunch = buildVerifierLaunch(['-e', '1'], { cwd: tempDir, platform: 'linux', osSandbox: 'unshare' });
-    assert.equal(unshareLaunch.command, 'unshare');
+    assert.ok(bwrapLaunch.args.includes('/root') && bwrapLaunch.args.includes('/var') && bwrapLaunch.args.includes('/run'));
+    const rejectedUnshareLaunch = buildVerifierLaunch(['-e', '1'], { cwd: tempDir, platform: 'linux', osSandbox: 'unshare' });
+    assert.equal(rejectedUnshareLaunch.osSandbox, 'none');
+    assert.equal(rejectedUnshareLaunch.command, process.execPath);
     const winLaunch = buildVerifierLaunch(['-e', '1'], { cwd: tempDir, platform: 'win32', osSandbox: 'sandbox-exec' });
     assert.equal(winLaunch.command, process.execPath);
+
+    // Verifier fails closed when OS sandbox is unavailable unless allowHostFallback is set (Follow-up #1)
+    const failClosedEval = evaluateVerify({ nodeEval: 'process.exit(0);' }, { workDir: tempDir, osSandbox: 'none' });
+    assert.equal(failClosedEval.passed, false);
+    assert.match(failClosedEval.checks[0].detail, /OS-level filesystem \+ network sandbox unavailable/i);
 
     // Sandboxed node verifier blocks fs write, outside fs read, child_process, network, and host env leakage
     const outsideSecret = join(tmpdir(), `agy-bench-outside-${Date.now()}.txt`);
@@ -541,32 +581,44 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     process.env.AGY_BENCH_TEST_SECRET = 'do-not-leak';
     try {
       assert.equal(
-        evaluateVerify({ nodeEval: `if (process.env.AGY_BENCH_TEST_SECRET || process.env.HOME) process.exit(1);` }, { workDir: tempDir }).passed,
+        evaluateVerify(
+          { nodeEval: `if (process.env.AGY_BENCH_TEST_SECRET || process.env.HOME) process.exit(1);` },
+          { workDir: tempDir, allowHostFallback: true },
+        ).passed,
         true,
       );
       assert.equal(
-        evaluateVerify({ nodeEval: `import { writeFileSync } from 'node:fs'; writeFileSync('evil.txt', 'x');` }, { workDir: tempDir }).passed,
+        evaluateVerify(
+          { nodeEval: `import { writeFileSync } from 'node:fs'; writeFileSync('evil.txt', 'x');` },
+          { workDir: tempDir, allowHostFallback: true },
+        ).passed,
         false,
       );
       assert.equal(
-        evaluateVerify({ nodeEval: `import { readFileSync } from 'node:fs'; readFileSync(${JSON.stringify(outsideSecret)}, 'utf8');` }, { workDir: tempDir }).passed,
+        evaluateVerify(
+          { nodeEval: `import { readFileSync } from 'node:fs'; readFileSync(${JSON.stringify(outsideSecret)}, 'utf8');` },
+          { workDir: tempDir, allowHostFallback: true },
+        ).passed,
         false,
       );
       assert.equal(
-        evaluateVerify({ nodeEval: `import { spawnSync } from 'node:child_process'; const r = spawnSync('echo', ['hi']); if (r.error) throw r.error;` }, { workDir: tempDir }).passed,
+        evaluateVerify(
+          { nodeEval: `import { spawnSync } from 'node:child_process'; const r = spawnSync('echo', ['hi']); if (r.error) throw r.error;` },
+          { workDir: tempDir, allowHostFallback: true },
+        ).passed,
         false,
       );
       assert.equal(
-        evaluateVerify({ nodeEval: `await import('node:' + 'https');` }, { workDir: tempDir }).passed,
+        evaluateVerify({ nodeEval: `await import('node:' + 'https');` }, { workDir: tempDir, allowHostFallback: true }).passed,
         false,
       );
       assert.equal(
-        evaluateVerify({ nodeEval: `fetch('https://example.com');` }, { workDir: tempDir }).passed,
+        evaluateVerify({ nodeEval: `fetch('https://example.com');` }, { workDir: tempDir, allowHostFallback: true }).passed,
         false,
       );
       const escapeTest = join(tempDir, 'escape.test.mjs');
       writeFileSync(escapeTest, "import test from 'node:test'; import { writeFileSync } from 'node:fs'; test('w', () => writeFileSync('pwn.txt', '1'));\n");
-      assert.equal(evaluateVerify({ testFiles: ['escape.test.mjs'] }, { workDir: tempDir }).passed, false);
+      assert.equal(evaluateVerify({ testFiles: ['escape.test.mjs'] }, { workDir: tempDir, allowHostFallback: true }).passed, false);
       assert.equal(existsSync(join(tempDir, 'pwn.txt')), false);
 
       // Escaping symlink & traversal path are rejected without touching host files (Codex #1)
@@ -585,7 +637,7 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
               { label: 'sym', file: 'leak.mjs', replaceExport: 'foo', wrapper: '() => () => 1', testFiles: ['ok.test.mjs'] },
             ],
           },
-          { workDir: tempDir },
+          { workDir: tempDir, allowHostFallback: true },
         );
         assert.equal(symMut.passed, false);
         assert.match(symMut.checks[0].detail, /escapes workspace/i);
@@ -596,7 +648,7 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
             { label: 'trav', file: '../outside.mjs', replaceExport: 'foo', wrapper: '() => () => 1', testFiles: ['ok.test.mjs'] },
           ],
         },
-        { workDir: tempDir },
+        { workDir: tempDir, allowHostFallback: true },
       );
       assert.equal(travMut.passed, false);
       assert.match(travMut.checks[0].detail, /escapes workspace/i);
@@ -606,7 +658,7 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
       rmSync(outsideSecret, { force: true });
     }
 
-    // Tier A verify rejects "lo stays unchanged" and reversed branches (Codex #5), and accepts accurate explanations
+    // Tier A verify rejects "lo stays unchanged" and reversed branches, and accepts ordinary prose + canonical phrasing (Follow-up #4)
     const scenarios = JSON.parse(readFileSync(join(repoDir, 'bench', 'scenarios.json'), 'utf8'));
     const tierAVerify = scenarios.find((s) => s.id === 'tier-a-quick-lookup').verify;
     assert.equal(
@@ -648,6 +700,28 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
         {
           workDir: tempDir,
           finalResponse:
+            'clampCompactionPlan caps at 85% via MAX_TARGET_SHARE; when the floor is at or above the cap it binary searches and sets lo to the cap when the floor is below the cap (within 10%).',
+        },
+      ).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(
+        tierAVerify,
+        {
+          workDir: tempDir,
+          finalResponse:
+            'clampCompactionPlan caps at 85% via MAX_TARGET_SHARE; when the floor is below the cap, it binary searches for a point within 10% of the cost at the cap, and when the floor is at or above the cap or cost is non-finite, it sets lo to the cap.',
+        },
+      ).passed,
+      true,
+    );
+    assert.equal(
+      evaluateVerify(
+        tierAVerify,
+        {
+          workDir: tempDir,
+          finalResponse:
             'clampCompactionPlan clamps target and hi to 85% via MAX_TARGET_SHARE; when plan.lo >= cap, it sets lo = cap if floorAboveCap (floor >= cap) or cost is non-finite, and otherwise binary-searches between floor and cap for the point within 10% (NEAR_OPTIMAL) of cap.',
         },
       ).passed,
@@ -665,8 +739,23 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
       true,
     );
 
-    // stress-runaway-output requires code-count pairing rather than independent numbers (Codex #6)
+    // stress-runaway-output compares full integers rather than matching digit prefixes before commas (Follow-up #5)
     const runawayVerify = scenarios.find((s) => s.id === 'stress-runaway-output').verify;
+    assert.deepEqual(extractLabeledCounts('ERR_CTX_401: 2,000', 'ERR_CTX_401'), [2000]);
+    assert.deepEqual(extractLabeledCounts('ERR_CTX_401: 2.5', 'ERR_CTX_401'), [2.5]);
+    assert.deepEqual(extractLabeledCounts('ERR_CTX_401: 2k', 'ERR_CTX_401'), [2000]);
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2,000, ERR_CACHE_502: 3,000, ERR_QUOTA_429: 1,000' }).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2.5, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
+      false,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2k, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
+      false,
+    );
     assert.equal(
       evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 3, ERR_CACHE_502: 1, ERR_QUOTA_429: 2' }).passed,
       false,
@@ -674,6 +763,10 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     assert.equal(
       evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: '1. ERR_CTX_401: 3\n2. ERR_CACHE_502: 1\n3. ERR_QUOTA_429: 2' }).passed,
       false,
+    );
+    assert.equal(
+      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
+      true,
     );
     assert.equal(
       evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: '- **ERR_CTX_401**: 2\n- **ERR_CACHE_502**: 3\n- **ERR_QUOTA_429**: 1' }).passed,
@@ -684,7 +777,61 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
       true,
     );
 
-    // Tier C mutationChecks preserve hoisting (Codex #4), do not mutate workDir in place (Codex #1), and require ERR_ASSERTION
+    // Tier C mutationChecks preserve hoisting (Codex #4), inspect structured TAP diagnostics (Follow-up #3), and do not mutate workDir
+    const nestedTap = [
+      'TAP version 13',
+      '# Subtest: outer',
+      '    # Subtest: inner',
+      '    not ok 1 - inner',
+      '      ---',
+      "      failureType: 'testCodeFailure'",
+      "      code: 'ERR_ASSERTION'",
+      "      name: 'AssertionError'",
+      '      ...',
+      'not ok 1 - outer',
+      '  ---',
+      "  failureType: 'subtestsFailed'",
+      "  code: 'ERR_TEST_FAILURE'",
+      '  ...',
+    ].join('\n');
+    assert.equal(hasTapAssertionFailure(nestedTap), true);
+    assert.equal(
+      hasTapAssertionFailure(
+        [
+          'TAP version 13',
+          '# Subtest: AssertionError ERR_ASSERTION',
+          'not ok 1 - AssertionError ERR_ASSERTION',
+          '  ---',
+          "  failureType: 'testCodeFailure'",
+          "  error: |-",
+          "    code: 'ERR_ASSERTION'",
+          "    name: 'AssertionError'",
+          "  code: 'ERR_TEST_FAILURE'",
+          "  name: 'TypeError'",
+          '  ...',
+        ].join('\n'),
+      ),
+      false,
+    );
+    assert.equal(parseTapFailures(nestedTap).length, 2);
+
+    const typeErrFile = join(tempDir, 'type-err.mjs');
+    const typeErrTest = join(tempDir, 'type-err.test.mjs');
+    writeFileSync(typeErrFile, `export function greet(name) { return name.toUpperCase(); }\n`);
+    writeFileSync(
+      typeErrTest,
+      "import test from 'node:test'; import { greet } from './type-err.mjs'; test('AssertionError ERR_ASSERTION', () => { greet('hi'); });\n",
+    );
+    const spoofedTypeErr = evaluateVerify(
+      {
+        mutationChecks: [
+          { label: 'spoof', file: 'type-err.mjs', replaceExport: 'greet', wrapper: '() => () => { throw new TypeError("ERR_ASSERTION"); }', testFiles: ['type-err.test.mjs'] },
+        ],
+      },
+      { workDir: tempDir, allowHostFallback: true },
+    );
+    assert.equal(spoofedTypeErr.passed, false, 'TypeError in test named AssertionError ERR_ASSERTION must not count as assertion failure');
+
     const hoistSrc = `const boot = formatCompactSummaryLine({ compaction: { status: 'Healthy' } });\nexport function formatCompactSummaryLine(r) { return r.compaction?.status || 'unknown'; }\nexport const booted = boot;\n`;
     const hoistFile = join(tempDir, 'hoist.mjs');
     const hoistTestFile = join(tempDir, 'hoist.test.mjs');
@@ -697,7 +844,7 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
           { label: 'hoist', file: 'hoist.mjs', replaceExport: 'formatCompactSummaryLine', wrapper: "() => () => '__mutated__'", testFiles: ['hoist.test.mjs'] },
         ],
       },
-      { workDir: tempDir },
+      { workDir: tempDir, allowHostFallback: true },
     );
     assert.equal(hoistNoop.passed, false, 'noop test importing hoisted export must fail mutationCheck (no TDZ crash)');
 
@@ -713,7 +860,7 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
 
     // Comment-only test file fails mutationChecks
     writeFileSync(unitFile, "// comment-only edit\nimport test from 'node:test'; test('noop', () => {});\n");
-    assert.equal(evaluateVerify({ testFiles: ['summary.test.mjs'], mutationChecks: tierCMutations }, { workDir: tempDir }).passed, false);
+    assert.equal(evaluateVerify({ testFiles: ['summary.test.mjs'], mutationChecks: tierCMutations }, { workDir: tempDir, allowHostFallback: true }).passed, false);
     assert.equal(readFileSync(modFile, 'utf8'), modSrc);
     assert.equal(statSync(modFile).mtimeMs, modMtimeBefore, 'mutationChecks must stage in a temp copy instead of touching workDir');
 
@@ -722,7 +869,7 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
       unitFile,
       "import test from 'node:test'; import assert from 'node:assert/strict'; import { formatCompactSummaryLine } from './inspect.mjs'; test('ok', () => assert.equal(formatCompactSummaryLine({ compaction: { status: 'Healthy' } }), 'Healthy'));\n",
     );
-    const partialRes = evaluateVerify({ testFiles: ['summary.test.mjs'], mutationChecks: tierCMutations }, { workDir: tempDir });
+    const partialRes = evaluateVerify({ testFiles: ['summary.test.mjs'], mutationChecks: tierCMutations }, { workDir: tempDir, allowHostFallback: true });
     assert.equal(partialRes.passed, false);
     assert.equal(partialRes.checks.find((c) => c.name === 'mutationCheck:missing-compaction-fallback').passed, false);
     assert.equal(readFileSync(modFile, 'utf8'), modSrc);
@@ -732,7 +879,7 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
       unitFile,
       "import test from 'node:test'; import assert from 'node:assert/strict'; import { formatCompactSummaryLine } from './inspect.mjs'; test('ok', () => { assert.equal(formatCompactSummaryLine({ compaction: { status: 'Healthy' } }), 'Healthy'); assert.equal(formatCompactSummaryLine({}), 'unknown'); });\n",
     );
-    assert.equal(evaluateVerify({ testFiles: ['summary.test.mjs'], mutationChecks: tierCMutations }, { workDir: tempDir }).passed, true);
+    assert.equal(evaluateVerify({ testFiles: ['summary.test.mjs'], mutationChecks: tierCMutations }, { workDir: tempDir, allowHostFallback: true }).passed, true);
     assert.equal(readFileSync(modFile, 'utf8'), modSrc);
     assert.equal(statSync(modFile).mtimeMs, modMtimeBefore);
   } finally {
@@ -1117,10 +1264,25 @@ process.stdout.write(JSON.stringify({ conversationId: convId, response: answer }
         },
       ]),
     );
+    // Missing full OS sandbox fails closed before invoking agy when running edits/code verifiers (Follow-up #1)
+    const callsCountBeforePreflight = readFileSync(callsLog, 'utf8').trim().split('\n').length;
+    assert.throws(
+      () =>
+        runBenchmark({
+          ...parseBenchArgs([
+            'run', '--suite', 'smoke', '--scenarios', editScenarioPath, '--agy-bin', editMockAgy,
+            '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5',
+          ]),
+          osSandbox: 'none',
+        }),
+      /OS-level filesystem \+ network sandbox unavailable/i,
+    );
+    assert.equal(readFileSync(callsLog, 'utf8').trim().split('\n').length, callsCountBeforePreflight);
+
     const editRes = runBenchmark(
       parseBenchArgs([
         'run', '--suite', 'smoke', '--scenarios', editScenarioPath, '--agy-bin', editMockAgy,
-        '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5',
+        '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-host-verifier',
       ]),
     );
     assert.equal(editRes.controlRuns[0].passed, true);
@@ -1137,7 +1299,7 @@ process.stdout.write(JSON.stringify({ conversationId: convId, response: answer }
     assert.equal(parseBenchArgs(['run', '--fail-on-regression']).failOnRegression, true);
     const exitReg = benchMain([
       'run', '--suite', 'smoke', '--scenarios', editScenarioPath, '--agy-bin', editMockAgy,
-      '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5', '--fail-on-regression', '--json',
+      '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-host-verifier', '--fail-on-regression', '--json',
     ]);
     assert.equal(exitReg, 2);
 
@@ -1171,7 +1333,7 @@ process.stdout.write(JSON.stringify({ conversationId: convId, response: '120K to
     );
     const exitTreatErr = benchMain([
       'run', '--suite', 'smoke', '--scenarios', editScenarioPath, '--agy-bin', treatErrMockAgy,
-      '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5', '--fail-on-regression', '--json',
+      '--app-data-dir', appDataDir, '--worktree-base', plainDir, '--max-usd', '5', '--allow-unsafe-host-verifier', '--fail-on-regression', '--json',
     ]);
     assert.equal(exitTreatErr, 2);
 
