@@ -438,7 +438,8 @@ const NETWORK_BLOCK_PRELOAD =
   'data:text/javascript,' +
   encodeURIComponent(
     [
-      "import ModuleMod, { registerHooks } from 'node:module';",
+      "import ModuleMod from 'node:module';",
+      "const registerHooks = ModuleMod.registerHooks;",
       `const B = new Set(${JSON.stringify(BLOCKED_NET_MODULES)});`,
       "const isNet = (s) => { const n = String(s || ''); return B.has(n) || (n.startsWith('node' + ':') && B.has(n.slice(5))); };",
       "if (typeof registerHooks === 'function') registerHooks({ resolve(s, c, next) { if (isNet(s)) throw new Error('Network module blocked: ' + s); return next(s, c); } });",
@@ -446,6 +447,13 @@ const NETWORK_BLOCK_PRELOAD =
       "for (const k of ['fetch', 'WebSocket', 'XMLHttp' + 'Request']) { if (k in globalThis) Object.defineProperty(globalThis, k, { value() { throw new Error('Network API blocked: ' + k); }, configurable: false, writable: false }); }",
     ].join(' '),
   );
+
+/** Resolve the Node test-runner isolation flag supported by the host runtime. */
+export function resolveTestIsolationFlag(allowed = process.allowedNodeEnvironmentFlags) {
+  if (allowed?.has('--test-isolation')) return '--test-isolation=none';
+  if (allowed?.has('--experimental-test-isolation')) return '--experimental-test-isolation=none';
+  return '';
+}
 
 function runSandboxedNode(args = [], { cwd = process.cwd(), timeoutMs = 30_000 } = {}) {
   const allowed = process.allowedNodeEnvironmentFlags;
@@ -683,7 +691,8 @@ export function evaluateVerify(verify, ctx = {}) {
   }
 
   if (Array.isArray(spec.testFiles) && spec.testFiles.length) {
-    const res = runSandboxedNode(['--test', '--test-isolation=none', ...spec.testFiles], { cwd: workDir });
+    const isoFlag = resolveTestIsolationFlag();
+    const res = runSandboxedNode(['--test', ...(isoFlag ? [isoFlag] : []), ...spec.testFiles], { cwd: workDir });
     const passed = res.status === 0 && !res.error;
     checks.push({
       name: 'testFiles',
@@ -726,7 +735,8 @@ export function evaluateVerify(verify, ctx = {}) {
       }
       try {
         writeFileSync(targetPath, mutated);
-        const res = runSandboxedNode(['--test', '--test-isolation=none', ...(mc.testFiles || [])], { cwd: workDir });
+        const isoFlag = resolveTestIsolationFlag();
+        const res = runSandboxedNode(['--test', ...(isoFlag ? [isoFlag] : []), ...(mc.testFiles || [])], { cwd: workDir });
         const out = `${res.stderr || ''}\n${res.stdout || ''}`;
         const syntaxErr = /SyntaxError:/i.test(out);
         const passed = !res.error && res.status !== 0 && !syntaxErr;

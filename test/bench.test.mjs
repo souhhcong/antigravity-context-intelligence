@@ -18,6 +18,7 @@ import {
   median,
   parseAblationSpec,
   parseBenchArgs,
+  resolveTestIsolationFlag,
   runBenchmark,
   scoreTranscript,
   seedHookQuota,
@@ -333,10 +334,22 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     );
     assert.equal(cmdRes.passed, true);
 
-    assert.equal(evaluateVerify({ testFiles: ['ok.test.mjs'] }, { workDir: tempDir }).passed, true);
+    assert.equal(
+      resolveTestIsolationFlag(new Set(['--test-isolation', '--experimental-test-isolation'])),
+      '--test-isolation=none',
+    );
+    assert.equal(
+      resolveTestIsolationFlag(new Set(['--experimental-test-isolation'])),
+      '--experimental-test-isolation=none',
+    );
+    assert.equal(resolveTestIsolationFlag(new Set()), '');
+
+    const okTestRes = evaluateVerify({ testFiles: ['ok.test.mjs'] }, { workDir: tempDir });
+    assert.equal(okTestRes.passed, true, JSON.stringify(okTestRes.checks));
     assert.equal(evaluateVerify({ testFiles: ['bad.test.mjs'] }, { workDir: tempDir }).passed, false);
 
-    assert.equal(evaluateVerify({ nodeEval: 'if (1 + 1 !== 2) process.exit(1);' }, { workDir: tempDir }).passed, true);
+    const nodeEvalRes = evaluateVerify({ nodeEval: 'if (1 + 1 !== 2) process.exit(1);' }, { workDir: tempDir });
+    assert.equal(nodeEvalRes.passed, true, JSON.stringify(nodeEvalRes.checks));
     assert.equal(evaluateVerify({ nodeEval: 'process.exit(1);' }, { workDir: tempDir }).passed, false);
 
     const patOk = evaluateVerify(
