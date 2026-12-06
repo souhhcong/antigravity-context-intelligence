@@ -1298,6 +1298,22 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
       assert.equal(failed.counts.treatment + failed.counts.treatmentErrors, 0, 'treatment never started');
     });
 
+    // A verifier that throws after the transcript was scored keeps that spend.
+    const badVerifyPath = join(tempDir, 'bad-verify.json');
+    writeFileSync(
+      badVerifyPath,
+      JSON.stringify([{ id: 's1', tier: 'B', suites: ['smoke'], turns: ['a'], verify: { responsePatterns: ['('] } }]),
+    );
+    {
+      const failed = runBenchmark(runArgs(['--scenarios', badVerifyPath, '--max-usd', '0.10']));
+      assert.match(failed.controlRuns[0].error, /Invalid regular expression/);
+      assert.ok(failed.controlRuns[0].netCostUsd > 0.1, `counted ${failed.controlRuns[0].netCostUsd}`);
+      assert.equal(failed.cumulativeUsd, Number(failed.controlRuns[0].netCostUsd.toFixed(4)));
+      assert.equal(failed.stoppedByBudget, true);
+      assert.equal(failed.counts.controlErrors, 1);
+      assert.equal(failed.counts.treatment + failed.counts.treatmentErrors, 0, 'treatment never started');
+    }
+
     // Cleanup never leaves the disposable workspace: a bad name is refused
     // up front, and so is a workspace whose .agents points elsewhere.
     for (const bad of ['../x', 'a/b', 'a\\b', '..', '.', '', '/abs']) {
