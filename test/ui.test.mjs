@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildSurvivalSummary } from '../sidecars/context_monitor/parser.mjs';
-import { bootApp, key, pointer, texts } from './helpers/dom.mjs';
+import { bootApp, flush, key, pointer, texts } from './helpers/dom.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
 // Boots the real app.js against the real index.html in a tiny fake DOM
@@ -409,6 +409,117 @@ test('polling sends the etag back and skips re-render on unchanged', async () =>
   assert.equal(app.requests[1].etag, first.etag);
   assert.equal(app.$('used-tokens').textContent, 'sentinel', 'unchanged reply does not re-render');
   assert.equal(n, 2);
+});
+
+// A context fetch whose replies the test releases by hand: `stall()` makes the
+// next request hang until `pending[i].settle(data)` (or forever).
+function manualContextFetch() {
+  const pending = [];
+  const signals = [];
+  let next = null;
+  const fetch = async (url, init = {}) => {
+    if (!url.startsWith('/api/context')) return { ok: false, status: 404, json: async () => ({}) };
+    signals.push(init.signal);
+    if (next) {
+      const data = next;
+      next = null;
+      return { ok: true, status: 200, json: async () => structuredClone(data) };
+    }
+    let settle;
+    const body = new Promise((resolve) => {
+      settle = resolve;
+    });
+    pending.push({ settle });
+    // Headers arrive, then the body never does (until settled).
+    return { ok: true, status: 200, json: () => body.then((d) => structuredClone(d)) };
+  };
+  return {
+    fetch,
+    pending,
+    signals,
+    answerNext(data) {
+      next = data;
+    },
+  };
+}
+
+const CONTEXT_TIMEOUT_MS = 10_000;
+
+/** Fires the most recent unfired timer with the given delay (without awaiting it: a poll may hang). */
+async function fire(app, ms) {
+  const t = app.timeouts.findLast((x) => x.ms === ms && !x.fired);
+  assert.ok(t, `a ${ms}ms timer is scheduled`);
+  t.fired = true;
+  t.fn();
+  await flush();
+}
+
+test('a stalled initial context request times out and polling recovers', async () => {
+  const net = manualContextFetch();
+  const app = await bootApp({ extraWindow: { sidecar: { fetch: net.fetch } } });
+  assert.equal(net.pending.length, 1, 'first request is hanging');
+  assert.equal(app.hooks.state.snapshot, null);
+  assert.ok(!app.timeouts.some((t) => t.ms === 1500), 'no poll until the request settles');
+
+  // The deadline expires: the loop schedules its normal poll, which succeeds.
+  await fire(app, CONTEXT_TIMEOUT_MS);
+  net.answerNext(snap({ turns: [turn(1, 50_000), turn(2, 110_000)] }));
+  await fire(app, 1500);
+  assert.equal(app.hooks.state.snapshot.currentContext, 110_000);
+  assert.equal(app.$('used-tokens').textContent, '110.0K');
+  assert.ok(app.timeouts.some((t) => t.ms === 1500 && !t.fired), 'polling continues');
+
+  // The expired first reply arriving late changes nothing.
+  net.pending[0].settle(snap({ turns: [turn(1, 5_000)] }));
+  await flush();
+  assert.equal(app.hooks.state.snapshot.currentContext, 110_000);
+});
+
+test('a stalled context request after a render times out and a late reply cannot overwrite newer data', async () => {
+  const net = manualContextFetch();
+  net.answerNext(snap({ turns: [turn(1, 50_000), turn(2, 110_000)] }));
+  const app = await bootApp({ extraWindow: { sidecar: { fetch: net.fetch } } });
+  assert.equal(app.$('used-tokens').textContent, '110.0K');
+
+  // The next poll hangs; without a deadline nothing would ever reschedule.
+  await fire(app, 1500);
+  assert.equal(net.pending.length, 1);
+  await fire(app, CONTEXT_TIMEOUT_MS);
+  net.answerNext(snap({ turns: [turn(1, 50_000), turn(2, 110_000), turn(3, 130_000)] }));
+  await fire(app, 1500);
+  assert.equal(app.hooks.state.snapshot.currentContext, 130_000);
+
+  net.pending[0].settle(snap({ turns: [turn(1, 50_000), turn(2, 120_000)], etag: 'e-stale' }));
+  await flush();
+  assert.equal(app.hooks.state.snapshot.currentContext, 130_000);
+  assert.notEqual(app.hooks.state.etag, 'e-stale');
+  assert.ok(app.timeouts.some((t) => t.ms === 1500 && !t.fired), 'polling continues');
+});
+
+test('an overlapping older context reply never replaces a newer one', async () => {
+  const net = manualContextFetch();
+  net.answerNext(snap());
+  const app = await bootApp({ extraWindow: { sidecar: { fetch: net.fetch } } });
+  const slow = app.hooks.poll();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(net.pending.length, 1);
+  net.answerNext(snap({ turns: [turn(1, 10_000), turn(2, 70_000)] }));
+  await app.pollNow();
+  assert.equal(app.hooks.state.snapshot.currentContext, 70_000);
+  net.pending[0].settle(snap({ turns: [turn(1, 10_000), turn(2, 60_000)] }));
+  await slow;
+  assert.equal(app.hooks.state.snapshot.currentContext, 70_000);
+});
+
+test('the page fetch is aborted when a context request times out', async () => {
+  const net = manualContextFetch();
+  const app = await bootApp({ extraWindow: { sidecar: undefined, fetch: net.fetch, AbortController } });
+  assert.equal(net.signals.length, 1);
+  assert.ok(net.signals[0] instanceof AbortSignal);
+  assert.equal(net.signals[0].aborted, false);
+  await fire(app, CONTEXT_TIMEOUT_MS);
+  assert.equal(net.signals[0].aborted, true);
+  assert.ok(app.timeouts.some((t) => t.ms === 1500), 'polling resumes');
 });
 
 test('UI sources stay CSP-safe: no inline handlers, javascript: URLs or eval', () => {

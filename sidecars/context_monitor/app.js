@@ -1,6 +1,10 @@
 (() => {
   const POLL_VISIBLE_MS = 1500;
   const POLL_HIDDEN_MS = 5000;
+  // Deadline for one /api/context request, body included. A request that never
+  // answers would otherwise hold the poll loop (which only reschedules once a
+  // poll settles) and leave the last snapshot on screen indefinitely.
+  const CONTEXT_FETCH_TIMEOUT_MS = 10_000;
   const DEFAULT_TTL_MS = 5 * 60 * 1000;
   const LIMIT_STORAGE_KEY = 'agy-ctx-limit';
   const COMPACT_STORAGE_KEY = 'agy-ctx-compact-at';
@@ -84,6 +88,9 @@
     curvePlotGeom: null,
     curveDotCoords: [],
     pollTimer: null,
+    // Bumped by every context poll and pushed snapshot; a fetch whose number is
+    // no longer current was superseded and its reply is dropped.
+    contextSeq: 0,
   };
 
   function storageGet(key) {
@@ -373,9 +380,22 @@
     const q = new URLSearchParams();
     if (convId) q.set('conversationId', convId);
     if (etag) q.set('etag', etag);
-    const res = await f(`/api/context?${q.toString()}`, { method: 'GET' });
-    if (!res.ok) throw new Error(`/api/context: ${res.status}`);
-    return res.json();
+    // Only the page's own fetch gets an abort signal: host bridges may forward
+    // `init` across a message channel, where a signal cannot be cloned.
+    const ctrl = !window.sidecar?.fetch && typeof AbortController === 'function' ? new AbortController() : null;
+    const init = ctrl ? { method: 'GET', signal: ctrl.signal } : { method: 'GET' };
+    try {
+      return await withTimeout(
+        (async () => {
+          const res = await f(`/api/context?${q.toString()}`, init);
+          if (!res.ok) throw new Error(`/api/context: ${res.status}`);
+          return res.json();
+        })(),
+        CONTEXT_FETCH_TIMEOUT_MS,
+      );
+    } finally {
+      ctrl?.abort();
+    }
   }
 
   const DATA_TABS = ['overview', 'history', 'cache'];
@@ -2851,10 +2871,14 @@
       render(null);
       return;
     }
+    const seq = ++state.contextSeq;
     try {
-      applySnapshot(await fetchContext(convId, state.etag));
+      const data = await fetchContext(convId, state.etag);
+      // A newer poll or push has started since: this reply is stale.
+      if (seq !== state.contextSeq) return;
+      applySnapshot(data);
     } catch {
-      // Keep last good render during transient errors.
+      // Keep last good render during transient errors and timeouts.
     }
   }
 
@@ -2888,6 +2912,7 @@
   const hostPushes = typeof window.sidecar?.onSnapshot === 'function';
   if (hostPushes) {
     window.sidecar.onSnapshot((data) => {
+      state.contextSeq += 1;
       try {
         applySnapshot(data);
       } catch {
