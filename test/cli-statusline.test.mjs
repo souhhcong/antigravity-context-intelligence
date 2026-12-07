@@ -1,0 +1,645 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  loadStatuslineSnapshot,
+  parseArgs,
+  parseStdinPayload,
+  renderStatusline,
+  resolveStatuslineWidth,
+  usageText,
+} from '../cli/statusline.mjs';
+import {
+  evaluateCompaction,
+  readSessionBeacon,
+  stripAnsi,
+  visibleLen,
+  writeSessionBeacon,
+} from '../cli/shared.mjs';
+import { repoDir } from './helpers/zip.mjs';
+
+const CONV_A = 'aaaaaaaa-1111-2222-3333-444444444444';
+const CONV_B = 'bbbbbbbb-1111-2222-3333-444444444444';
+
+function makeSnap(overrides = {}) {
+  const now = Date.now();
+  return {
+    conversationId: CONV_A,
+    hasData: true,
+    modelName: 'Gemini 4 Hydrogen',
+    modelContextLimit: 1_000_000,
+    autoCompactLimit: 512_000,
+    currentContext: 120_000,
+    compactedPending: false,
+    turnCount: 10,
+    breakdown: {
+      files: 60_000,
+      thinking: 30_000,
+      assistant: 20_000,
+      systemPrompt: 10_000,
+    },
+    cache: {
+      cacheRate: 0.91,
+      cachedPrefix: 100_000,
+      newInput: 20_000,
+      lastOutput: 500,
+      totalOutput: 8_400,
+      lastTurnMs: now - 60_000,
+      compacted: false,
+      ttl: { ttlMs: 300_000, source: 'learned', regime: 'fixed', sampleCount: 8 },
+      busts: { ttlExpired: 0, likelyTtlExpired: 0, evicted: 0, unknown: 0, prefixMutated: 0, wastedTokens: 0, causes: {} },
+    },
+    compactionPlan: {
+      target: 280_000,
+      lo: 220_000,
+      hi: 340_000,
+      floor: 100_000,
+      capped: false,
+      floorAboveCap: false,
+    },
+    growth: {
+      turnsSinceCompact: 10,
+      models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 120_000, perTurn: 10_000, sampleTurns: 6 }],
+    },
+    deadWeight: { totalTokens: 2_000, staleCount: 0, duplicateCount: 0, topItems: [] },
+    cost: { total: 1.42, saved: 3.1, estimated: false, quota: null },
+    subagents: null,
+    turns: [],
+    ...overrides,
+  };
+}
+
+test('statusline parseArgs parses flags and rejects invalid values', () => {
+  const def = parseArgs([], { env: {}, columns: 90 });
+  assert.equal(def.lines, 'auto');
+  assert.equal(def.width, 90);
+  assert.equal(def.beacon, true);
+  assert.equal(def.color, true);
+
+  const custom = parseArgs(
+    ['--lines=2', '--width', '64', '-c', CONV_A, '--app', 'cli', '--limit', '200000', '--compact', 'pct:80', '--ttl', '600000', '--no-beacon', '--no-color'],
+    { env: {} },
+  );
+  assert.equal(custom.lines, '2');
+  assert.equal(custom.width, 64);
+  assert.equal(custom.conversation, CONV_A);
+  assert.equal(custom.app, 'cli');
+  assert.equal(custom.limit, '200000');
+  assert.equal(custom.compact, 'pct:80');
+  assert.equal(custom.ttl, '600000');
+  assert.equal(custom.beacon, false);
+  assert.equal(custom.color, false);
+
+  assert.equal(parseArgs(['-h']).help, true);
+  assert.ok(usageText().includes('statusline.mjs'));
+
+  assert.throws(() => parseArgs(['--lines', '3']), /Invalid --lines/);
+  assert.throws(() => parseArgs(['--width', '5']), /Invalid --width/);
+  assert.throws(() => parseArgs(['--conversation', 'bad']), /Invalid --conversation/);
+  assert.throws(() => parseArgs(['--unknown']), /Unknown argument/);
+});
+
+test('parseStdinPayload extracts agy statusline JSON fields safely', () => {
+  assert.deepEqual(parseStdinPayload(''), { hasPayload: false });
+  assert.deepEqual(parseStdinPayload('{bad'), { hasPayload: false });
+  const p = parseStdinPayload(
+    JSON.stringify({
+      conversationId: CONV_A,
+      transcriptPath: '/tmp/t.jsonl',
+      cwd: '/Users/dev/repo',
+      modelName: 'Gemini 4 Neon',
+      title: 'Fix tests',
+    }),
+  );
+  assert.equal(p.hasPayload, true);
+  assert.equal(p.conversationId, CONV_A);
+  assert.equal(p.transcriptPath, '/tmp/t.jsonl');
+  assert.equal(p.cwd, '/Users/dev/repo');
+  assert.equal(p.modelName, 'Gemini 4 Neon');
+});
+
+test('session beacon correlates by cwd, falls back to recent, and expires stale entries', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-beacon-'));
+  const beaconFile = join(root, 'beacon.json');
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const t0 = 1_700_000_000_000;
+  writeSessionBeacon({ conversationId: CONV_A, cwd: '/tmp/repo-a', nowMs: t0 }, { env, home: root });
+  writeSessionBeacon({ conversationId: CONV_B, cwd: '/tmp/repo-b', nowMs: t0 + 5_000 }, { env, home: root });
+
+  const matchA = readSessionBeacon({ cwd: '/tmp/repo-a', nowMs: t0 + 10_000 }, { env, home: root });
+  assert.equal(matchA?.conversationId, CONV_A);
+  assert.equal(matchA?.match, 'cwd');
+
+  const subA = readSessionBeacon({ cwd: '/tmp/repo-a/src/sub', nowMs: t0 + 10_000 }, { env, home: root });
+  assert.equal(subA?.conversationId, CONV_A);
+  assert.equal(subA?.match, 'cwd');
+
+  const other = readSessionBeacon({ cwd: '/tmp/other', nowMs: t0 + 10_000 }, { env, home: root });
+  assert.equal(other?.conversationId, CONV_B);
+  assert.equal(other?.match, 'recent');
+
+  const expired = readSessionBeacon({ cwd: '/tmp/repo-a', nowMs: t0 + 40 * 60_000 }, { env, home: root });
+  assert.equal(expired, null);
+});
+
+test('renderStatusline adapts between 1 line, 2-line alerts, narrow width, and --no-color', () => {
+  assert.equal(renderStatusline(null, { color: false, width: 80 }), '');
+  assert.equal(renderStatusline({ hasData: false }, { color: false, width: 80 }), '');
+
+  // Normal state: --lines auto emits 1 line (no alerts).
+  const normal = renderStatusline(makeSnap(), { lines: 'auto', width: 100, color: false });
+  assert.equal(normal.split('\n').length, 1);
+  assert.ok(normal.includes('23%'));
+  assert.ok(normal.includes('120K/512K'));
+  assert.ok(normal.includes('Cache 91%'));
+  assert.ok(normal.includes('$1.42'));
+
+  // --lines 2 with no alerts shows top categories + output.
+  const twoLines = renderStatusline(makeSnap(), { lines: '2', width: 100, color: false });
+  assert.equal(twoLines.split('\n').length, 2);
+  assert.match(twoLines.split('\n')[1], /Files 50%.*Out 8\.4K/);
+
+  // Alert state: --lines auto emits 2 lines with alerts.
+  const alertSnap = makeSnap({
+    currentContext: 300_000,
+    deadWeight: { totalTokens: 45_000, staleCount: 2, duplicateCount: 1, topItems: [] },
+    cache: {
+      ...makeSnap().cache,
+      busts: { ttlExpired: 2, likelyTtlExpired: 0, evicted: 0, unknown: 0, prefixMutated: 0, wastedTokens: 42_000, causes: {} },
+    },
+    cost: {
+      total: 2.5,
+      estimated: false,
+      quota: { groupName: 'Pro', fiveHour: { remainingFraction: 0.18 }, weekly: { remainingFraction: 0.5 } },
+    },
+    subagents: { count: 3, heavy: 1, totalTokens: 40_000, cacheRate: 0.5, cost: 0.3 },
+  });
+  const alerted = renderStatusline(alertSnap, { lines: 'auto', width: 120, color: false });
+  const parts = alerted.split('\n');
+  assert.equal(parts.length, 2);
+  assert.ok(parts[0].includes('Compact ready'));
+  assert.ok(parts[1].includes('Waste 45K'));
+  assert.ok(parts[1].includes('2 busts'));
+  assert.ok(parts[1].includes('Quota 5h 18%'));
+  assert.ok(parts[1].includes('3 sub (1 heavy)'));
+
+  // --lines 1 suppresses Line 2 even with alerts.
+  assert.equal(renderStatusline(alertSnap, { lines: '1', width: 120, color: false }).split('\n').length, 1);
+
+  // Narrow width fits strictly within width and --no-color has zero ANSI escapes.
+  const narrow = renderStatusline(alertSnap, { lines: 'auto', width: 48, color: true });
+  for (const line of narrow.split('\n')) {
+    assert.ok(visibleLen(line) <= 48, `line exceeded 48 cols: ${visibleLen(line)}`);
+  }
+  const plain = renderStatusline(alertSnap, { lines: 'auto', width: 100, color: false });
+  assert.equal(plain, stripAnsi(plain));
+});
+
+test('statusline CLI reads agy JSON from stdin, prints telemetry, and writes beacon', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-statusline-e2e-'));
+  const cliDir = join(root, 'antigravity-cli');
+  const logs = join(cliDir, 'brain', CONV_A, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const transcriptPath = join(logs, 'transcript_full.jsonl');
+  const lines = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Inspect statusline' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: new Date(Date.now() - 20_000).toISOString(),
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 18_000,
+      cache_read_tokens: 12_000,
+      output_tokens: 250,
+    },
+  ];
+  writeFileSync(transcriptPath, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  const beaconFile = join(root, 'beacon.json');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const proc = spawnSync(
+    process.execPath,
+    [join(repoDir, 'cli', 'statusline.mjs'), '--no-color', '-d', cliDir],
+    {
+      input: JSON.stringify({ conversationId: CONV_A, transcriptPath, cwd: '/tmp/my-project' }),
+      encoding: 'utf8',
+      env: { ...process.env, AGY_CTX_CLI_BEACON: beaconFile },
+    },
+  );
+  assert.equal(proc.status, 0, proc.stderr);
+  assert.ok(proc.stdout.includes('30K/512K'), proc.stdout);
+
+  const beacon = JSON.parse(readFileSync(beaconFile, 'utf8'));
+  assert.equal(beacon.latest.conversationId, CONV_A);
+});
+
+test('statusline CLI outputs empty string for empty/new agy sessions instead of capturing another session', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-statusline-empty-'));
+  const cliDir = join(root, 'antigravity-cli');
+  const existingLogs = join(cliDir, 'brain', CONV_A, '.system_generated', 'logs');
+  mkdirSync(existingLogs, { recursive: true });
+  writeFileSync(
+    join(existingLogs, 'transcript_full.jsonl'),
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Older session' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date().toISOString(), model: 'gemini-4-hydrogen-high', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 100 },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+  );
+  const beaconFile = join(root, 'beacon.json');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const runWith = (stdinObj) =>
+    spawnSync(process.execPath, [join(repoDir, 'cli', 'statusline.mjs'), '--no-color', '-d', cliDir], {
+      input: JSON.stringify(stdinObj),
+      encoding: 'utf8',
+      env: { ...process.env, AGY_CTX_CLI_BEACON: beaconFile },
+    });
+
+  // 1. Fresh agy launch with no conversationId/transcriptPath yet.
+  const emptyLaunch = runWith({ cwd: '/tmp/fresh-repo', modelName: 'Gemini 4 Neon' });
+  assert.equal(emptyLaunch.status, 0, emptyLaunch.stderr);
+  assert.equal(emptyLaunch.stdout, '');
+
+  // 2. New conversationId whose transcript file does not exist yet on disk.
+  const newSession = runWith({ conversationId: CONV_B, cwd: '/tmp/fresh-repo' });
+  assert.equal(newSession.status, 0, newSession.stderr);
+  assert.equal(newSession.stdout, '');
+
+  // 3. Transcript exists with only USER_INPUT and 0 model turns (hasData: false).
+  const userOnlyLogs = join(cliDir, 'brain', CONV_B, '.system_generated', 'logs');
+  mkdirSync(userOnlyLogs, { recursive: true });
+  const userOnlyPath = join(userOnlyLogs, 'transcript_full.jsonl');
+  writeFileSync(userOnlyPath, `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hello' })}\n`);
+  const noTurns = runWith({ conversationId: CONV_B, transcriptPath: userOnlyPath, cwd: '/tmp/fresh-repo' });
+  assert.equal(noTurns.status, 0, noTurns.stderr);
+  assert.equal(noTurns.stdout, '');
+});
+
+test('statusline applies manual TTL to live warmth and suppresses compact countdown when --compact off', () => {
+  const now = Date.now();
+  // Idle 6m: cold under 5m learned TTL, warm under --ttl 600000 (10m).
+  const snap = makeSnap({
+    currentContext: 105_000,
+    autoCompactLimit: 128_000,
+    modelContextLimit: 128_000,
+    cache: {
+      ...makeSnap().cache,
+      lastTurnMs: now - 360_000,
+      ttl: { ttlMs: 300_000, source: 'learned', regime: 'fixed', sampleCount: 6 },
+    },
+    growth: {
+      turnsSinceCompact: 6,
+      models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 105_000, perTurn: 12_000, sampleTurns: 4 }],
+    },
+  });
+
+  const autoTtl = renderStatusline(snap, { lines: '1', width: 100, color: false, cliConfig: { ttl: 'auto', compactAt: 'auto' }, nowMs: now });
+  assert.ok(autoTtl.includes('cold'), autoTtl);
+
+  const manualTtl = renderStatusline(snap, { lines: '1', width: 100, color: false, cliConfig: { ttl: '600000', compactAt: 'auto' }, nowMs: now });
+  assert.ok(!manualTtl.includes('cold'), manualTtl);
+  assert.match(manualTtl, /4:00|3:59/);
+
+  const compactOff = renderStatusline(snap, { lines: 'auto', width: 100, color: false, cliConfig: { ttl: '600000', compactAt: 'off' }, nowMs: now });
+  assert.ok(!compactOff.includes('to compact'), compactOff);
+  assert.equal(compactOff.split('\n').length, 1);
+});
+
+test('session beacon disambiguates two terminals sharing the same cwd via terminal key', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-beacon-term-'));
+  const beaconFile = join(root, 'beacon.json');
+  const baseEnv = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const t0 = 1_700_000_000_000;
+  writeSessionBeacon({ conversationId: CONV_A, cwd: '/tmp/shared-repo', nowMs: t0 }, { env: { ...baseEnv, TMUX_PANE: '%1' }, home: root });
+  writeSessionBeacon({ conversationId: CONV_B, cwd: '/tmp/shared-repo', nowMs: t0 + 1000 }, { env: { ...baseEnv, TMUX_PANE: '%2' }, home: root });
+
+  const pane1 = readSessionBeacon({ cwd: '/tmp/shared-repo', nowMs: t0 + 2000 }, { env: { ...baseEnv, TMUX_PANE: '%1' }, home: root });
+  const pane2 = readSessionBeacon({ cwd: '/tmp/shared-repo', nowMs: t0 + 2000 }, { env: { ...baseEnv, TMUX_PANE: '%2' }, home: root });
+  assert.equal(pane1?.conversationId, CONV_A);
+  assert.equal(pane1?.match, 'terminal');
+  assert.equal(pane2?.conversationId, CONV_B);
+  assert.equal(pane2?.match, 'terminal');
+});
+
+test('Codex round 2 regressions: workspace payload dir, terminal_width layout, and active-model unexpired quota alert', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sl-r2-'));
+  const beaconFile = join(root, 'beacon.json');
+  const cliDir = join(root, 'antigravity-cli');
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile, AGY_CTX_DISABLE_USAGE: '1' };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 1. workspace.current_dir / workspace.project_dir + terminal_width parsing
+  const pA = parseStdinPayload(
+    JSON.stringify({
+      session_id: CONV_A,
+      workspace: { current_dir: '/tmp/proj-a', project_dir: '/tmp/proj-a-root' },
+      terminal_width: 40,
+    }),
+  );
+  assert.equal(pA.cwd, '/tmp/proj-a');
+  assert.equal(pA.terminalWidth, 40);
+
+  const pB = parseStdinPayload(
+    JSON.stringify({
+      session_id: CONV_B,
+      workspace: { project_dir: '/tmp/proj-b' },
+      terminal_width: 52,
+    }),
+  );
+  assert.equal(pB.cwd, '/tmp/proj-b');
+  assert.equal(pB.terminalWidth, 52);
+
+  // resolveStatuslineWidth uses payload.terminalWidth unless --width was explicitly passed
+  const defaultOpts = parseArgs([], { env: {}, columns: undefined });
+  assert.equal(resolveStatuslineWidth(defaultOpts, pA), 40);
+  const explicitOpts = parseArgs(['--width', '88'], { env: {}, columns: undefined });
+  assert.equal(resolveStatuslineWidth(explicitOpts, pA), 88);
+
+  // Two-project beacon isolation via agy's workspace payload shape
+  const now = 1_700_000_000_000;
+  loadStatuslineSnapshot({ opts: { appDataDirs: [cliDir] }, payload: pA, env: { ...env, TMUX_PANE: '%10' }, home: root, nowMs: now });
+  loadStatuslineSnapshot({ opts: { appDataDirs: [cliDir] }, payload: pB, env: { ...env, TMUX_PANE: '%11' }, home: root, nowMs: now + 1000 });
+  const beaconForA = readSessionBeacon({ cwd: '/tmp/proj-a', nowMs: now + 2000 }, { env: { ...env, TMUX_PANE: '%99' }, home: root });
+  assert.equal(beaconForA?.conversationId, CONV_A);
+  assert.equal(beaconForA?.match, 'cwd');
+
+  // 2. Active-model unexpired quota: Claude expired 10% must not alert when active model is Gemini (95%)
+  const accountUsage = {
+    fetchedAtMs: now - 60_000,
+    groups: {
+      claude: {
+        name: 'Claude',
+        fiveHour: { remainingFraction: 0.1, resetTimeMs: now - 10_000 },
+        weekly: { remainingFraction: 0.9, resetTimeMs: now + 86_400_000 },
+      },
+      gemini: {
+        name: 'Gemini',
+        fiveHour: { remainingFraction: 0.95, resetTimeMs: now + 3_600_000 },
+        weekly: { remainingFraction: 0.95, resetTimeMs: now + 86_400_000 },
+      },
+    },
+  };
+  const switchedSnap = makeSnap({
+    rawModel: 'gemini-3-pro',
+    modelName: 'Gemini 3 Pro',
+    cost: {
+      total: 1.25,
+      estimated: false,
+      quota: {
+        group: 'claude',
+        groupName: 'Claude',
+        fiveHour: { remainingFraction: 0.1, resetTimeMs: now - 10_000 },
+      },
+    },
+  });
+  const noStaleAlert = renderStatusline(switchedSnap, {
+    lines: 'auto',
+    width: 100,
+    color: false,
+    nowMs: now,
+    accountUsage,
+  });
+  assert.ok(!noStaleAlert.includes('Quota 5h 10%'), noStaleAlert);
+
+  // When active model (Gemini) has an unexpired low window (15%), alert fires
+  const lowGeminiUsage = {
+    ...accountUsage,
+    groups: {
+      ...accountUsage.groups,
+      gemini: {
+        name: 'Gemini',
+        fiveHour: { remainingFraction: 0.15, resetTimeMs: now + 3_600_000 },
+        weekly: { remainingFraction: 0.8, resetTimeMs: now + 86_400_000 },
+      },
+    },
+  };
+  const activeAlert = renderStatusline(switchedSnap, {
+    lines: 'auto',
+    width: 100,
+    color: false,
+    nowMs: now,
+    accountUsage: lowGeminiUsage,
+  });
+  assert.ok(activeAlert.includes('Quota 5h 15%'), activeAlert);
+});
+
+test('Codex round 3 regressions: explicit args precedence, open-stdin exit, concurrent beacons, turns-to-full label', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sl-r3-'));
+  const cliDir = join(root, 'antigravity-cli');
+  const beaconFile = join(root, 'beacon.json');
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile, AGY_CTX_DISABLE_USAGE: '1' };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const makeFile = (id, inputTokens) => {
+    const dir = join(cliDir, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const p = join(dir, 'transcript_full.jsonl');
+    writeFileSync(
+      p,
+      [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `session ${id}` },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(now - 2_000).toISOString(),
+          model: 'gemini-4-hydrogen-high',
+          input_tokens: inputTokens,
+          cache_read_tokens: 0,
+          output_tokens: 100,
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+    );
+    return p;
+  };
+  const pathA = makeFile(CONV_A, 10_000);
+  const pathB = makeFile(CONV_B, 70_000);
+  const CONV_MISSING = 'cccccccc-1111-2222-3333-444444444444';
+
+  // 1a. --transcript B with piped session A renders B (not A) and does not mix A's UUID into beacon
+  const snapB = loadStatuslineSnapshot({
+    opts: { transcript: pathB, appDataDirs: [cliDir] },
+    payload: { hasPayload: true, conversationId: CONV_A, transcriptPath: pathA, cwd: '/tmp/r3-a' },
+    env: { ...env, TMUX_PANE: '%71' },
+    home: root,
+    nowMs: now,
+  });
+  assert.equal(snapB?.currentContext, 70_000);
+  const beaconB = readSessionBeacon({ cwd: '/tmp/r3-a', nowMs: now + 100 }, { env: { ...env, TMUX_PANE: '%71' }, home: root });
+  assert.equal(beaconB?.conversationId, '');
+  assert.equal(beaconB?.transcriptPath, pathB);
+
+  // 1b. --conversation <missing> with piped transcript A renders null (not A)
+  const snapMissing = loadStatuslineSnapshot({
+    opts: { conversation: CONV_MISSING, appDataDirs: [cliDir] },
+    payload: { hasPayload: true, conversationId: CONV_A, transcriptPath: pathA, cwd: '/tmp/r3-a' },
+    env: { ...env, TMUX_PANE: '%72' },
+    home: root,
+    nowMs: now,
+  });
+  assert.equal(snapMissing, null);
+
+  // 2. Open stdin pipe after JSON write exits promptly instead of hanging
+  await new Promise((resolveDone, rejectDone) => {
+    const child = spawn(
+      process.execPath,
+      [join(repoDir, 'cli', 'statusline.mjs'), '--no-color', '-d', cliDir],
+      { stdio: ['pipe', 'pipe', 'pipe'], env },
+    );
+    let stdout = '';
+    child.stdout.on('data', (d) => {
+      stdout += d.toString('utf8');
+    });
+    const killTimer = setTimeout(() => {
+      child.kill('SIGKILL');
+      rejectDone(new Error('statusline.mjs hung with open stdin pipe'));
+    }, 3000);
+    child.on('exit', (code) => {
+      clearTimeout(killTimer);
+      try {
+        assert.equal(code, 0);
+        assert.ok(stdout.includes('10K'), stdout);
+        resolveDone();
+      } catch (err) {
+        rejectDone(err);
+      }
+    });
+    // Write JSON but intentionally keep child.stdin open (no .end()).
+    child.stdin.write(JSON.stringify({ conversationId: CONV_A, transcriptPath: pathA, cwd: '/tmp/open-stdin' }));
+  });
+
+  // 3. 12 concurrent statusline processes preserve all 12 pane entries in beacon
+  const concBeacon = join(root, 'concurrent-beacon.json');
+  await Promise.all(
+    Array.from({ length: 12 }, (_, idx) => {
+      const pane = `%${idx + 1}`;
+      const convId = `dddddddd-1111-2222-3333-${String(idx + 1).padStart(12, '0')}`;
+      return new Promise((resolveProc, rejectProc) => {
+        const child = spawn(
+          process.execPath,
+          [join(repoDir, 'cli', 'statusline.mjs'), '--no-color', '-d', cliDir],
+          {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: { ...env, AGY_CTX_CLI_BEACON: concBeacon, TMUX_PANE: pane },
+          },
+        );
+        child.on('exit', (code) => (code === 0 ? resolveProc() : rejectProc(new Error(`exit ${code}`))));
+        child.stdin.end(JSON.stringify({ conversationId: convId, cwd: `/tmp/conc-${idx}` }));
+      });
+    }),
+  );
+  for (let idx = 0; idx < 12; idx += 1) {
+    const pane = `%${idx + 1}`;
+    const expectedId = `dddddddd-1111-2222-3333-${String(idx + 1).padStart(12, '0')}`;
+    const entry = readSessionBeacon(
+      { cwd: `/tmp/conc-${idx}`, nowMs: Date.now() },
+      { env: { ...env, AGY_CTX_CLI_BEACON: concBeacon, TMUX_PANE: pane }, home: root },
+    );
+    assert.equal(entry?.conversationId, expectedId, `missing concurrent entry for ${pane}`);
+    assert.equal(entry?.match, 'terminal');
+  }
+
+  // 4. Safety cap below compaction floor labels countdown "to full" (not "to compact")
+  const floorSnap = makeSnap({
+    currentContext: 100_000,
+    autoCompactLimit: 128_000,
+    modelContextLimit: 128_000,
+    compactionPlan: {
+      target: 220_000,
+      lo: 180_000,
+      hi: 250_000,
+      floor: 160_000,
+      source: 'learned',
+    },
+    growth: {
+      turnsSinceCompact: 5,
+      models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 100_000, perTurn: 14_000, sampleTurns: 4 }],
+    },
+  });
+  const comp = evaluateCompaction(floorSnap, 128_000, 'auto', now);
+  assert.equal(comp.countdownKind, 'full');
+  const slOut = renderStatusline(floorSnap, { lines: 'auto', width: 100, color: false, nowMs: now });
+  assert.ok(slOut.includes('to full'), slOut);
+  assert.ok(!slOut.includes('to compact'), slOut);
+});
+
+test('Codex round 4 regressions: agy incoming quota payload alerts and bounded beacon.json index', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sl-r4-'));
+  const cliDir = join(root, 'antigravity-cli');
+  const beaconFile = join(root, 'beacon.json');
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile, AGY_CTX_DISABLE_USAGE: '1' };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const dir = join(cliDir, 'brain', CONV_A, '.system_generated', 'logs');
+  mkdirSync(dir, { recursive: true });
+  const txPath = join(dir, 'transcript_full.jsonl');
+  writeFileSync(
+    txPath,
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Quota payload test' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 2_000).toISOString(),
+        model: 'gemini-3-pro',
+        input_tokens: 20_000,
+        cache_read_tokens: 10_000,
+        output_tokens: 200,
+      },
+    ]
+      .map((s) => JSON.stringify(s))
+      .join('\n') + '\n',
+  );
+
+  // 1. Incoming agy quota array triggers Quota 5h 15% even when local usage cache is disabled
+  const payload = parseStdinPayload(
+    JSON.stringify({
+      session_id: CONV_A,
+      transcript_path: txPath,
+      quota: [
+        { id: 'claude-5h', remaining_percentage: 5, window: '5h' },
+        { id: 'gemini-5h', remaining_percentage: 15, window: '5h', reset_time_ms: now + 3_600_000 },
+      ],
+    }),
+  );
+  const snap = loadStatuslineSnapshot({ opts: { appDataDirs: [cliDir] }, payload, env, home: root, nowMs: now });
+  const out = renderStatusline(snap, { lines: 'auto', width: 100, color: false, nowMs: now });
+  assert.ok(out.includes('Quota 5h 15%'), out);
+  assert.ok(!out.includes('Quota 5h 5%'), out);
+
+  // Expired incoming quota does not alert
+  const expiredPayload = parseStdinPayload(
+    JSON.stringify({
+      session_id: CONV_A,
+      transcript_path: txPath,
+      quota: [{ id: 'gemini-5h', remaining_percentage: 10, window: '5h', reset_time_ms: now - 1000 }],
+    }),
+  );
+  const expiredSnap = loadStatuslineSnapshot({ opts: { appDataDirs: [cliDir] }, payload: expiredPayload, env, home: root, nowMs: now });
+  const expiredOut = renderStatusline(expiredSnap, { lines: 'auto', width: 100, color: false, nowMs: now });
+  assert.ok(!expiredOut.includes('Quota 5h 10%'), expiredOut);
+
+  // 2. Main beacon.json index stays bounded to MAX_BEACON_CWDS (16) after 25 distinct panes/cwds
+  const boundedBeacon = join(root, 'bounded-beacon.json');
+  for (let i = 0; i < 25; i += 1) {
+    writeSessionBeacon(
+      { conversationId: CONV_A, cwd: `/tmp/bounded-${i}`, terminalKey: `tmux:%${i}`, nowMs: now + i * 1000 },
+      { env: { ...env, AGY_CTX_CLI_BEACON: boundedBeacon }, home: root },
+    );
+  }
+  const indexJson = JSON.parse(readFileSync(boundedBeacon, 'utf8'));
+  assert.ok(Object.keys(indexJson.byTerminal).length <= 16);
+  assert.ok(Object.keys(indexJson.byCwd).length <= 16);
+});

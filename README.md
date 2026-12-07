@@ -43,6 +43,19 @@ agy plugin install https://github.com/souhhcong/antigravity-context-intelligence
 
 Open **Plugins → Context** via **Toggle Side Panels** or **Toggle Overview Panel** in Antigravity (see [Updating](docs/MANUAL.md#updating) for auto-updates).
 
+**Antigravity CLI (`/statusline` + Interactive TUI):** pair the 1–2 line `/statusline` radar inside `agy` with the 4-tab companion TUI in a split pane or tmux popup ([CLI guide](docs/MANUAL.md#cli-statusline--tui)):
+
+```bash
+# Inside agy: register the compact statusline
+/statusline node ~/.gemini/config/plugins/context-monitor/cli/statusline.mjs
+
+# Inside agy: launch the 4-tab TUI directly (0 LLM turns, auto-opens in tmux/Zellij/WezTerm/Kitty/iTerm2/Ghostty/Terminal)
+/context-monitor:tui
+
+# Or launch manually in any split pane
+node ~/.gemini/config/plugins/context-monitor/cli/tui.mjs
+```
+
 **Antigravity IDE / VS Code:** install **Antigravity Context Intelligence** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor) or [Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor) ([extension docs](vscode-extension/README.md)):
 
 ```bash

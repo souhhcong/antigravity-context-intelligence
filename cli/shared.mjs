@@ -1,0 +1,869 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import {
+  BETA_FLAGS,
+  clampCompactionPlan,
+  effectiveContextLimit,
+  estimateTurnsToTarget,
+  findAppDataDirs,
+  predictCacheWarmProbability,
+} from '../sidecars/context_monitor/parser.mjs';
+
+export const DEFAULT_TTL_MS = 300_000;
+
+export const LIMIT_PRESETS = ['auto', '128000', '200000', '256000', '400000', '512000', '1000000', '2000000'];
+export const COMPACT_PRESETS = [
+  'auto',
+  'off',
+  '128000',
+  '150000',
+  '200000',
+  '250000',
+  '400000',
+  '512000',
+  'pct:75',
+  'pct:80',
+  'pct:85',
+];
+export const TTL_PRESETS = ['auto', '300000', '600000', '900000', '1800000', '3600000'];
+
+const LIMIT_SET = new Set(LIMIT_PRESETS);
+const COMPACT_SET = new Set(COMPACT_PRESETS);
+const TTL_SET = new Set(TTL_PRESETS);
+
+export const CATEGORIES = [
+  { key: 'files', label: 'Files', shortLabel: 'Files', color256: 69 },
+  { key: 'skills', label: 'Skills', shortLabel: 'Skills', color256: 135 },
+  { key: 'terminal', label: 'Terminal', shortLabel: 'Term', color256: 38 },
+  { key: 'web', label: 'Web', shortLabel: 'Web', color256: 37 },
+  { key: 'mcpTools', label: 'MCP tools', shortLabel: 'MCP', color256: 141 },
+  { key: 'systemPrompt', label: 'System prompt', shortLabel: 'Sys', color256: 77 },
+  { key: 'summary', label: 'Summary', shortLabel: 'Sum', color256: 105 },
+  { key: 'thinking', label: 'Thinking', shortLabel: 'Think', color256: 208 },
+  { key: 'assistant', label: 'Assistant', shortLabel: 'Asst', color256: 205 },
+  { key: 'userMessages', label: 'User messages', shortLabel: 'User', color256: 220 },
+];
+
+export const CATEGORY_BY_KEY = Object.fromEntries(CATEGORIES.map((c) => [c.key, c]));
+
+const BETA_META = {
+  compactionNudge: {
+    label: 'Compaction nudge',
+    hook: 'PreInvocation',
+    desc: 'Nudge agent to wrap up and suggest /compact when compact-ready.',
+  },
+  duplicateReadGuard: {
+    label: 'Duplicate read guard',
+    hook: 'PreToolUse',
+    desc: 'Block unchanged re-reads still in context once; retry goes through.',
+  },
+  runawayOutputAlert: {
+    label: 'Runaway output alert',
+    hook: 'PreInvocation',
+    desc: 'Nudge toward filtered/paged output after a 25K+ token tool step.',
+  },
+  heavyContextSubagentNudge: {
+    label: 'Heavy-context subagent nudge',
+    hook: 'PreInvocation',
+    desc: 'Suggest delegating research at 150K+ context growing 5K+/turn.',
+  },
+  quotaPressureNudge: {
+    label: 'Quota pressure nudge',
+    hook: 'PreInvocation',
+    desc: 'Keep steps lean when active model group has <= 20% 5h/weekly quota.',
+  },
+  selfInspectionSkill: {
+    label: 'Self-inspection CLI',
+    hook: 'Skill',
+    desc: 'Unlock the context-intelligence skill local CLI.',
+  },
+};
+
+export const BETA_ITEMS = BETA_FLAGS.map((flag) => ({
+  flag,
+  ...(BETA_META[flag] || { label: flag, hook: '-', desc: '' }),
+}));
+
+const APP_ALIASES = {
+  cli: 'antigravity-cli',
+  app: 'antigravity',
+  ide: 'antigravity-ide',
+};
+
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const CTRL_RE = /[\x00-\x1f\x7f-\x9f]/g;
+
+export function sanitizeTerminalText(str) {
+  return String(str ?? '')
+    .replace(ANSI_RE, '')
+    .replace(CTRL_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isWideCodePoint(cp) {
+  if (cp < 0x1100) return false;
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+function isZeroWidthCodePoint(cp) {
+  return (
+    cp === 0x200d ||
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f)
+  );
+}
+
+function segmentDisplayWidth(seg) {
+  let w = 0;
+  for (const ch of seg) {
+    const cp = ch.codePointAt(0);
+    if (cp == null || isZeroWidthCodePoint(cp)) continue;
+    w += isWideCodePoint(cp) ? 2 : 1;
+  }
+  return w;
+}
+
+const GRAPHEME_SEGMENTER = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+
+function splitGraphemes(text) {
+  if (!GRAPHEME_SEGMENTER) return [...text];
+  return [...GRAPHEME_SEGMENTER.segment(text)].map((s) => s.segment);
+}
+
+export const ANSI = {
+  reset: '\x1b[0m',
+  bold: '\x1b[1m',
+  dim: '\x1b[2m',
+  inverse: '\x1b[7m',
+  red: '\x1b[31m',
+  green: '\x1b[32m',
+  yellow: '\x1b[33m',
+  blue: '\x1b[34m',
+  magenta: '\x1b[35m',
+  cyan: '\x1b[36m',
+  gray: '\x1b[90m',
+  fg256: (n) => `\x1b[38;5;${n}m`,
+};
+
+export function paint(text, code, useColor = true) {
+  const s = String(text ?? '');
+  if (!useColor || !code || !s) return s;
+  return `${code}${s}${ANSI.reset}`;
+}
+
+export function stripAnsi(str) {
+  return String(str ?? '').replace(ANSI_RE, '');
+}
+
+export function visibleLen(str) {
+  const plain = stripAnsi(str);
+  let width = 0;
+  for (const seg of splitGraphemes(plain)) {
+    width += segmentDisplayWidth(seg);
+  }
+  return width;
+}
+
+export function truncateVisible(str, maxWidth) {
+  const limit = Math.max(0, Math.floor(Number(maxWidth) || 0));
+  if (limit === 0) return '';
+  const raw = String(str ?? '');
+  if (visibleLen(raw) <= limit) return raw;
+
+  let out = '';
+  let vis = 0;
+  let i = 0;
+  let sawAnsi = false;
+  const target = limit > 1 ? limit - 1 : limit;
+
+  while (i < raw.length && vis < target) {
+    if (raw[i] === '\x1b' && raw[i + 1] === '[') {
+      const end = raw.indexOf('m', i + 2);
+      if (end > i) {
+        out += raw.slice(i, end + 1);
+        i = end + 1;
+        sawAnsi = true;
+        continue;
+      }
+    }
+    const nextEsc = raw.indexOf('\x1b', i);
+    const chunk = nextEsc === -1 ? raw.slice(i) : raw.slice(i, nextEsc);
+    let consumed = 0;
+    let stopped = false;
+    for (const seg of splitGraphemes(chunk)) {
+      const w = segmentDisplayWidth(seg);
+      if (vis + w > target) {
+        stopped = true;
+        break;
+      }
+      out += seg;
+      vis += w;
+      consumed += seg.length;
+    }
+    i += consumed;
+    if (stopped) break;
+  }
+  if (limit > 1) out += '…';
+  if (sawAnsi) out += ANSI.reset;
+  return out;
+}
+
+export function padVisible(str, width, align = 'left') {
+  const target = Math.max(0, Math.floor(Number(width) || 0));
+  const clipped = truncateVisible(str, target);
+  const gap = Math.max(0, target - visibleLen(clipped));
+  if (gap === 0) return clipped;
+  const spaces = ' '.repeat(gap);
+  if (align === 'right') return spaces + clipped;
+  if (align === 'center') {
+    const left = Math.floor(gap / 2);
+    return ' '.repeat(left) + clipped + ' '.repeat(gap - left);
+  }
+  return clipped + spaces;
+}
+
+export function fmtTok(n) {
+  const v = Math.max(0, Math.round(Number(n) || 0));
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(v >= 10_000_000 ? 1 : 2).replace(/\.?0+$/, '')}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(v >= 100_000 ? 0 : 1).replace(/\.0$/, '')}K`;
+  return String(v);
+}
+
+export function fmtLimit(n) {
+  const v = Number(n) || 200_000;
+  if (v >= 1_000_000) {
+    const m = v / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  return `${Math.round(v / 1_000)}K`;
+}
+
+export function fmtPct(frac) {
+  const n = Number(frac);
+  if (!Number.isFinite(n)) return '0%';
+  const pct = n * 100;
+  return `${pct >= 10 || pct === 0 ? pct.toFixed(0) : pct.toFixed(1)}%`;
+}
+
+export function fmtUsd(n, estimated = false) {
+  const val = Number(n);
+  if (!Number.isFinite(val)) return '$0.00';
+  const prefix = estimated ? '~$' : '$';
+  if (val > 0 && val < 0.01) return `${prefix}${val.toFixed(4)}`;
+  return `${prefix}${val.toFixed(2)}`;
+}
+
+export function fmtDuration(ms) {
+  const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins < 60) return remSec > 0 ? `${mins}m${String(remSec).padStart(2, '0')}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return remMin > 0 ? `${hrs}h${remMin}m` : `${hrs}h`;
+}
+
+export function fmtClock(ms) {
+  const totalSec = Math.max(0, Math.ceil((Number(ms) || 0) / 1000));
+  if (totalSec >= 3600) {
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    return m > 0 ? `${h}h${m}m` : `${h}h`;
+  }
+  return `${Math.floor(totalSec / 60)}:${String(totalSec % 60).padStart(2, '0')}`;
+}
+
+export function fmtRelTime(mtimeMs, nowMs = Date.now()) {
+  const sec = Math.max(0, Math.floor((nowMs - Number(mtimeMs || 0)) / 1000));
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  return `${Math.floor(hr / 24)}d ago`;
+}
+
+export function fmtBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
+export function friendlyAppLabel(appName) {
+  const key = String(appName || '').toLowerCase();
+  if (key === 'antigravity-cli') return 'CLI';
+  if (key === 'antigravity') return 'App';
+  if (key === 'antigravity-ide') return 'IDE';
+  return String(appName || '');
+}
+
+export function matchesAppFilter(dirPath, app = 'all') {
+  const filter = String(app || 'all').trim().toLowerCase();
+  if (!filter || filter === 'all') return true;
+  if (!dirPath) return false;
+  const targetName = APP_ALIASES[filter] || filter;
+  return basename(resolve(dirPath)).toLowerCase() === targetName;
+}
+
+export function resolveAppDataDirs({ appDataDirs = [], app = 'all', env = process.env, home = homedir() } = {}) {
+  const dirs = [];
+  if (appDataDirs.length > 0) {
+    for (const d of appDataDirs) {
+      const resolved = resolve(d);
+      if (!dirs.includes(resolved)) dirs.push(resolved);
+    }
+  } else {
+    for (const d of findAppDataDirs({ env, home })) {
+      if (!dirs.includes(d)) dirs.push(d);
+    }
+  }
+  const filter = String(app || 'all').trim().toLowerCase();
+  if (!filter || filter === 'all') return dirs;
+  const targetName = APP_ALIASES[filter] || filter;
+  return dirs.filter((d) => basename(d).toLowerCase() === targetName);
+}
+
+export function resolveLimit(snap, limitSetting = 'auto') {
+  const n = Number(limitSetting);
+  if (limitSetting && limitSetting !== 'auto' && Number.isFinite(n) && n > 0) return n;
+  return effectiveContextLimit(snap);
+}
+
+export function resolveCompactTarget(compactSetting = 'auto', limit = 0, snap = null) {
+  const s = String(compactSetting || 'auto');
+  if (s === 'off') return null;
+  if (s === 'auto') return clampCompactionPlan(snap?.compactionPlan, limit)?.target ?? null;
+  if (s.startsWith('pct:')) {
+    const pct = Number(s.slice(4));
+    return Number.isFinite(pct) && pct > 0 && limit > 0 ? Math.round((limit * pct) / 100) : null;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+const MISS_FIELDS = {
+  ttl_expired: 'ttlExpired',
+  likely_ttl_expired: 'likelyTtlExpired',
+  cache_evicted: 'evicted',
+  cache_miss: 'unknown',
+};
+
+export function applyManualTtl(snap, ttlSetting = 'auto') {
+  const manualMs = ttlSetting && ttlSetting !== 'auto' ? Number(ttlSetting) : 0;
+  if (!(manualMs > 0) || !Array.isArray(snap?.turns)) return snap;
+  const busts = snap.cache?.busts || {};
+  const counts = {
+    ttlExpired: busts.ttlExpired || 0,
+    likelyTtlExpired: busts.likelyTtlExpired || 0,
+    evicted: busts.evicted || 0,
+    unknown: busts.unknown || 0,
+  };
+  const turns = snap.turns.map((t) => {
+    if (!t?.missUnattributed) return t;
+    const gap = t.gapMs;
+    const cacheEvent =
+      gap == null || !Number.isFinite(gap)
+        ? 'cache_miss'
+        : gap >= manualMs
+          ? 'ttl_expired'
+          : gap >= manualMs * 0.8
+            ? 'likely_ttl_expired'
+            : 'cache_evicted';
+    if (MISS_FIELDS[t.cacheEvent]) {
+      counts[MISS_FIELDS[t.cacheEvent]] = Math.max(0, counts[MISS_FIELDS[t.cacheEvent]] - 1);
+    }
+    counts[MISS_FIELDS[cacheEvent]] += 1;
+    return { ...t, cacheEvent, missTtlMs: manualMs, missTtlSource: 'manual' };
+  });
+  return { ...snap, turns, cache: { ...(snap.cache || {}), manualTtlMs: manualMs, busts: { ...busts, ...counts } } };
+}
+
+export function evaluateCacheWarmth(snap, nowMs = Date.now()) {
+  const cache = snap?.cache || {};
+  const ttl = cache.ttl || null;
+  const manualMs = Number(cache.manualTtlMs) || 0;
+  const regime = manualMs > 0 ? 'fixed' : ttl?.regime === 'variable' ? 'variable' : 'fixed';
+  const ttlMs = manualMs > 0 ? manualMs : Math.max(1, Number(ttl?.ttlMs) || DEFAULT_TTL_MS);
+
+  if (cache.compacted) {
+    return { state: 'reset', short: 'reset', label: 'Reset after compact', ttlMs, regime };
+  }
+  if ((snap?.turnCount || 0) <= 1 && (cache.cachedPrefix || 0) === 0) {
+    return { state: 'warming', short: 'warming', label: 'Warming', ttlMs, regime };
+  }
+  const last = Number(cache.lastTurnMs) || 0;
+  if (!last) {
+    return { state: 'unknown', short: '', label: 'Unknown', ttlMs, regime };
+  }
+  const elapsedMs = Math.max(0, nowMs - last);
+
+  if (regime === 'variable') {
+    const prob = predictCacheWarmProbability(elapsedMs, ttl);
+    const pct = Math.round(prob * 100);
+    if (pct >= 70) return { state: 'warm', short: `~${pct}%`, label: `~${pct}% likely warm`, ttlMs, regime };
+    if (pct >= 35) return { state: 'expiring', short: `~${pct}%`, label: `~${pct}% likely warm`, ttlMs, regime };
+    return { state: 'cold', short: 'cold', label: `Likely cold (${fmtDuration(elapsedMs)} idle)`, ttlMs, regime };
+  }
+
+  const remMs = ttlMs - elapsedMs;
+  if (remMs > 0) {
+    const warnMs = Math.min(60_000, ttlMs * 0.2);
+    return {
+      state: remMs <= warnMs ? 'expiring' : 'warm',
+      short: fmtClock(remMs),
+      label: `Warm · ~${fmtClock(remMs)} left`,
+      ttlMs,
+      regime,
+    };
+  }
+  const pastMs = elapsedMs - ttlMs;
+  if (pastMs < 60_000) return { state: 'cold', short: 'cold', label: 'Expired', ttlMs, regime };
+  return { state: 'cold', short: 'cold', label: `Cold (${fmtDuration(pastMs)} past TTL)`, ttlMs, regime };
+}
+
+export function evaluateCompaction(snap, limit, compactSetting = 'auto', nowMs = Date.now()) {
+  if (!snap || !snap.hasData) {
+    return {
+      status: 'unknown',
+      label: '',
+      target: null,
+      countdownKind: null,
+      plan: null,
+      turnsLeft: null,
+      reasons: [],
+      urgent: false,
+    };
+  }
+  const s = String(compactSetting || 'auto');
+  if (s === 'off') {
+    const turnsLeft = snap.compactedPending ? null : estimateTurnsToTarget(snap.growth, limit);
+    return {
+      status: 'off',
+      label: 'Off',
+      target: null,
+      countdownKind: turnsLeft ? 'full' : null,
+      plan: null,
+      turnsLeft,
+      reasons: [],
+      urgent: false,
+    };
+  }
+
+  const plan = s === 'auto' ? clampCompactionPlan(snap.compactionPlan, limit) : null;
+  const target = resolveCompactTarget(s, limit, snap);
+  const ctx = Number(snap.currentContext) || 0;
+  const belowFloor = Boolean(plan?.floorAboveCap);
+  const reached = target != null && ctx >= target && !belowFloor;
+  const inBand = plan ? !belowFloor && ctx >= plan.lo : false;
+  const warmth = evaluateCacheWarmth(snap, nowMs);
+  const reasons = [];
+  if (!reached && inBand && !snap.compactedPending) {
+    if (Number(snap.cache?.lastTurnMs) > 0 && warmth.state === 'cold') {
+      reasons.push('cache cold');
+    }
+    const dead = Number(snap.deadWeight?.totalTokens) || 0;
+    if (ctx > 0 && dead / ctx >= 0.15) {
+      reasons.push(`${fmtTok(dead)} reclaimable`);
+    }
+  }
+
+  const countdownTarget = belowFloor ? null : target;
+  const turnsLeft = snap.compactedPending ? null : estimateTurnsToTarget(snap.growth, countdownTarget || limit);
+  const countdownKind = turnsLeft ? (countdownTarget ? 'compact' : 'full') : null;
+
+  let status = 'below_band';
+  let label = target != null ? `Target ${fmtLimit(target)}` : '';
+  if (belowFloor && target != null && ctx >= target) {
+    status = 'window_below_floor';
+    label = 'Window < floor';
+  } else if (reached) {
+    status = 'compact_ready';
+    label = 'Compact ready';
+  } else if (inBand && !snap.compactedPending && reasons.length > 0) {
+    status = 'good_window';
+    label = 'Cheap to compact';
+  } else if (inBand) {
+    status = 'in_band';
+    label = 'In compact band';
+  }
+
+  const urgent = status === 'compact_ready' || status === 'good_window' || (turnsLeft != null && turnsLeft.turns <= 3);
+  return { status, label, target, countdownKind, plan, turnsLeft, reasons, urgent };
+}
+
+export function describeTtl(ttl) {
+  const n = Number(ttl?.sampleCount) || 0;
+  const gaps = `${n} gap${n === 1 ? '' : 's'}`;
+  if (!ttl || ttl.source === 'prior') return `default ~5m (learning, ${gaps})`;
+  if (ttl.source === 'lower-bound') return `>= ${fmtDuration(ttl.longestWarmMs)} (no cold miss yet)`;
+  if (ttl.regime === 'variable') return `~${fmtDuration(ttl.ttlMs)} variable (${gaps})`;
+  return `~${fmtDuration(ttl.ttlMs)} learned (${gaps})`;
+}
+
+export function describeCacheEvent(turn) {
+  if (!turn?.cacheEvent) return '';
+  if (turn.cacheBreak?.label) return sanitizeTerminalText(turn.cacheBreak.label);
+  if (turn.bustCause) return sanitizeTerminalText(turn.bustCause);
+  const map = {
+    ttl_expired: 'TTL expired',
+    likely_ttl_expired: 'likely TTL expired',
+    cache_evicted: 'evicted before TTL',
+    cache_miss: 'cache miss',
+    prefix_mutated: 'prefix changed',
+    model_switch: 'model switch',
+    compacted: 'compacted',
+  };
+  return map[turn.cacheEvent] || sanitizeTerminalText(turn.cacheEvent);
+}
+
+export function formatPresetLabel(kind, value) {
+  const v = String(value || 'auto');
+  if (v === 'auto') return 'Auto';
+  if (v === 'off') return 'Off';
+  if (kind === 'ttl') {
+    const ms = Number(v);
+    return Number.isFinite(ms) && ms > 0 ? fmtDuration(ms) : 'Auto';
+  }
+  if (v.startsWith('pct:')) return `${v.slice(4)}%`;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? fmtLimit(n) : 'Auto';
+}
+
+export function renderSegmentedBar(breakdown = {}, usedTokens = 0, limit = 1, width = 20, { color = true, compactTarget = null } = {}) {
+  const w = Math.max(1, Math.floor(width));
+  const denom = Math.max(1, Number(limit) || 1);
+  const used = Math.max(0, Math.min(denom, Number(usedTokens) || 0));
+  const usedCells = Math.min(w, Math.round((used / denom) * w));
+
+  const entries = CATEGORIES.map((c) => ({
+    ...c,
+    tokens: Math.max(0, Number(breakdown?.[c.key]) || 0),
+  }))
+    .filter((c) => c.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens);
+
+  const totalBreakdown = entries.reduce((sum, e) => sum + e.tokens, 0);
+  const cells = [];
+
+  if (usedCells > 0 && totalBreakdown > 0) {
+    let remaining = usedCells;
+    for (let i = 0; i < entries.length && remaining > 0; i += 1) {
+      const e = entries[i];
+      const share = i === entries.length - 1 ? remaining : Math.round((e.tokens / totalBreakdown) * usedCells);
+      const count = Math.min(remaining, Math.max(share > 0 ? share : 0, i === 0 && usedCells > 0 ? 1 : 0));
+      for (let k = 0; k < count; k += 1) {
+        cells.push({ ch: '█', code: ANSI.fg256(e.color256) });
+      }
+      remaining -= count;
+    }
+    while (cells.length < usedCells) {
+      cells.push({ ch: '█', code: ANSI.fg256(entries[0].color256) });
+    }
+  } else {
+    for (let k = 0; k < usedCells; k += 1) {
+      cells.push({ ch: '█', code: ANSI.blue });
+    }
+  }
+
+  while (cells.length < w) {
+    cells.push({ ch: '░', code: ANSI.gray });
+  }
+
+  if (compactTarget != null && compactTarget > 0 && compactTarget < denom && w >= 8) {
+    const idx = Math.max(1, Math.min(w - 2, Math.round((compactTarget / denom) * w)));
+    cells[idx] = { ch: '│', code: ANSI.yellow };
+  }
+
+  return cells.map((c) => paint(c.ch, c.code, color)).join('');
+}
+
+// ---- Shared CLI display config (persisted across statusline & TUI) ---------
+
+export function cliConfigPath({ env = process.env, home = homedir() } = {}) {
+  return env.AGY_CTX_CLI_CONFIG || join(home, '.gemini', 'context-monitor-cli.json');
+}
+
+export function normalizeCliConfig(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  const limit = LIMIT_SET.has(String(obj.limit)) ? String(obj.limit) : 'auto';
+  const compactAt = COMPACT_SET.has(String(obj.compactAt)) ? String(obj.compactAt) : 'auto';
+  const ttl = TTL_SET.has(String(obj.ttl)) ? String(obj.ttl) : 'auto';
+  return { limit, compactAt, ttl };
+}
+
+export function loadCliConfig({ env = process.env, home = homedir() } = {}) {
+  try {
+    const raw = JSON.parse(readFileSync(cliConfigPath({ env, home }), 'utf8'));
+    return normalizeCliConfig(raw);
+  } catch {
+    return normalizeCliConfig({});
+  }
+}
+
+function atomicWriteJson(filePath, data) {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const rand = Math.random().toString(36).slice(2, 8);
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${rand}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  renameSync(tmp, filePath);
+}
+
+export function saveCliConfig(patch = {}, { env = process.env, home = homedir() } = {}) {
+  const current = loadCliConfig({ env, home });
+  const next = normalizeCliConfig({ ...current, ...(patch || {}) });
+  atomicWriteJson(cliConfigPath({ env, home }), next);
+  return next;
+}
+
+// ---- Session beacon correlation (statusline -> TUI) ------------------------
+
+const MAX_BEACON_CWDS = 16;
+
+export function detectTerminalKey(env = process.env) {
+  const keys = [
+    ['TMUX_PANE', 'tmux'],
+    ['WEZTERM_PANE', 'wezterm'],
+    ['KITTY_WINDOW_ID', 'kitty'],
+    ['ZELLIJ_PANE_ID', 'zellij'],
+    ['ITERM_SESSION_ID', 'iterm'],
+    ['TERM_SESSION_ID', 'term'],
+    ['WT_SESSION', 'wt'],
+  ];
+  for (const [envVar, prefix] of keys) {
+    const val = String(env?.[envVar] || '').trim();
+    if (val) return `${prefix}:${val}`;
+  }
+  return '';
+}
+
+export function beaconPath({ env = process.env, home = homedir() } = {}) {
+  return env.AGY_CTX_CLI_BEACON || join(home, '.gemini', 'context-monitor-cli-beacon.json');
+}
+
+function normalizeCwdKey(cwd) {
+  const s = String(cwd || '').trim();
+  if (!s) return '';
+  return resolve(s).replace(/[/\\]+$/, '');
+}
+
+function beaconEntriesDir(file) {
+  return `${file}.d`;
+}
+
+function hashBeaconKey(key) {
+  return createHash('sha256').update(String(key)).digest('hex').slice(0, 24);
+}
+
+function readJsonFile(filePath) {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function pruneBeaconEntries(dir, prefix, maxEntries = MAX_BEACON_CWDS) {
+  try {
+    const names = readdirSync(dir).filter((n) => n.startsWith(prefix) && n.endsWith('.json'));
+    if (names.length <= maxEntries) return;
+    const entries = names.map((name) => {
+      const p = join(dir, name);
+      const data = readJsonFile(p);
+      return { path: p, updatedAtMs: Number(data?.updatedAtMs) || 0 };
+    });
+    entries
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+      .slice(maxEntries)
+      .forEach((it) => {
+        try {
+          unlinkSync(it.path);
+        } catch {
+          // Ignore concurrent unlink races.
+        }
+      });
+  } catch {
+    // Ignore directory read errors.
+  }
+}
+
+export function writeSessionBeacon(
+  { conversationId = '', transcriptPath = '', cwd = '', terminalKey, nowMs = Date.now() } = {},
+  { env = process.env, home = homedir() } = {},
+) {
+  if (!conversationId && !transcriptPath) return null;
+  const file = beaconPath({ env, home });
+  const entriesDir = beaconEntriesDir(file);
+
+  const normCwd = normalizeCwdKey(cwd);
+  const termKey = terminalKey !== undefined ? String(terminalKey || '') : detectTerminalKey(env);
+  const entry = {
+    conversationId: String(conversationId || ''),
+    transcriptPath: String(transcriptPath || ''),
+    cwd: normCwd,
+    terminalKey: termKey,
+    updatedAtMs: Number(nowMs) || Date.now(),
+  };
+
+  // Write per-pane and per-cwd entries as independent atomic files so
+  // concurrent statusline refreshes never lose each other's updates.
+  try {
+    if (termKey) {
+      atomicWriteJson(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`), entry);
+      pruneBeaconEntries(entriesDir, 't-', MAX_BEACON_CWDS);
+    }
+    if (normCwd) {
+      atomicWriteJson(join(entriesDir, `c-${hashBeaconKey(normCwd)}.json`), entry);
+      pruneBeaconEntries(entriesDir, 'c-', MAX_BEACON_CWDS);
+    }
+  } catch {
+    // Never fail statusline if beacon path is read-only.
+  }
+
+  let existing = { latest: null, byCwd: {}, byTerminal: {} };
+  const parsed = readJsonFile(file);
+  if (parsed) {
+    existing = {
+      latest: parsed.latest || null,
+      byCwd: parsed.byCwd && typeof parsed.byCwd === 'object' ? { ...parsed.byCwd } : {},
+      byTerminal: parsed.byTerminal && typeof parsed.byTerminal === 'object' ? { ...parsed.byTerminal } : {},
+    };
+  }
+  existing.latest = entry;
+  if (termKey) {
+    existing.byTerminal[termKey] = entry;
+    const tKeys = Object.keys(existing.byTerminal);
+    if (tKeys.length > MAX_BEACON_CWDS) {
+      tKeys
+        .sort((a, b) => (existing.byTerminal[b]?.updatedAtMs || 0) - (existing.byTerminal[a]?.updatedAtMs || 0))
+        .slice(MAX_BEACON_CWDS)
+        .forEach((k) => {
+          delete existing.byTerminal[k];
+        });
+    }
+  }
+  if (normCwd) {
+    existing.byCwd[normCwd] = entry;
+    const cKeys = Object.keys(existing.byCwd);
+    if (cKeys.length > MAX_BEACON_CWDS) {
+      cKeys
+        .sort((a, b) => (existing.byCwd[b]?.updatedAtMs || 0) - (existing.byCwd[a]?.updatedAtMs || 0))
+        .slice(MAX_BEACON_CWDS)
+        .forEach((k) => {
+          delete existing.byCwd[k];
+        });
+    }
+  }
+
+  try {
+    atomicWriteJson(file, existing);
+  } catch {
+    // Never fail statusline if beacon path is read-only.
+  }
+  return entry;
+}
+
+function pickFresher(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return (Number(b.updatedAtMs) || 0) > (Number(a.updatedAtMs) || 0) ? b : a;
+}
+
+export function readSessionBeacon(
+  { cwd = process.cwd(), terminalKey, nowMs = Date.now(), maxCwdAgeMs = 30 * 60_000, maxGlobalAgeMs = 10 * 60_000 } = {},
+  { env = process.env, home = homedir() } = {},
+) {
+  const file = beaconPath({ env, home });
+  const entriesDir = beaconEntriesDir(file);
+  const parsed = readJsonFile(file);
+
+  const termKey = terminalKey !== undefined ? String(terminalKey || '') : detectTerminalKey(env);
+  if (termKey) {
+    const fileTerm = readJsonFile(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`));
+    const legacyTerm = parsed?.byTerminal && typeof parsed.byTerminal === 'object' ? parsed.byTerminal[termKey] : null;
+    const exactTerm = pickFresher(fileTerm, legacyTerm);
+    if (exactTerm && nowMs - (exactTerm.updatedAtMs || 0) <= maxCwdAgeMs) {
+      return { ...exactTerm, match: 'terminal' };
+    }
+  }
+
+  const normCwd = normalizeCwdKey(cwd);
+  if (normCwd) {
+    const fileCwd = readJsonFile(join(entriesDir, `c-${hashBeaconKey(normCwd)}.json`));
+    const legacyCwd = parsed?.byCwd && typeof parsed.byCwd === 'object' ? parsed.byCwd[normCwd] : null;
+    const exact = pickFresher(fileCwd, legacyCwd);
+    if (exact && nowMs - (exact.updatedAtMs || 0) <= maxCwdAgeMs) {
+      return { ...exact, match: 'cwd' };
+    }
+
+    const cwdCandidates = [];
+    try {
+      for (const name of readdirSync(entriesDir)) {
+        if (!name.startsWith('c-') || !name.endsWith('.json')) continue;
+        const v = readJsonFile(join(entriesDir, name));
+        if (v?.cwd) cwdCandidates.push([v.cwd, v]);
+      }
+    } catch {
+      // Directory may not exist yet.
+    }
+    if (parsed?.byCwd && typeof parsed.byCwd === 'object') {
+      for (const [k, v] of Object.entries(parsed.byCwd)) {
+        if (v) cwdCandidates.push([k, v]);
+      }
+    }
+
+    let bestAncestor = null;
+    for (const [k, v] of cwdCandidates) {
+      if (!v || nowMs - (v.updatedAtMs || 0) > maxCwdAgeMs) continue;
+      if (normCwd.startsWith(`${k}/`) || normCwd.startsWith(`${k}\\`)) {
+        if (
+          !bestAncestor ||
+          k.length > bestAncestor.key.length ||
+          (k.length === bestAncestor.key.length && (v.updatedAtMs || 0) > (bestAncestor.entry.updatedAtMs || 0))
+        ) {
+          bestAncestor = { key: k, entry: v };
+        }
+      }
+    }
+    if (bestAncestor) return { ...bestAncestor.entry, match: 'cwd' };
+  }
+
+  let latest = parsed?.latest || null;
+  try {
+    for (const name of readdirSync(entriesDir)) {
+      if (!name.endsWith('.json')) continue;
+      const v = readJsonFile(join(entriesDir, name));
+      if (v) latest = pickFresher(latest, v);
+    }
+  } catch {
+    // Directory may not exist yet.
+  }
+  if (latest && nowMs - (latest.updatedAtMs || 0) <= maxGlobalAgeMs) {
+    return { ...latest, match: 'recent' };
+  }
+  return null;
+}
