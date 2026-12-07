@@ -1,0 +1,229 @@
+// Moving an install made under the pre-2.0 id (context-monitor) to the
+// current one: which old copies it may touch, the settings rewrite, the
+// plugin_data copy, and the agy disable -> uninstall sequence.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  LEGACY_PLUGIN_NAME,
+  OUR_REPOS,
+  RETRY_MS,
+  copyPluginData,
+  legacyKind,
+  legacyPath,
+  migrateSettings,
+  needsMigration,
+  referencesLegacy,
+  rewriteLegacyPaths,
+  runMigration,
+  startMigration,
+  statePath,
+} from '../sidecars/context_monitor/migrate.mjs';
+import { PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
+
+const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
+
+/** A throwaway HOME with the current id installed, plus optionally an old copy. */
+function setup(t, { legacy = 'ours' } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'agy-migrate-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const plugins = join(home, '.gemini', 'config', 'plugins');
+  const root = join(plugins, PLUGIN_NAME);
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'plugin.json'), JSON.stringify({ name: PLUGIN_NAME, version: '2.0.0', repository: OUR_REPOS[0] }));
+  const old = legacyPath({ home });
+  if (legacy === 'ours' || legacy === 'ours-old-url' || legacy === 'foreign') {
+    mkdirSync(old, { recursive: true });
+    const repository = legacy === 'foreign' ? 'https://github.com/someone-else/context-monitor' : legacy === 'ours' ? OUR_REPOS[0] : `${OUR_REPOS[1]}.git`;
+    writeFileSync(join(old, 'plugin.json'), JSON.stringify({ name: LEGACY_PLUGIN_NAME, version: '1.4.1', repository }));
+  } else if (legacy === 'linked') {
+    const checkout = join(home, 'checkout');
+    mkdirSync(checkout, { recursive: true });
+    writeFileSync(join(checkout, 'plugin.json'), JSON.stringify({ name: LEGACY_PLUGIN_NAME, version: '1.4.1', repository: OUR_REPOS[0] }));
+    symlinkSync(checkout, old, DIR_LINK);
+  }
+  return { home, root, old };
+}
+
+/** agy stand-in: records each call; `uninstall` removes the old folder like agy does. */
+function fakeAgy({ home, fail = {} }) {
+  const calls = [];
+  const execFileImpl = (bin, args, opts, cb) => {
+    calls.push(args.join(' '));
+    assert.equal(opts.env.HOME, home, 'agy runs against the same HOME');
+    const verb = args[1];
+    if (fail[verb]) return setImmediate(() => cb(new Error(fail[verb]), '', fail[verb]));
+    if (verb === 'uninstall') rmSync(legacyPath({ home }), { recursive: true, force: true });
+    return setImmediate(() => cb(null, verb === 'uninstall' ? `Uninstalled plugin "${args[2]}"` : '', ''));
+  };
+  return { calls, execFileImpl };
+}
+
+const USER_STATUSLINE =
+  'node -e "const fs=require(\'fs\'),p=process.argv[1];if(fs.existsSync(p))import(require(\'url\').pathToFileURL(p).href).catch(()=>{})" "/Users/u/.gemini/config/plugins/context-monitor/cli/statusline.mjs"';
+
+test('the id changed, and only an old copy of this project is ours to move', (t) => {
+  assert.equal(PLUGIN_NAME, 'context-intelligence');
+  assert.notEqual(LEGACY_PLUGIN_NAME, PLUGIN_NAME);
+  assert.equal(legacyKind(setup(t)), 'ours');
+  assert.equal(legacyKind(setup(t, { legacy: 'ours-old-url' })), 'ours', 'pre-rename manifests carried the old repository URL');
+  assert.equal(legacyKind(setup(t, { legacy: 'foreign' })), 'foreign');
+  assert.equal(legacyKind(setup(t, { legacy: 'linked' })), 'linked', 'a symlinked checkout is a developer setup');
+  assert.equal(legacyKind(setup(t, { legacy: 'none' })), 'absent');
+  // A copy running from the old folder itself is not an "old install".
+  const { home, old } = setup(t);
+  assert.equal(legacyKind({ root: old, home }), 'self');
+});
+
+test('needsMigration: only the current install moves an old copy, at most every RETRY_MS', (t) => {
+  const { home, root, old } = setup(t);
+  const nowMs = 1_000_000_000;
+  assert.equal(needsMigration({ root, home, nowMs, env: {} }), true);
+  assert.equal(needsMigration({ root, home, nowMs, env: { AGY_CTX_NO_MIGRATE: '1' } }), false);
+  assert.equal(needsMigration({ root: old, home, nowMs, env: {} }), false, 'the old copy never moves itself');
+  assert.equal(needsMigration({ root: join(home, 'elsewhere'), home, nowMs, env: {} }), false, 'a copy agy does not run under the id');
+  writeFileSync(statePath({ home }), JSON.stringify({ lastAttemptMs: nowMs - 1000 }));
+  assert.equal(needsMigration({ root, home, nowMs, env: {} }), false);
+  assert.equal(needsMigration({ root, home, nowMs: nowMs + RETRY_MS, env: {} }), true);
+  for (const legacy of ['foreign', 'linked', 'none']) {
+    const s = setup(t, { legacy });
+    assert.equal(needsMigration({ ...s, nowMs, env: {} }), false, legacy);
+  }
+});
+
+test('rewriteLegacyPaths repoints only paths into the old install folder', () => {
+  assert.equal(
+    rewriteLegacyPaths(USER_STATUSLINE),
+    USER_STATUSLINE.replace('plugins/context-monitor/cli', 'plugins/context-intelligence/cli'),
+  );
+  assert.equal(rewriteLegacyPaths('node ~/.gemini/config/plugins/context-monitor/cli/statusline.mjs --lines 2'), 'node ~/.gemini/config/plugins/context-intelligence/cli/statusline.mjs --lines 2');
+  assert.equal(rewriteLegacyPaths('node C:\\Users\\u\\.gemini\\config\\plugins\\context-monitor\\cli\\statusline.mjs'), 'node C:\\Users\\u\\.gemini\\config\\plugins\\context-intelligence\\cli\\statusline.mjs');
+  for (const keep of [
+    '~/.gemini/context-monitor-beta.json',
+    '~/.gemini/config/plugins/context-monitor-bench/cli/statusline.mjs',
+    '/opt/plugins/context-monitor/cli/statusline.mjs',
+    'node ~/.gemini/config/plugins/context-monitor',
+  ]) {
+    assert.equal(rewriteLegacyPaths(keep), keep);
+    assert.equal(referencesLegacy(keep), false, keep);
+  }
+  assert.equal(referencesLegacy(USER_STATUSLINE), true);
+  assert.equal(referencesLegacy(USER_STATUSLINE), true, 'no lastIndex carry-over between calls');
+});
+
+test('migrateSettings rewrites the statusline once, keeps a backup and every other key', (t) => {
+  const { home } = setup(t);
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+  const original = { statusLine: { type: 'command', command: USER_STATUSLINE, enabled: true, stack_with_default: true }, trustedWorkspaces: ['/Users/u'] };
+  writeFileSync(file, JSON.stringify(original, null, 2));
+  const res = migrateSettings({ home });
+  assert.deepEqual(res, { rewritten: [file], stillReferenced: [] });
+  const after = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(after, { ...original, statusLine: { ...original.statusLine, command: rewriteLegacyPaths(USER_STATUSLINE) } });
+  assert.deepEqual(JSON.parse(readFileSync(`${file}.${LEGACY_PLUGIN_NAME}.bak`, 'utf8')), original);
+  // Nothing left to change: a second run is a no-op and the backup stays the original.
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [] });
+  assert.deepEqual(JSON.parse(readFileSync(`${file}.${LEGACY_PLUGIN_NAME}.bak`, 'utf8')), original);
+
+  // A file that isn't plain JSON is never rewritten, and keeps the old copy needed.
+  const jsonc = `// mine\n{ "statusLine": { "command": "node ~/.gemini/config/plugins/context-monitor/cli/statusline.mjs" }, }\n`;
+  writeFileSync(file, jsonc);
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [file] });
+  assert.equal(readFileSync(file, 'utf8'), jsonc);
+});
+
+test('copyPluginData copies each app\'s old plugin_data without overwriting', (t) => {
+  const { home } = setup(t);
+  for (const app of ['antigravity', 'antigravity-cli']) {
+    mkdirSync(join(home, '.gemini', app, 'plugin_data', LEGACY_PLUGIN_NAME, 'hooks'), { recursive: true });
+    writeFileSync(join(home, '.gemini', app, 'plugin_data', LEGACY_PLUGIN_NAME, 'hooks', 'a.json'), 'old');
+  }
+  const kept = join(home, '.gemini', 'antigravity-cli', 'plugin_data', PLUGIN_NAME, 'hooks', 'a.json');
+  mkdirSync(join(kept, '..'), { recursive: true });
+  writeFileSync(kept, 'new');
+  const copied = copyPluginData({ home });
+  assert.equal(copied.length, 2);
+  assert.equal(readFileSync(join(home, '.gemini', 'antigravity', 'plugin_data', PLUGIN_NAME, 'hooks', 'a.json'), 'utf8'), 'old');
+  assert.equal(readFileSync(kept, 'utf8'), 'new', 'state the new copy already wrote wins');
+});
+
+test('runMigration disables, copies, repoints the statusline, then uninstalls the old copy', async (t) => {
+  const { home, root, old } = setup(t);
+  mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+  const settings = join(home, '.gemini', 'antigravity-cli', 'settings.json');
+  writeFileSync(settings, JSON.stringify({ statusLine: { type: 'command', command: USER_STATUSLINE } }));
+  const agy = fakeAgy({ home });
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+  assert.equal(res.status, 'done', res.detail);
+  assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`, `plugin uninstall ${LEGACY_PLUGIN_NAME}`]);
+  assert.equal(existsSync(old), false);
+  assert.equal(existsSync(join(root, 'plugin.json')), true, 'the current copy is untouched');
+  assert.match(JSON.parse(readFileSync(settings, 'utf8')).statusLine.command, /plugins\/context-intelligence\/cli\/statusline\.mjs/);
+  assert.equal(JSON.parse(readFileSync(statePath({ home }), 'utf8')).status, 'done');
+  assert.equal(needsMigration({ root, home, nowMs: 5 + RETRY_MS, env: {} }), false, 'nothing left to move');
+});
+
+test('runMigration keeps the old copy disabled while settings still point into it', async (t) => {
+  const { home, root, old } = setup(t);
+  mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(join(home, '.gemini', 'antigravity-cli', 'settings.json'), '{ "statusLine": { "command": "node ~/.gemini/config/plugins/context-monitor/cli/statusline.mjs" }, }');
+  const agy = fakeAgy({ home });
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+  assert.equal(res.status, 'waiting');
+  assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`]);
+  assert.equal(existsSync(join(old, 'plugin.json')), true, 'the statusline path keeps working');
+});
+
+test('runMigration stops at a failed agy step and retries later', async (t) => {
+  const { home, root, old } = setup(t);
+  const disableFails = fakeAgy({ home, fail: { disable: 'boom' } });
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: disableFails.execFileImpl, nowMs: 5 });
+  assert.equal(res.status, 'failed');
+  assert.deepEqual(disableFails.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`], 'never uninstalls after a failed disable');
+  assert.equal(existsSync(old), true);
+  assert.equal(needsMigration({ root, home, nowMs: 6, env: {} }), false, 'throttled');
+  assert.equal(needsMigration({ root, home, nowMs: 5 + RETRY_MS, env: {} }), true, 'retried later');
+
+  const uninstallFails = fakeAgy({ home, fail: { uninstall: 'nope' } });
+  const res2 = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: uninstallFails.execFileImpl, nowMs: 7 });
+  assert.equal(res2.status, 'failed');
+  assert.match(res2.detail, /uninstall/);
+});
+
+test('runMigration never touches a symlinked, foreign or absent old copy, and holds a lock', async (t) => {
+  for (const legacy of ['linked', 'foreign', 'none']) {
+    const s = setup(t, { legacy });
+    const agy = fakeAgy({ home: s.home });
+    const res = await runMigration({ ...s, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl });
+    assert.equal(res.status, 'skipped', legacy);
+    assert.deepEqual(agy.calls, [], legacy);
+  }
+  const { home, root } = setup(t);
+  mkdirSync(join(home, '.gemini', '.context-intelligence-migration.lock'));
+  const agy = fakeAgy({ home });
+  const busy = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: Date.now() });
+  assert.equal(busy.status, 'skipped');
+  assert.deepEqual(agy.calls, []);
+});
+
+test('startMigration spawns a detached run only when one is needed', (t) => {
+  const spawned = [];
+  const spawnImpl = (cmd, args, opts) => {
+    spawned.push({ cmd, args, opts });
+    return { unref() {} };
+  };
+  const s = setup(t);
+  assert.equal(startMigration({ ...s, env: {}, spawnImpl }), true);
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].cmd, process.execPath);
+  assert.match(spawned[0].args[0], /migrate\.mjs$/);
+  assert.equal(spawned[0].args[1], '--run');
+  assert.equal(spawned[0].opts.detached, true);
+  assert.equal(startMigration({ ...setup(t, { legacy: 'linked' }), env: {}, spawnImpl }), false);
+  assert.equal(startMigration({ ...s, env: { AGY_CTX_NO_MIGRATE: '1' }, spawnImpl }), false);
+  assert.equal(spawned.length, 1);
+});

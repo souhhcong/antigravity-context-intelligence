@@ -48,7 +48,7 @@ async function loadSidecar(t, { parserSource } = {}) {
   const dir = join(root, 'sidecar');
   const src = join(repoDir, 'sidecars', 'context_monitor');
   mkdirSync(dir, { recursive: true });
-  for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'index.html', 'styles.css', 'app.js', 'package.json']) {
+  for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'migrate.mjs', 'index.html', 'styles.css', 'app.js', 'package.json']) {
     copyFileSync(join(src, f), join(dir, f));
   }
   // Deploy a different parser first (as an older install would have).

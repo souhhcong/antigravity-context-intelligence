@@ -1129,7 +1129,7 @@ if (args[0] === 'plugin' && args[1] === 'list') {
 const val = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };
 let convId = val('--conversation');
 // Like Antigravity: a plugin staged in the workspace's .agents/plugins/ loads and its hooks run.
-const staged = join(process.cwd(), '.agents', 'plugins', 'context-monitor-bench');
+const staged = join(process.cwd(), '.agents', 'plugins', 'context-intelligence-bench');
 const enabled = existsSync(join(staged, 'hooks.json'));
 const stagedManifest = enabled ? JSON.parse(readFileSync(join(staged, 'plugin.json'), 'utf8')) : null;
 const hookScript = enabled ? join(staged, 'hooks', 'context-hooks.mjs') : process.env.MOCK_GLOBAL_HOOK || '';
@@ -1234,8 +1234,8 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
     assert.equal(fullPair.controlRuns[0].pluginLoaded, false);
     assert.equal(fullPair.treatmentRuns[0].pluginLoaded, true);
     const pairCalls = readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(pairCalls.at(-1).stagedName, 'context-monitor-bench');
-    assert.equal(JSON.parse(readFileSync(join(repoDir, 'plugin.json'), 'utf8')).name, 'context-monitor');
+    assert.equal(pairCalls.at(-1).stagedName, 'context-intelligence-bench');
+    assert.equal(JSON.parse(readFileSync(join(repoDir, 'plugin.json'), 'utf8')).name, 'context-intelligence');
     for (const call of pairCalls) {
       assert.ok(!call.args.includes('--settings'), 'no undocumented settings keys');
     }
@@ -1259,13 +1259,17 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
     };
 
     // An enabled copy in the user's profile would load in both arms: refuse to run.
+    withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-intelligence', enabled: true, path: '/home/u/.gemini/config/plugins/context-intelligence' }]) }, () => {
+      assert.throws(() => runBenchmark(runArgs()), /installed and enabled in your profile .*agy plugin disable context-intelligence/);
+    });
+    withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-intelligence-bench', enabled: true, path: '/home/u/.gemini/config/plugins/context-intelligence-bench' }]) }, () => {
+      assert.throws(() => runBenchmark(runArgs()), /installed and enabled in your profile .*agy plugin disable context-intelligence-bench/);
+    });
+    // A copy still installed under the pre-2.0 id loads just the same.
     withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-monitor', enabled: true, path: '/home/u/.gemini/config/plugins/context-monitor' }]) }, () => {
       assert.throws(() => runBenchmark(runArgs()), /installed and enabled in your profile .*agy plugin disable context-monitor/);
     });
-    withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-monitor-bench', enabled: true, path: '/home/u/.gemini/config/plugins/context-monitor-bench' }]) }, () => {
-      assert.throws(() => runBenchmark(runArgs()), /installed and enabled in your profile .*agy plugin disable context-monitor-bench/);
-    });
-    withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-monitor', enabled: false }]) }, () => {
+    withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-intelligence', enabled: false }, { name: 'context-monitor', enabled: false }]) }, () => {
       assert.equal(runBenchmark(runArgs()).counts.treatment, 1);
     });
 
@@ -1322,8 +1326,8 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
     // Junctions need no admin rights on Windows and lstat as symlinks too.
     const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
     const outside = join(tempDir, 'outside');
-    mkdirSync(join(outside, 'plugins', 'context-monitor'), { recursive: true });
-    writeFileSync(join(outside, 'plugins', 'context-monitor', 'keep.txt'), 'precious');
+    mkdirSync(join(outside, 'plugins', 'context-intelligence'), { recursive: true });
+    writeFileSync(join(outside, 'plugins', 'context-intelligence', 'keep.txt'), 'precious');
     const linkedBase = join(tempDir, 'linked');
     mkdirSync(linkedBase, { recursive: true });
     symlinkSync(outside, join(linkedBase, '.agents'), DIR_LINK);
@@ -1335,14 +1339,14 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
       (err) => err.message.includes(`Refusing to stage plugins under ${join(realpathSync(linkedBase), '.agents')}:`),
     );
     assert.equal(readFileSync(callsLog, 'utf8'), callsBefore, 'agy never ran');
-    assert.equal(readFileSync(join(outside, 'plugins', 'context-monitor', 'keep.txt'), 'utf8'), 'precious');
+    assert.equal(readFileSync(join(outside, 'plugins', 'context-intelligence', 'keep.txt'), 'utf8'), 'precious');
     // A symlink at the plugin path itself is unlinked, not followed.
     const linkedPlugin = join(tempDir, 'linked-plugin');
     mkdirSync(join(linkedPlugin, '.agents', 'plugins'), { recursive: true });
-    symlinkSync(join(outside, 'plugins', 'context-monitor'), join(linkedPlugin, '.agents', 'plugins', 'context-monitor'), DIR_LINK);
+    symlinkSync(join(outside, 'plugins', 'context-intelligence'), join(linkedPlugin, '.agents', 'plugins', 'context-intelligence'), DIR_LINK);
     const unlinked = runBenchmark(runArgs(['--worktree-base', linkedPlugin, '--max-usd', '5']));
     assert.equal(unlinked.counts.controlErrors + unlinked.counts.treatmentErrors, 0);
-    assert.equal(readFileSync(join(outside, 'plugins', 'context-monitor', 'keep.txt'), 'utf8'), 'precious');
+    assert.equal(readFileSync(join(outside, 'plugins', 'context-intelligence', 'keep.txt'), 'utf8'), 'precious');
 
     // Outside git, each arm runs in its own copy: the treatment's staged plugin
     // never reaches a later control, and the caller's folder is left untouched.
@@ -1375,7 +1379,7 @@ import { join } from 'node:path';
 const args = process.argv.slice(2);
 if (args[0] === 'plugin' && args[1] === 'list') { process.stdout.write('[]'); process.exit(0); }
 const val = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };
-const staged = join(process.cwd(), '.agents', 'plugins', 'context-monitor-bench');
+const staged = join(process.cwd(), '.agents', 'plugins', 'context-intelligence-bench');
 const enabled = existsSync(join(staged, 'hooks.json'));
 if (enabled) spawnSync(process.execPath, [join(staged, 'hooks', 'context-hooks.mjs'), 'PreInvocation'], { input: '{}', env: process.env });
 const convId = (enabled ? '22222222' : '11111111') + '-0000-4000-8000-' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0');
@@ -1478,7 +1482,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const args = process.argv.slice(2);
 if (args[0] === 'plugin' && args[1] === 'list') { process.stdout.write('[]'); process.exit(0); }
-const staged = join(process.cwd(), '.agents', 'plugins', 'context-monitor-bench');
+const staged = join(process.cwd(), '.agents', 'plugins', 'context-intelligence-bench');
 const enabled = existsSync(join(staged, 'hooks.json'));
 if (enabled) {
   spawnSync(process.execPath, [join(staged, 'hooks', 'context-hooks.mjs'), 'PreInvocation'], { input: '{}', env: process.env });
@@ -1533,7 +1537,7 @@ import { join } from 'node:path';
 const args = process.argv.slice(2);
 if (args[0] === 'plugin' && args[1] === 'list') { process.stdout.write('[]'); process.exit(0); }
 const val = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };
-const staged = join(process.cwd(), '.agents', 'plugins', 'context-monitor-bench');
+const staged = join(process.cwd(), '.agents', 'plugins', 'context-intelligence-bench');
 const enabled = existsSync(join(staged, 'hooks.json'));
 let convId = val('--conversation') || ((enabled ? '44444444' : '55555555') + '-0000-4000-8000-' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0'));
 const logsDir = join(${JSON.stringify(appDataDir)}, 'brain', convId, '.system_generated', 'logs');

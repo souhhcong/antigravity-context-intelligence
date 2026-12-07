@@ -23,6 +23,7 @@ import {
   parseTuiSlashCommand,
 } from '../hooks/context-hooks.mjs';
 import { PLUGIN_NAME, REPO_URL } from '../sidecars/context_monitor/updates.mjs';
+import { LEGACY_PLUGIN_NAME } from '../sidecars/context_monitor/migrate.mjs';
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(repo, p), 'utf8');
@@ -126,11 +127,15 @@ test('install paths and slash commands in docs use the plugin id agy installs un
     }
     for (const [, ns] of text.matchAll(/(?<![\w/])\/([\w.-]+):tui\b/g)) {
       commands++;
+      // The manual's migration note names the pre-2.0 command it replaces.
+      if (file === 'docs/MANUAL.md' && ns === LEGACY_PLUGIN_NAME) continue;
       assert.equal(ns, id, `${file} names slash command /${ns}:tui`);
     }
   }
   assert.ok(paths > 0 && commands > 0, 'found no install paths or /<id>:tui commands; did the extraction break?');
   assert.equal(parseTuiSlashCommand(`/${id}:tui`).matched, true, 'PreInvocation hook does not intercept /<id>:tui');
+  assert.equal(parseTuiSlashCommand(`/${LEGACY_PLUGIN_NAME}:tui`).matched, true, 'the pre-2.0 command stopped working');
+  assert.ok(manual.includes(`agy plugin uninstall ${LEGACY_PLUGIN_NAME}`), 'the manual no longer explains the move from the old id');
 });
 
 test('"zero npm dependencies": no manifest declares any, and code imports only node: builtins or host APIs', () => {

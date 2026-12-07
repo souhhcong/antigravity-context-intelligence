@@ -67,6 +67,8 @@ A read-only local Node sidecar (`sidecars/context_monitor/main.mjs`) with zero r
 
 **On v1.3.1 or earlier?** Those versions have no update check, so update once by hand by running the install command above again (`agy plugin install https://github.com/souhhcong/antigravity-context-intelligence`). It replaces your installed copy; from then on, the pane offers each new release.
 
+**Installed as `context-monitor` (before v2.0)?** agy names a plugin's folder and command prefix after its id in `plugin.json`, which changed from `context-monitor` to `context-intelligence`, so updating installs `plugins/context-intelligence` beside the old copy. The first time the new copy runs, it disables the old one, copies its `plugin_data`, points `plugins/context-monitor/` paths in `~/.gemini/antigravity-cli/settings.json` (your `/statusline` command) at the new folder (keeping a `settings.json.context-monitor.bak`), then runs `agy plugin uninstall context-monitor`. It leaves a symlinked checkout or another plugin that uses the id alone, keeps the old copy disabled while anything in `settings.json` still points into it, and records each attempt in `~/.gemini/context-intelligence-migration.json`. Set `AGY_CTX_NO_MIGRATE=1` to turn it off. Paths elsewhere (shell aliases, tmux bindings) need updating by hand, and `/context-intelligence:tui` replaces `/context-monitor:tui` (`/tui` works in both).
+
 The Antigravity IDE / VS Code companion extension ([`vscode-extension/`](../vscode-extension/README.md)) updates from the VS Code Marketplace or Open VSX on its own, so its pane has no update check. Each `.vsix` is also attached to the [latest release](https://github.com/souhhcong/antigravity-context-intelligence/releases/latest), or build one with `node vscode-extension/scripts/package-vsix.mjs`; a `.vsix` installed from a file doesn't update itself.
 
 ## CLI Statusline & TUI
@@ -75,17 +77,15 @@ For **Antigravity CLI (`agy`)**, the plugin bundles a zero-runtime-dependency, z
 
 ```bash
 # Inside agy: register the adaptive 1–2 line statusline
-/statusline node ~/.gemini/config/plugins/context-monitor/cli/statusline.mjs
+/statusline node ~/.gemini/config/plugins/context-intelligence/cli/statusline.mjs
 
 # Inside agy: open the 4-tab TUI directly with 0 LLM turns (accepts optional --split or --tab <name>)
-/context-monitor:tui
+/context-intelligence:tui
 
 # Or launch manually in a split pane / floating tmux popup (press q to dismiss)
-node ~/.gemini/config/plugins/context-monitor/cli/tui.mjs
-tmux display-popup -E -w 85% -h 85% "node ~/.gemini/config/plugins/context-monitor/cli/tui.mjs"
+node ~/.gemini/config/plugins/context-intelligence/cli/tui.mjs
+tmux display-popup -E -w 85% -h 85% "node ~/.gemini/config/plugins/context-intelligence/cli/tui.mjs"
 ```
-
-The install folder and the `/context-monitor:` command prefix come from the plugin's id in `plugin.json` (`context-monitor`), not from the repository name, so they stay `context-monitor` after the rename to Context Intelligence.
 
 - **Adaptive `/statusline`** — Line 1 shows a compact segmented context bar, usage %, compaction status, cache hit % + live TTL warmth, and cost. Line 2 appears automatically (`--lines auto`) only when actionable alerts fire (compact ready / cheap to compact, reclaimable waste, cache busts, quota pressure, or heavy subagents). Use `--lines 1` or `--lines 2` to force row count.
 - **Session beacon correlation** — When `agy` runs `cli/statusline.mjs`, it writes a small local beacon (`~/.gemini/context-monitor-cli-beacon.json`, override with `AGY_CTX_CLI_BEACON`) keyed by terminal pane ID (when available) and working directory so `cli/tui.mjs` follows the active `agy` session (or pin any session with `s` or `--conversation`).

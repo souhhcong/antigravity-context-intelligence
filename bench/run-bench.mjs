@@ -97,7 +97,7 @@ export function parseBenchArgs(argv = []) {
           model: '',
           effort: '',
           maxUsd: 1.0,
-          pluginName: 'context-monitor',
+          pluginName: 'context-intelligence',
           stageName: '',
           pluginSource: DEFAULT_PLUGIN_SOURCE,
           agyBin: 'agy',
@@ -222,7 +222,7 @@ export function benchUsageText() {
     '  --max-usd <amount>         Stop before starting new runs once USD reaches cap (default: 1.00)',
     '  --model <name>             Pin model for all runs',
     '  --effort <level>           Pin reasoning effort (low|medium|high|xhigh|max)',
-    '  --plugin-name <name>       Plugin name checked in user profile (default: context-monitor)',
+    '  --plugin-name <name>       Plugin name checked in user profile (default: context-intelligence)',
   '  --stage-name <name>        Directory/manifest name staged in treatment workspace (default: <plugin-name>-bench)',
     '  --plugin-source <dir>      Plugin checkout the treatment arm runs (default: this repository)',
     '  --agy-bin <path>           Path to agy CLI or mock script (default: agy)',
@@ -1892,7 +1892,7 @@ function invokeAgy(agyBin, args, cwd, env = process.env) {
 export function validatePluginName(name, flagName = '--plugin-name') {
   const n = String(name ?? '');
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(n) || n.includes('..')) {
-    throw new Error(`Invalid ${flagName} "${n}": use a single directory name such as context-monitor`);
+    throw new Error(`Invalid ${flagName} "${n}": use a single directory name such as context-intelligence`);
   }
   return n;
 }
@@ -1962,7 +1962,8 @@ export function assertPluginNotInstalled(opts) {
   } catch {
     throw new Error(`Could not read installed plugins with \`${opts.agyBin} plugin list --json\`: ${(res.stderr || res.stdout || '').trim()}`);
   }
-  const names = new Set([opts.pluginName, resolvedStageName(opts)]);
+  // A copy still installed under the pre-2.0 id loads just the same.
+  const names = new Set([opts.pluginName, resolvedStageName(opts), 'context-monitor']);
   const hit = (Array.isArray(list) ? list : []).find((p) => names.has(p?.name) && p?.enabled !== false);
   if (hit) {
     throw new Error(

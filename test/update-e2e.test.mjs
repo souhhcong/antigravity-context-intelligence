@@ -18,7 +18,7 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { repoDir } from './helpers/zip.mjs';
 import { findAgyBinary } from '../sidecars/context_monitor/parser.mjs';
-import { LATEST_RELEASE_API } from '../sidecars/context_monitor/updates.mjs';
+import { LATEST_RELEASE_API, PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
 
 const E2E = process.env.AGY_E2E === '1';
 const OLD_VERSION = '0.0.1';
@@ -84,7 +84,7 @@ test(
     process.env.HOME = home;
     delete process.env.AGY_CTX_PLUGIN_DIR;
 
-    const pluginDir = join(home, '.gemini', 'config', 'plugins', 'context-monitor');
+    const pluginDir = join(home, '.gemini', 'config', 'plugins', PLUGIN_NAME);
     installOutdatedCopy(pluginDir);
 
     const before = globalThis.__e2eSidecarApps?.length || 0;
@@ -113,7 +113,7 @@ test(
     // 3. The install on disk is the release, and agy agrees.
     assert.equal(JSON.parse(readFileSync(join(pluginDir, 'plugin.json'), 'utf-8')).version, latest);
     const listed = JSON.parse(execFileSync(agy, ['plugin', 'list', '--json'], { env: { ...process.env, HOME: home }, encoding: 'utf-8' }));
-    const entry = listed.find((p) => p.name === 'context-monitor');
+    const entry = listed.find((p) => p.name === PLUGIN_NAME);
     assert.equal(entry?.version, latest);
     assert.equal(realpathSync(entry.path), realpathSync(pluginDir));
 

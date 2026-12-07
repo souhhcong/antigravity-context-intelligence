@@ -29,6 +29,7 @@ import {
 import { atomicWriteJson, fmtPct, fmtTok, isDirectEntrypoint } from '../cli/shared.mjs';
 import { evaluateCompactionStatus } from '../skills/context-intelligence/scripts/inspect.mjs';
 import { launchTui } from '../cli/launch-tui.mjs';
+import { startMigration } from '../sidecars/context_monitor/migrate.mjs';
 
 /** Every injected message starts with this, so the parser can name it as our own. */
 export const NUDGE_PREFIX = '[Context Intelligence]';
@@ -444,7 +445,7 @@ function eventFlags(event) {
 /** What to print when the hook has nothing to say for this event. */
 const TUI_TABS = new Set(['overview', 'history', 'cache', 'settings']);
 
-/** Parse `/context-monitor:tui` or `/tui` (with optional `--split` / `--tab <name>`). */
+/** Parse `/context-intelligence:tui`, the pre-2.0 `/context-monitor:tui`, or `/tui` (with optional `--split` / `--tab <name>`). */
 export function parseTuiSlashCommand(lastUserInput) {
   const raw = String(lastUserInput || '').trim();
   const envelopeMatch =
@@ -452,7 +453,7 @@ export function parseTuiSlashCommand(lastUserInput) {
       raw,
     );
   const cleaned = (envelopeMatch ? envelopeMatch[1] : raw).trim();
-  const m = /^\/(?:context-monitor:)?tui(?:\s+(.*))?$/i.exec(cleaned);
+  const m = /^\/(?:context-(?:intelligence|monitor):)?tui(?:\s+(.*))?$/i.exec(cleaned);
   if (!m) return null;
   let split = false;
   let tab = '';
@@ -604,6 +605,8 @@ export async function main(argv = process.argv.slice(2), { env = process.env } =
       // Probe only.
     }
   }
+  // Moves a copy installed under the pre-2.0 id, in the background (no-op once done).
+  startMigration({ env });
   let out;
   try {
     const raw = readStdin();

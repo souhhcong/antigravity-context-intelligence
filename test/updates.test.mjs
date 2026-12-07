@@ -10,6 +10,7 @@ import { bootApp, flush } from './helpers/dom.mjs';
 import {
   CHECK_TTL_MS,
   LATEST_RELEASE_API,
+  PLUGIN_NAME,
   REPO_URL,
   checkErrorText,
   checkForUpdate,
@@ -22,13 +23,13 @@ import {
 } from '../sidecars/context_monitor/updates.mjs';
 
 // A throwaway HOME with this plugin installed where agy puts it:
-// <home>/.gemini/config/plugins/context-monitor.
+// <home>/.gemini/config/plugins/<PLUGIN_NAME>.
 function pluginHome(t, version = '1.3.1') {
   const home = mkdtempSync(join(tmpdir(), 'agy-upd-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const plugin = join(home, '.gemini', 'config', 'plugins', 'context-monitor');
+  const plugin = join(home, '.gemini', 'config', 'plugins', PLUGIN_NAME);
   mkdirSync(plugin, { recursive: true });
-  writeFileSync(join(plugin, 'plugin.json'), JSON.stringify({ name: 'context-monitor', version }));
+  writeFileSync(join(plugin, 'plugin.json'), JSON.stringify({ name: PLUGIN_NAME, version }));
   return { home, plugin };
 }
 
@@ -73,6 +74,14 @@ test('installKind checks the path agy installs to: managed copy, symlinked check
   // Running from somewhere agy doesn't own, or nothing installed at all.
   assert.equal(installKind({ root: checkout, home }), 'unmanaged');
   assert.equal(installKind({ root: plugin, home: join(home, 'nowhere') }), 'unmanaged');
+
+  // A checkout still linked under the pre-2.0 id is a dev setup too, not "unmanaged".
+  const oldLinkHome = pluginHome(t);
+  rmSync(oldLinkHome.plugin, { recursive: true });
+  const oldCheckout = join(oldLinkHome.home, 'checkout');
+  mkdirSync(oldCheckout);
+  symlinkSync(oldCheckout, join(oldLinkHome.home, '.gemini', 'config', 'plugins', 'context-monitor'));
+  assert.equal(installKind({ root: oldCheckout, home: oldLinkHome.home }), 'linked');
 });
 
 test('checkForUpdate reports a newer release and asks GitHub at most once per TTL', async (t) => {

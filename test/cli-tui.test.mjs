@@ -345,6 +345,7 @@ test('PreInvocation hook intercepts /context-monitor:tui and /tui with 0 LLM tur
   };
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
+  assert.deepEqual(parseTuiSlashCommand('/context-intelligence:tui'), { matched: true, split: false, tab: '' });
   assert.deepEqual(parseTuiSlashCommand('/context-monitor:tui'), { matched: true, split: false, tab: '' });
   assert.deepEqual(parseTuiSlashCommand('/tui --split --tab cache'), { matched: true, split: true, tab: 'cache' });
   assert.deepEqual(
