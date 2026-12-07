@@ -42,6 +42,7 @@ export default [
   },
   {
     rules: {
+      'comma-spacing': 'error',
       // The code deliberately writes `let x = fallback; try { x = … } catch { x = fallback }`
       // so the fallback is visible where x is declared; this rule flags every one.
       'no-useless-assignment': 'off',

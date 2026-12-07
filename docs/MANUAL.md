@@ -59,7 +59,7 @@ The plugin bundles a `context-intelligence` skill ([`skills/context-intelligence
 
 ## How It Works
 
-A read-only local Node sidecar (`sidecars/context_monitor/main.mjs`) with zero npm dependencies finds the active conversation's transcript, parses its per-step token counts, and attributes context growth across categories. It makes **zero** LLM calls and **zero** network requests, except the GitHub release check that **Check for updates** makes (on by default; uncheck it under **Settings** to turn it off).
+A read-only local Node sidecar (`sidecars/context_monitor/main.mjs`) with zero runtime npm dependencies finds the active conversation's transcript, parses its per-step token counts, and attributes context growth across categories. It makes **zero** LLM calls and **zero** network requests, except the GitHub release check that **Check for updates** makes (on by default; uncheck it under **Settings** to turn it off).
 
 ### Updating
 
@@ -71,7 +71,7 @@ The Antigravity IDE / VS Code companion extension ([`vscode-extension/`](../vsco
 
 ## CLI Statusline & TUI
 
-For **Antigravity CLI (`agy`)**, the plugin bundles a zero-dependency, zero-network **1–2 line `/statusline` radar** (`cli/statusline.mjs`) and a **4-tab interactive companion TUI** (`cli/tui.mjs`):
+For **Antigravity CLI (`agy`)**, the plugin bundles a zero-runtime-dependency, zero-network **1–2 line `/statusline` radar** (`cli/statusline.mjs`) and a **4-tab interactive companion TUI** (`cli/tui.mjs`):
 
 ```bash
 # Inside agy: register the adaptive 1–2 line statusline

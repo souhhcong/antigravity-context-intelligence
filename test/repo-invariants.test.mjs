@@ -32,16 +32,6 @@ test('vscode-extension synced copies are generated at build time, not tracked in
   assert.equal(probe.stdout.trim(), '', `generated extension copies should not be tracked in git:\n${probe.stdout}`);
 });
 
-test('numeric lists keep a space after each comma', () => {
-  // Agents adding presets repeatedly wrote `400_000,512_000`; keep lists uniform.
-  for (const f of ['sidecars/context_monitor/app.js', 'sidecars/context_monitor/parser.mjs', 'vscode-extension/extension.cjs']) {
-    read(f).split('\n').forEach((line, i) => {
-      const code = line.replace(/\{\d+,\d*\}/g, '').replace(/'[^']*'|"[^"]*"|`[^`]*`/g, '');
-      assert.doesNotMatch(code, /[\d_],[\d]/, `${f}:${i + 1}: ${line.trim()}`);
-    });
-  }
-});
-
 test('agy plugin validate --strict passes and counts the hook, skills and sidecar', (t) => {
   const probe = spawnSync('agy', ['plugin', 'validate', '--strict', '--json', repoDir], { encoding: 'utf8' });
   if (probe.error) {
