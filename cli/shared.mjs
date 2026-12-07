@@ -757,15 +757,42 @@ export function writeSessionBeacon(
       if (cwdWriteOk) delete byCwd[normCwd];
       else byCwd[normCwd] = entry;
     }
-    const capMap = (map) =>
-      Object.fromEntries(
-        Object.entries(map)
-          .sort((a, b) => (Number(b[1]?.updatedAtMs) || 0) - (Number(a[1]?.updatedAtMs) || 0))
-          .slice(0, MAX_BEACON_CWDS),
-      );
+    const pruneFallbackMap = (map, prefix, keyField) => {
+      const entries = Object.entries(map);
+      if (entries.length === 0) return {};
+      const fileByKey = new Map();
+      const combined = [];
+      try {
+        for (const name of readdirSync(entriesDir)) {
+          if (!name.startsWith(prefix) || !name.endsWith('.json')) continue;
+          const v = readJsonFile(join(entriesDir, name));
+          if (!v) continue;
+          const ts = Number(v.updatedAtMs) || 0;
+          const k = v[keyField] ? String(v[keyField]) : name;
+          if (v[keyField]) fileByKey.set(k, Math.max(fileByKey.get(k) || 0, ts));
+          combined.push({ source: 'file', key: k, ts });
+        }
+      } catch {
+        // Directory may not exist or be unreadable.
+      }
+      for (const [k, v] of entries) {
+        if (!v) continue;
+        const ts = Number(v.updatedAtMs) || 0;
+        if (fileByKey.has(k) && fileByKey.get(k) >= ts) continue;
+        combined.push({ source: 'fallback', key: k, ts, entry: v });
+      }
+      combined.sort((a, b) => b.ts - a.ts);
+      const kept = {};
+      for (const item of combined.slice(0, MAX_BEACON_CWDS)) {
+        if (item.source === 'fallback') kept[item.key] = item.entry;
+      }
+      return kept;
+    };
     const next = { latest: entry };
-    if (Object.keys(byTerminal).length) next.byTerminal = capMap(byTerminal);
-    if (Object.keys(byCwd).length) next.byCwd = capMap(byCwd);
+    const keptTerm = pruneFallbackMap(byTerminal, 't-', 'terminalKey');
+    const keptCwd = pruneFallbackMap(byCwd, 'c-', 'cwd');
+    if (Object.keys(keptTerm).length) next.byTerminal = keptTerm;
+    if (Object.keys(keptCwd).length) next.byCwd = keptCwd;
     atomicWriteJson(file, next);
   } catch {
     // Never fail statusline if beacon path is read-only.

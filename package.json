@@ -7,7 +7,7 @@
     "lint:fix": "eslint . --fix",
     "test": "node --test",
     "test:bench": "node --test bench/bench.suite.mjs",
-    "test:all": "node --test 'test/*.test.mjs' bench/bench.suite.mjs"
+    "test:all": "npm test && npm run test:bench"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

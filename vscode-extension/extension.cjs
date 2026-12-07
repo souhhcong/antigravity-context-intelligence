@@ -30,6 +30,9 @@ function resolveMediaDir(extPath = __dirname) {
 }
 
 let loadedParser = null;
+function setParser(mod) {
+  loadedParser = mod;
+}
 function getParserSync(extPath = __dirname) {
   if (loadedParser) return loadedParser;
   try {
@@ -807,6 +810,7 @@ module.exports = {
   activate,
   deactivate,
   // Pure helpers, exported for tests.
+  setParser,
   buildStatusBarView,
   buildBridgeScript,
   cacheWarmth,

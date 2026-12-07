@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extDir } from './helpers/zip.mjs';
 import { bootApp } from './helpers/dom.mjs';
-import { effectiveContextLimit } from '../sidecars/context_monitor/parser.mjs';
+import * as parserMod from '../sidecars/context_monitor/parser.mjs';
+const { effectiveContextLimit } = parserMod;
 
 // Status bar text, tooltip and warning state of the VS Code extension: the
 // pure builder directly, then through activate() with live config changes.
@@ -66,7 +67,9 @@ function loadExtension(vscode) {
   const path = join(extDir, 'extension.cjs');
   delete require.cache[require.resolve(path)];
   try {
-    return require(path);
+    const ext = require(path);
+    ext.setParser?.(parserMod);
+    return ext;
   } finally {
     Module._load = originalLoad;
   }
