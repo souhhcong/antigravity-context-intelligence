@@ -53,6 +53,7 @@ jobs:
           node --check skills/context-intelligence/scripts/inspect.mjs
           node --check bench/run-bench.mjs
           node --check hooks/context-hooks.mjs
+          node --check scripts/validate-commit-msg.mjs
           node --check vscode-extension/extension.cjs
           node --check vscode-extension/scripts/package-vsix.mjs
           node --check vscode-extension/scripts/sync-shared.mjs

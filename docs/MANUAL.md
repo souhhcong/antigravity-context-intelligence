@@ -79,9 +79,12 @@ The Antigravity IDE / VS Code companion extension ([`vscode-extension/`](../vsco
 ## Development
 
 ```bash
+git config core.hooksPath .githooks
 node --test
 agy plugin validate --strict .
 ```
+
+Commits and PR titles must match `feat(<scope>): <description>` or `fix(<scope>): <description>` (optional `!` before `:` for breaking changes). Enabling `.githooks/commit-msg` above checks commits locally, and `.github/workflows/commit-lint.yml` enforces the same rule in CI.
 
 `test/update-e2e.test.mjs` checks **Update** end to end against the real GitHub release and `agy`, in a throwaway `HOME`. It needs network access, so it runs only when asked:
 
