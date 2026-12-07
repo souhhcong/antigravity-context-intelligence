@@ -14,11 +14,12 @@ export default [
   },
   js.configs.recommended,
   {
-    files: ['**/*.mjs', '**/*.js'],
+    // ES modules: Node built-ins only, no CommonJS (`require`, `__dirname`).
+    files: ['**/*.mjs'],
     languageOptions: {
       ecmaVersion: 'latest',
       sourceType: 'module',
-      globals: { ...globals.node },
+      globals: { ...globals.nodeBuiltin },
     },
   },
   {
@@ -31,8 +32,10 @@ export default [
   },
   {
     // Browser UI script served by the sidecar and the VS Code webview.
+    // Only browser globals: no block above matches .js, so Node's don't merge in.
     files: ['sidecars/context_monitor/app.js'],
     languageOptions: {
+      ecmaVersion: 'latest',
       sourceType: 'script',
       globals: { ...globals.browser, acquireVsCodeApi: 'readonly' },
     },
