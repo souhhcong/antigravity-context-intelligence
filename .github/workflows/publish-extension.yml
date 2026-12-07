@@ -1,7 +1,8 @@
 name: Publish Extension
 
-# Runs on every push to main. One job tests and packages the .vsix; three
-# independent jobs then publish that same file wherever it is missing:
+# Runs on pushes to main that touch a release manifest or this workflow (and on
+# manual dispatch). One job tests and packages the .vsix; three independent jobs
+# then publish that same file wherever it is missing:
 #   - Open VSX (skipped when the version is already there),
 #   - the `v<version>` GitHub release (skipped when the release already has the
 #     .vsix asset; creates the release if needed),
@@ -12,6 +13,11 @@ name: Publish Extension
 on:
   push:
     branches: [main]
+    paths:
+      - 'vscode-extension/package.json'
+      - 'plugin.json'
+      - 'sidecars/context_monitor/package.json'
+      - '.github/workflows/publish-extension.yml'
   workflow_dispatch:
 
 concurrency:

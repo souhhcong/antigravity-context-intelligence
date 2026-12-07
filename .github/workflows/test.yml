@@ -11,12 +11,16 @@ on:
       - '.gitignore'
       - '.github/workflows/wsl.yml'
       - '.github/workflows/publish-extension.yml'
+      - '.github/workflows/commit-lint.yml'
   pull_request:
     paths-ignore:
       - 'assets/*.png'
       - '.gitignore'
       - '.github/workflows/wsl.yml'
       - '.github/workflows/publish-extension.yml'
+      - '.github/workflows/commit-lint.yml'
+  schedule:
+    - cron: '23 6 * * 1' # Mondays 06:23 UTC (full Linux + Windows + macOS run)
   workflow_dispatch:
 
 # A new push to a PR cancels that PR's older run. On main every commit keeps its run.
@@ -29,22 +33,16 @@ defaults:
     shell: bash
 
 jobs:
-  test:
-    name: ${{ matrix.os }} / Node ${{ matrix.node-version }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      # PRs: both Node versions on Linux, plus Windows (path handling and WSL
-      # detection). main and manual runs: all 3 OSes x Node 22 and 24.
-      matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request'
-          && '[{"os":"ubuntu-latest","node-version":22},{"os":"ubuntu-latest","node-version":24},{"os":"windows-latest","node-version":24}]'
-          || '[{"os":"ubuntu-latest","node-version":22},{"os":"ubuntu-latest","node-version":24},{"os":"windows-latest","node-version":22},{"os":"windows-latest","node-version":24},{"os":"macos-latest","node-version":22},{"os":"macos-latest","node-version":24}]') }}
+  # Runs on every PR, push to main, weekly schedule and manual run.
+  # Both Node versions share one runner (~25s total -> 1 billed minute).
+  linux:
+    name: Ubuntu / Node 22 & 24
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: 22
       - name: Syntax check
         run: |
           node --check sidecars/context_monitor/parser.mjs
@@ -64,7 +62,12 @@ jobs:
             echo "::error::vscode-extension/ is out of sync with sidecars/context_monitor. Run 'node vscode-extension/scripts/sync-shared.mjs' and commit the result."
             exit 1
           fi
-      - name: Run unit tests (includes building, installing and activating the .vsix)
+      - name: Run unit tests (Node 22)
+        run: node --test
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Run unit tests (Node 24)
         run: node --test
       - name: Validate plugin (expects 1 skill, 1 sidecar, 1 hook)
         run: |
@@ -74,3 +77,33 @@ jobs:
           fi
           agy plugin validate --strict .
           agy plugin validate --json . | node -e "const r=JSON.parse(require('fs').readFileSync(0,'utf8')); const c=r.components; if (c.hooks!==1||c.skills!==1||c.sidecars!==1) { console.error(JSON.stringify(c)); process.exit(1); }"
+
+  # Runs on main pushes, weekly schedule and manual runs (skipped on PRs).
+  windows:
+    name: Windows / Node 24
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Run unit tests
+        run: node --test
+
+  # macOS runners cost 10x Ubuntu; run on weekly schedule, manual dispatch, and
+  # release pushes (commits modifying plugin.json).
+  macos:
+    name: macOS / Node 24
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && contains(toJSON(github.event.commits.*.modified), '"plugin.json"'))
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Run unit tests
+        run: node --test

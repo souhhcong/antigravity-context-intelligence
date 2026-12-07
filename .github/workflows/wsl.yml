@@ -1,62 +1,46 @@
 name: WSL
 
 # Real WSL reading a session written on the Windows side, running the whole
-# suite inside it. It costs ~1 min on a Windows runner, so it runs on main,
-# weekly and on demand. On a PR it runs only when the PR has the `wsl` label
-# (add it to any WSL fix; it re-runs on each push while the label stays) or
-# edits this workflow, so changes to it are tested first.
+# suite inside it. It costs ~1 min on a Windows runner, so it runs on main only
+# when WSL/platform/hook files change, weekly and on demand. On a PR it runs
+# only when the PR has the `wsl` label (evaluated at zero runner cost via job `if`).
 on:
   push:
     branches: [main]
+    paths:
+      - 'sidecars/context_monitor/parser.mjs'
+      - 'sidecars/context_monitor/main.mjs'
+      - 'vscode-extension/extension.cjs'
+      - 'vscode-extension/scripts/**'
+      - 'hooks/**'
+      - 'scripts/**'
+      - '.githooks/**'
+      - '.gitattributes'
+      - 'test/platform.test.mjs'
+      - 'test/extension.test.mjs'
+      - 'test/commit-msg.test.mjs'
+      - '.github/workflows/wsl.yml'
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   schedule:
     - cron: '17 6 * * 1' # Mondays 06:17 UTC
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 defaults:
   run:
     shell: bash
 
 jobs:
-  # Decides whether a PR event runs WSL. A `paths:` filter can't be used: it
-  # would also block runs started by adding the label.
-  gate:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: read
-    outputs:
-      run: ${{ steps.decide.outputs.run }}
-    steps:
-      - id: decide
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          ACTION: ${{ github.event.action }}
-          ADDED_LABEL: ${{ github.event.label.name }}
-          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'wsl') }}
-        run: |
-          run=false
-          if [ "$ACTION" = labeled ]; then
-            # Only the wsl label itself starts a run; other labels don't.
-            [ "$ADDED_LABEL" = wsl ] && run=true
-          elif [ "$HAS_LABEL" = true ]; then
-            run=true
-          else
-            # A file, not a pipe: with pipefail, grep -q exiting early would
-            # SIGPIPE gh and turn a match into a failure.
-            gh pr diff "$PR" --repo "$REPO" --name-only > changed.txt
-            grep -qx '.github/workflows/wsl.yml' changed.txt && run=true
-          fi
-          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
-
   wsl:
     name: WSL (Ubuntu 24.04) reading a Windows-side session
-    needs: gate
-    # gate is skipped outside PRs; !cancelled() lets this job run anyway.
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.gate.outputs.run == 'true') }}
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'wsl')) ||
+      (github.event.action == 'labeled' && github.event.label.name == 'wsl')
     runs-on: windows-latest
     env:
       SESSION_ID: dddddddd-1111-2222-3333-444444444444
