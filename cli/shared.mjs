@@ -724,42 +724,49 @@ export function writeSessionBeacon(
 
   // Write per-pane and per-cwd entries as independent atomic files so
   // concurrent statusline refreshes never lose each other's updates.
-  let entriesWriteFailed = false;
-  try {
-    if (termKey) {
+  let termWriteOk = false;
+  let cwdWriteOk = false;
+  if (termKey) {
+    try {
       atomicWriteJson(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`), entry);
+      termWriteOk = true;
       pruneBeaconEntries(entriesDir, 't-', MAX_BEACON_CWDS);
+    } catch {
+      // Fall back to main beacon JSON below.
     }
-    if (normCwd) {
+  }
+  if (normCwd) {
+    try {
       atomicWriteJson(join(entriesDir, `c-${hashBeaconKey(normCwd)}.json`), entry);
+      cwdWriteOk = true;
       pruneBeaconEntries(entriesDir, 'c-', MAX_BEACON_CWDS);
+    } catch {
+      // Fall back to main beacon JSON below.
     }
-  } catch {
-    entriesWriteFailed = true;
   }
 
   try {
-    if (entriesWriteFailed || (!termKey && !normCwd)) {
-      const existing = readJsonFile(file) || {};
-      const byTerminal = existing.byTerminal && typeof existing.byTerminal === 'object' ? { ...existing.byTerminal } : {};
-      const byCwd = existing.byCwd && typeof existing.byCwd === 'object' ? { ...existing.byCwd } : {};
-      if (entriesWriteFailed) {
-        if (termKey) byTerminal[termKey] = entry;
-        if (normCwd) byCwd[normCwd] = entry;
-      }
-      const capMap = (map) =>
-        Object.fromEntries(
-          Object.entries(map)
-            .sort((a, b) => (Number(b[1]?.updatedAtMs) || 0) - (Number(a[1]?.updatedAtMs) || 0))
-            .slice(0, MAX_BEACON_CWDS),
-        );
-      const next = { latest: entry };
-      if (Object.keys(byTerminal).length) next.byTerminal = capMap(byTerminal);
-      if (Object.keys(byCwd).length) next.byCwd = capMap(byCwd);
-      atomicWriteJson(file, next);
-    } else {
-      atomicWriteJson(file, { latest: entry });
+    const existing = readJsonFile(file) || {};
+    const byTerminal = existing.byTerminal && typeof existing.byTerminal === 'object' ? { ...existing.byTerminal } : {};
+    const byCwd = existing.byCwd && typeof existing.byCwd === 'object' ? { ...existing.byCwd } : {};
+    if (termKey) {
+      if (termWriteOk) delete byTerminal[termKey];
+      else byTerminal[termKey] = entry;
     }
+    if (normCwd) {
+      if (cwdWriteOk) delete byCwd[normCwd];
+      else byCwd[normCwd] = entry;
+    }
+    const capMap = (map) =>
+      Object.fromEntries(
+        Object.entries(map)
+          .sort((a, b) => (Number(b[1]?.updatedAtMs) || 0) - (Number(a[1]?.updatedAtMs) || 0))
+          .slice(0, MAX_BEACON_CWDS),
+      );
+    const next = { latest: entry };
+    if (Object.keys(byTerminal).length) next.byTerminal = capMap(byTerminal);
+    if (Object.keys(byCwd).length) next.byCwd = capMap(byCwd);
+    atomicWriteJson(file, next);
   } catch {
     // Never fail statusline if beacon path is read-only.
   }
