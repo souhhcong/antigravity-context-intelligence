@@ -137,10 +137,12 @@ test('install paths and slash commands in docs use the plugin id agy installs un
   assert.equal(parseTuiSlashCommand(`/${LEGACY_PLUGIN_NAME}:tui`).matched, true, 'the old command stopped working');
   assert.ok(manual.includes(`agy plugin uninstall ${LEGACY_PLUGIN_NAME}`), 'the manual no longer explains the move from the old id');
   // An old copy's Update checks the version in its own folder, which an install
-  // under the new id never changes: the manual must quote what it then says.
-  const stuck = read('sidecars/context_monitor/updates.mjs').match(/`(agy finished, but the installed version is still v)\$\{/)?.[1];
-  assert.ok(stuck, "updates.mjs no longer has the 'installed version is still' message");
-  assert.ok(manual.includes(`\`${stuck}1.4.1\``), 'the manual must say what the old Update button reports across the rename');
+  // under the new id never changes. The manual must quote what released
+  // v1.3.2-v1.4.1 updaters then say (fixed text: those builds can't change).
+  assert.ok(
+    manual.includes('`agy finished, but the installed version is still v<old version>. Try again.`'),
+    'the manual must say what the old Update button reports across the rename',
+  );
 });
 
 test('"zero npm dependencies": no manifest declares any, and code imports only node: builtins or host APIs', () => {

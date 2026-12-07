@@ -19,6 +19,7 @@ import {
   referencesLegacy,
   rewriteLegacyPaths,
   runMigration,
+  settingsStillReferenceLegacy,
   startMigration,
   statePath,
 } from '../sidecars/context_monitor/migrate.mjs';
@@ -341,4 +342,63 @@ test('a launch that fails after spawning does not crash the hook or sidecar', (t
   const child = Object.assign(new EventEmitter(), { unref() {} });
   assert.equal(startMigration({ ...setup(t), env: {}, spawnImpl: () => child }), true);
   assert.doesNotThrow(() => child.emit('error', Object.assign(new Error('spawn node ENOENT'), { code: 'ENOENT' })));
+});
+
+test('settings JSON is checked after decoding, so an escaped slash still counts', (t) => {
+  const { home } = setup(t);
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+  writeFileSync(file, '{"statusLine":{"command":"node \\/Users\\/u\\/.gemini\\/config\\/plugins\\/context-monitor\\/cli\\/statusline.mjs"}}');
+  assert.equal(settingsStillReferenceLegacy({ home }), true);
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [file], stillReferenced: [] });
+  assert.match(JSON.parse(readFileSync(file, 'utf8')).statusLine.command, /plugins\/context-intelligence\/cli/);
+  assert.equal(settingsStillReferenceLegacy({ home }), false);
+  const denied = () => {
+    throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+  };
+  assert.equal(settingsStillReferenceLegacy({ home, readFile: denied }), true, "can't tell, so keep the old copy");
+});
+
+test('plugin_data under a symlinked app folder is copied too', { skip: process.platform === 'win32' }, (t) => {
+  const { home } = setup(t);
+  const elsewhere = join(home, 'elsewhere', 'antigravity-cli');
+  mkdirSync(join(elsewhere, 'plugin_data', LEGACY_PLUGIN_NAME), { recursive: true });
+  writeFileSync(join(elsewhere, 'plugin_data', LEGACY_PLUGIN_NAME, 'state.json'), 'old');
+  symlinkSync(elsewhere, join(home, '.gemini', 'antigravity-cli'), DIR_LINK);
+  const { copied, failed } = copyPluginData({ home });
+  assert.deepEqual(failed, []);
+  assert.equal(copied.length, 1);
+  assert.equal(readFileSync(join(elsewhere, 'plugin_data', PLUGIN_NAME, 'state.json'), 'utf8'), 'old');
+});
+
+test('an old copy that cannot be inspected is not treated as gone', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, (t) => {
+  const { home, root } = setup(t);
+  const plugins = join(home, '.gemini', 'config', 'plugins');
+  chmodSync(plugins, 0o000);
+  let kind;
+  try {
+    kind = legacyKind({ root, home });
+  } finally {
+    chmodSync(plugins, 0o755);
+  }
+  assert.notEqual(kind, 'absent');
+  assert.notEqual(kind, 'ours');
+});
+
+test('the settings rewrite keeps the exact mode, whatever the umask', { skip: process.platform === 'win32' }, (t) => {
+  const { home } = setup(t);
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+  writeFileSync(file, JSON.stringify({ statusLine: { command: USER_STATUSLINE } }));
+  chmodSync(file, 0o664);
+  const prev = process.umask(0o077);
+  try {
+    assert.deepEqual(migrateSettings({ home }), { rewritten: [file], stillReferenced: [] });
+  } finally {
+    process.umask(prev);
+  }
+  assert.equal(statSync(file).mode & 0o777, 0o664);
+  assert.equal(statSync(`${file}.${LEGACY_PLUGIN_NAME}.bak`).mode & 0o777, 0o664);
 });

@@ -20,7 +20,7 @@
 // is logged and retried later (at most every RETRY_MS).
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -65,10 +65,26 @@ function readJson(path) {
   }
 }
 
+/** Sets a file's permission bits exactly (the umask can narrow a mode given at creation). */
+function keepMode(path, mode) {
+  if (mode !== undefined && process.platform !== 'win32') chmodSync(path, mode);
+}
+
 function writeAtomic(path, text, { mode } = {}) {
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, text, mode === undefined ? undefined : { mode });
+  keepMode(tmp, mode);
   renameSync(tmp, path);
+}
+
+/** Only "no such file" proves a path is gone; any other error (say, EACCES) does not. */
+function isGone(path) {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (err) {
+    return err?.code === 'ENOENT';
+  }
 }
 
 /**
@@ -82,8 +98,9 @@ export function legacyKind({ root = DEFAULT_ROOT, home = homedir() } = {}) {
   let st;
   try {
     st = lstatSync(path);
-  } catch {
-    return 'absent';
+  } catch (err) {
+    // Unreadable is not absent: leave whatever is there alone.
+    return err?.code === 'ENOENT' ? 'absent' : 'foreign';
   }
   if (st.isSymbolicLink()) return 'linked';
   if (!st.isDirectory()) return 'foreign';
@@ -132,6 +149,29 @@ export function referencesLegacy(text) {
   return hit;
 }
 
+/**
+ * Whether a settings file's text points into the old install. JSON is checked
+ * after decoding (JSON may write "/" as "\/"); anything else by its raw text.
+ */
+function settingsReferenceLegacy(text) {
+  try {
+    return referencesLegacy(JSON.stringify(JSON.parse(text)));
+  } catch {
+    return referencesLegacy(text);
+  }
+}
+
+/** True when any settings file points into the old install, or can't be read to tell. */
+export function settingsStillReferenceLegacy({ home = homedir(), readFile = readFileSync } = {}) {
+  return settingsPaths({ home }).some((path) => {
+    try {
+      return settingsReferenceLegacy(readFile(path, 'utf-8'));
+    } catch (err) {
+      return err?.code !== 'ENOENT';
+    }
+  });
+}
+
 function rewriteStrings(value) {
   if (typeof value === 'string') return rewriteLegacyPaths(value);
   if (Array.isArray(value)) return value.map(rewriteStrings);
@@ -163,7 +203,7 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync } = 
       stillReferenced.push(path);
       continue;
     }
-    if (!referencesLegacy(text)) continue;
+    if (!settingsReferenceLegacy(text)) continue;
     let data;
     try {
       data = JSON.parse(text);
@@ -176,7 +216,10 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync } = 
     try {
       const backup = `${path}.${LEGACY_PLUGIN_NAME}.bak`;
       // Same permissions as the original (agy keeps it private, 0600).
-      if (!existsSync(backup)) writeFileSync(backup, text, { mode, flag: 'wx' });
+      if (!existsSync(backup)) {
+        writeFileSync(backup, text, { mode, flag: 'wx' });
+        keepMode(backup, mode);
+      }
       // agy may have saved the file since it was read: never write over that.
       if (readFile(path, 'utf-8') !== text) throw new Error('settings changed while migrating');
       writeAtomic(target, out, { mode });
@@ -201,7 +244,14 @@ export function copyPluginData({ home = homedir() } = {}) {
   const gemini = join(home, '.gemini');
   let apps = [];
   try {
-    apps = readdirSync(gemini, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+    // statSync follows symlinks, so an app folder linked from elsewhere counts too.
+    apps = readdirSync(gemini).filter((name) => {
+      try {
+        return statSync(join(gemini, name)).isDirectory();
+      } catch {
+        return false;
+      }
+    });
   } catch {
     return { copied, failed: [gemini] };
   }
@@ -250,7 +300,9 @@ function takeLock({ home, nowMs }) {
       if (nowMs - statSync(lock).mtimeMs < LOCK_STALE_MS) return '';
       // Stale: move it aside under a name only this run uses. If what got
       // moved is fresh, another run took the stale lock over first: give its
-      // lock back and step aside.
+      // lock back and step aside. This narrows, not closes, the window where
+      // two runs both start; that is tolerated, since every step is safe to
+      // repeat and the old copy is rechecked right before uninstalling.
       const aside = `${lock}.${token}.stale`;
       renameSync(lock, aside);
       if (Date.now() - statSync(aside).mtimeMs < LOCK_STALE_MS) {
@@ -324,6 +376,10 @@ export async function runMigration({
       return record('waiting', `kept the disabled old copy: ${settings.stillReferenced.join(', ')} still points into it`);
     }
 
+    // agy may have saved settings pointing into the old copy since step 3.
+    if (settingsStillReferenceLegacy({ home })) {
+      return record('waiting', 'kept the disabled old copy: settings still point into it');
+    }
     // Uninstall goes by name: make sure that name still means our old copy.
     const before = legacyKind({ root, home });
     if (before === 'absent') return record('done', `moved from ${LEGACY_PLUGIN_NAME} to ${PLUGIN_NAME}`);
@@ -331,7 +387,7 @@ export async function runMigration({
     const removed = await agy(['plugin', 'uninstall', LEGACY_PLUGIN_NAME], opts);
     steps.push({ step: 'uninstall', ok: removed.ok, output: removed.output || removed.error });
     // The folder being gone is what counts (another run may have removed it first).
-    if (existsSync(legacyPath({ home }))) {
+    if (!isGone(legacyPath({ home }))) {
       return record('failed', `agy plugin uninstall ${LEGACY_PLUGIN_NAME} failed: ${removed.error || 'the folder is still there'}`);
     }
     return record('done', `moved from ${LEGACY_PLUGIN_NAME} to ${PLUGIN_NAME}`);
