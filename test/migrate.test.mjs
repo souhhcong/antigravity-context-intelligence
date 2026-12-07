@@ -3,7 +3,8 @@
 // plugin_data copy, and the agy disable -> uninstall sequence.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -163,8 +164,9 @@ test('copyPluginData copies each app\'s old plugin_data without overwriting', (t
   const kept = join(home, '.gemini', 'antigravity-cli', 'plugin_data', PLUGIN_NAME, 'hooks', 'a.json');
   mkdirSync(join(kept, '..'), { recursive: true });
   writeFileSync(kept, 'new');
-  const copied = copyPluginData({ home });
+  const { copied, failed } = copyPluginData({ home });
   assert.equal(copied.length, 2);
+  assert.deepEqual(failed, []);
   assert.equal(readFileSync(join(home, '.gemini', 'antigravity', 'plugin_data', PLUGIN_NAME, 'hooks', 'a.json'), 'utf8'), 'old');
   assert.equal(readFileSync(kept, 'utf8'), 'new', 'state the new copy already wrote wins');
 });
@@ -247,4 +249,96 @@ test('startMigration spawns a detached run only when one is needed', (t) => {
   const fresh = setup(t);
   assert.equal(startMigration({ ...fresh, env: { AGY_CTX_NO_MIGRATE: '1' }, spawnImpl }), false);
   assert.equal(spawned.length, 1);
+});
+
+test('a fork that kept our homepage but names its own repository is not ours', (t) => {
+  const { home, root, old } = setup(t);
+  writeFileSync(join(old, 'plugin.json'), JSON.stringify({ name: LEGACY_PLUGIN_NAME, repository: 'https://github.com/someone/fork', homepage: OUR_REPOS[0] }));
+  assert.equal(legacyKind({ root, home }), 'foreign');
+  writeFileSync(join(old, 'plugin.json'), JSON.stringify({ name: LEGACY_PLUGIN_NAME, homepage: `${OUR_REPOS[1]}/` }));
+  assert.equal(legacyKind({ root, home }), 'ours');
+});
+
+test('settings that cannot be read keep the old copy; Windows paths match in any case', (t) => {
+  const { home } = setup(t);
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+  writeFileSync(file, JSON.stringify({ statusLine: { command: USER_STATUSLINE } }));
+  const denied = () => {
+    throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+  };
+  assert.deepEqual(migrateSettings({ home, readFile: denied }), { rewritten: [], stillReferenced: [file] });
+  const win = 'node C:\\Users\\U\\.GEMINI\\Config\\Plugins\\CONTEXT-MONITOR\\cli\\statusline.mjs';
+  assert.equal(referencesLegacy(win), true);
+  assert.equal(rewriteLegacyPaths(win), 'node C:\\Users\\U\\.GEMINI\\Config\\Plugins\\context-intelligence\\cli\\statusline.mjs');
+});
+
+test('the settings rewrite keeps the file private and writes through a symlink', { skip: process.platform === 'win32' }, (t) => {
+  const { home } = setup(t);
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const real = join(home, 'dotfiles', 'settings.json');
+  mkdirSync(join(real, '..'), { recursive: true });
+  writeFileSync(real, JSON.stringify({ statusLine: { command: USER_STATUSLINE } }));
+  chmodSync(real, 0o600);
+  const file = join(dir, 'settings.json');
+  symlinkSync(real, file);
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [file], stillReferenced: [] });
+  assert.equal(lstatSync(file).isSymbolicLink(), true, 'the link is kept');
+  assert.match(JSON.parse(readFileSync(real, 'utf8')).statusLine.command, /plugins\/context-intelligence\//);
+  assert.equal(statSync(real).mode & 0o777, 0o600);
+  assert.equal(statSync(`${file}.${LEGACY_PLUGIN_NAME}.bak`).mode & 0o777, 0o600);
+});
+
+test('a plugin_data copy that fails keeps the old copy for the next attempt', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const { home, root, old } = setup(t);
+  const locked = join(home, '.gemini', 'antigravity-cli', 'plugin_data', LEGACY_PLUGIN_NAME, 'hooks');
+  mkdirSync(locked, { recursive: true });
+  writeFileSync(join(locked, 'a.json'), 'old');
+  chmodSync(locked, 0o000);
+  const agy = fakeAgy({ home });
+  let res;
+  try {
+    res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+  } finally {
+    chmodSync(locked, 0o755);
+  }
+  assert.equal(res.status, 'waiting', res.detail);
+  assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`], 'no uninstall');
+  assert.equal(existsSync(old), true);
+});
+
+test('a run that finds the old copy already removed by another records done, not failed', async (t) => {
+  const { home, root, old } = setup(t);
+  const agy = fakeAgy({ home, fail: { uninstall: 'plugin "context-monitor" is not installed' } });
+  const execFileImpl = (bin, args, opts, cb) => {
+    if (args[1] === 'uninstall') rmSync(old, { recursive: true, force: true });
+    return agy.execFileImpl(bin, args, opts, cb);
+  };
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl, nowMs: 5 });
+  assert.equal(res.status, 'done', res.detail);
+});
+
+test('the lock: a run releases only its own, and takes over a stale one', async (t) => {
+  const { home, root } = setup(t);
+  const lock = join(home, '.gemini', '.context-intelligence-migration.lock');
+  writeFileSync(lock, 'someone-else');
+  const busy = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: fakeAgy({ home }).execFileImpl, nowMs: Date.now() });
+  assert.equal(busy.status, 'skipped');
+  assert.equal(readFileSync(lock, 'utf8'), 'someone-else', "another run's lock is left alone");
+  // Left behind by a crashed run (an older build used a directory): taken over, then released.
+  rmSync(lock);
+  mkdirSync(lock);
+  const then = new Date(Date.now() - 10 * 60_000);
+  utimesSync(lock, then, then);
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: fakeAgy({ home }).execFileImpl, nowMs: Date.now() });
+  assert.equal(res.status, 'done', res.detail);
+  assert.equal(existsSync(lock), false);
+});
+
+test('a launch that fails after spawning does not crash the hook or sidecar', (t) => {
+  const child = Object.assign(new EventEmitter(), { unref() {} });
+  assert.equal(startMigration({ ...setup(t), env: {}, spawnImpl: () => child }), true);
+  assert.doesNotThrow(() => child.emit('error', Object.assign(new Error('spawn node ENOENT'), { code: 'ENOENT' })));
 });

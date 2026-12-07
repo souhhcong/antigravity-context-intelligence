@@ -19,7 +19,8 @@
 // different plugin that happens to share the id is left alone. A failed step
 // is logged and retried later (at most every RETRY_MS).
 import { execFile, spawn } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -36,8 +37,9 @@ export const RETRY_MS = 10 * 60_000;
 const LOCK_STALE_MS = 5 * 60_000;
 const AGY_TIMEOUT_MS = 60_000;
 const DEFAULT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-// A path into the old install, with either separator: .gemini/config/plugins/context-monitor/
-const LEGACY_PATH_RE = new RegExp(`(\\.gemini[\\\\/]+config[\\\\/]+plugins[\\\\/]+)${LEGACY_PLUGIN_NAME}(?=[\\\\/])`, 'g');
+// A path into the old install, with either separator and any case (Windows
+// paths are case-insensitive): .gemini/config/plugins/context-monitor/
+const LEGACY_PATH_RE = new RegExp(`(\\.gemini[\\\\/]+config[\\\\/]+plugins[\\\\/]+)${LEGACY_PLUGIN_NAME}(?=[\\\\/])`, 'gi');
 
 export function legacyPath({ home = homedir() } = {}) {
   return join(home, '.gemini', 'config', 'plugins', LEGACY_PLUGIN_NAME);
@@ -53,7 +55,7 @@ export function settingsPaths({ home = homedir() } = {}) {
   return [join(home, '.gemini', 'antigravity-cli', 'settings.json')];
 }
 
-const sameRepo = (url) => OUR_REPOS.includes(String(url || '').trim().replace(/\.git$/, '').replace(/\/+$/, ''));
+const normRepo = (url) => String(url || '').trim().replace(/\.git$/, '').replace(/\/+$/, '');
 
 function readJson(path) {
   try {
@@ -63,9 +65,9 @@ function readJson(path) {
   }
 }
 
-function writeAtomic(path, text) {
+function writeAtomic(path, text, { mode } = {}) {
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, text);
+  writeFileSync(tmp, text, mode === undefined ? undefined : { mode });
   renameSync(tmp, path);
 }
 
@@ -92,7 +94,10 @@ export function legacyKind({ root = DEFAULT_ROOT, home = homedir() } = {}) {
   }
   const manifest = readJson(join(path, 'plugin.json'));
   if (manifest?.name !== LEGACY_PLUGIN_NAME) return 'foreign';
-  return sameRepo(manifest.repository) || sameRepo(manifest.homepage) ? 'ours' : 'foreign';
+  // Ours only if a URL names this project and none names another one (a fork
+  // that kept our homepage but set its own repository is not ours).
+  const urls = [manifest.repository, manifest.homepage].map(normRepo).filter(Boolean);
+  return urls.length && urls.every((u) => OUR_REPOS.includes(u)) ? 'ours' : 'foreign';
 }
 
 /** True when this copy is the one agy runs under the current id. */
@@ -144,10 +149,18 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync } = 
   const rewritten = [];
   const stillReferenced = [];
   for (const path of settingsPaths({ home })) {
+    let target;
     let text;
+    let mode;
     try {
+      // A symlinked settings.json (dotfile managers) is written through, not replaced.
+      target = realpathSync(path);
+      mode = statSync(target).mode & 0o777;
       text = readFile(path, 'utf-8');
-    } catch {
+    } catch (err) {
+      if (err?.code === 'ENOENT') continue;
+      // Unreadable: it may still point into the old copy, so keep that copy.
+      stillReferenced.push(path);
       continue;
     }
     if (!referencesLegacy(text)) continue;
@@ -162,10 +175,11 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync } = 
     const out = `${JSON.stringify(next, null, 2)}\n`;
     try {
       const backup = `${path}.${LEGACY_PLUGIN_NAME}.bak`;
-      if (!existsSync(backup)) writeFileSync(backup, text);
+      // Same permissions as the original (agy keeps it private, 0600).
+      if (!existsSync(backup)) writeFileSync(backup, text, { mode, flag: 'wx' });
       // agy may have saved the file since it was read: never write over that.
       if (readFile(path, 'utf-8') !== text) throw new Error('settings changed while migrating');
-      writeAtomic(path, out);
+      writeAtomic(target, out, { mode });
       rewritten.push(path);
     } catch {
       stillReferenced.push(path);
@@ -176,32 +190,38 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync } = 
   return { rewritten, stillReferenced };
 }
 
-/** Copies each app's plugin_data/context-monitor into plugin_data/<current id>, never overwriting. */
+/**
+ * Copies each app's plugin_data/context-monitor into plugin_data/<current id>,
+ * never overwriting. Returns { copied: [paths], failed: [paths] }; a failed
+ * copy keeps the old install so the next attempt can finish it.
+ */
 export function copyPluginData({ home = homedir() } = {}) {
   const copied = [];
+  const failed = [];
   const gemini = join(home, '.gemini');
   let apps = [];
   try {
     apps = readdirSync(gemini, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
   } catch {
-    return copied;
+    return { copied, failed: [gemini] };
   }
   for (const app of apps) {
     const from = join(gemini, app, 'plugin_data', LEGACY_PLUGIN_NAME);
     const to = join(gemini, app, 'plugin_data', PLUGIN_NAME);
     try {
       if (!statSync(from).isDirectory()) continue;
-    } catch {
+    } catch (err) {
+      if (err?.code !== 'ENOENT') failed.push(from);
       continue;
     }
     try {
       cpSync(from, to, { recursive: true, force: false, errorOnExist: false });
       copied.push(to);
     } catch {
-      // Hook and statusline state only: losing it means a nudge may fire once more.
+      failed.push(from);
     }
   }
-  return copied;
+  return { copied, failed };
 }
 
 function agy(args, { bin, env, home, execFileImpl }) {
@@ -212,20 +232,45 @@ function agy(args, { bin, env, home, execFileImpl }) {
   });
 }
 
+/**
+ * Takes the migration lock: a file holding a token, so a run only ever
+ * releases its own lock. Returns the token, or '' when another run holds it.
+ */
 function takeLock({ home, nowMs }) {
   const lock = lockPath({ home });
+  const token = randomUUID();
+  const create = () => {
+    writeFileSync(lock, token, { flag: 'wx' });
+    return token;
+  };
   try {
-    mkdirSync(lock);
-    return true;
+    return create();
   } catch {
     try {
-      if (nowMs - statSync(lock).mtimeMs < LOCK_STALE_MS) return false;
-      rmSync(lock, { recursive: true, force: true });
-      mkdirSync(lock);
-      return true;
+      if (nowMs - statSync(lock).mtimeMs < LOCK_STALE_MS) return '';
+      // Stale: move it aside under a name only this run uses. If what got
+      // moved is fresh, another run took the stale lock over first: give its
+      // lock back and step aside.
+      const aside = `${lock}.${token}.stale`;
+      renameSync(lock, aside);
+      if (Date.now() - statSync(aside).mtimeMs < LOCK_STALE_MS) {
+        renameSync(aside, lock);
+        return '';
+      }
+      rmSync(aside, { recursive: true, force: true });
+      return create();
     } catch {
-      return false;
+      return '';
     }
+  }
+}
+
+function releaseLock({ home, token }) {
+  const lock = lockPath({ home });
+  try {
+    if (readFileSync(lock, 'utf-8') === token) unlinkSync(lock);
+  } catch {
+    // Already gone, or a stale lock that expires on its own.
   }
 }
 
@@ -245,7 +290,8 @@ export async function runMigration({
   if (kind !== 'ours' || !isCurrentInstall({ root, home })) {
     return { status: 'skipped', detail: kind === 'ours' ? 'not running from the current install' : `old copy is ${kind}`, steps: [] };
   }
-  if (!takeLock({ home, nowMs })) return { status: 'skipped', detail: 'another migration is running', steps: [] };
+  const token = takeLock({ home, nowMs });
+  if (!token) return { status: 'skipped', detail: 'another migration is running', steps: [] };
   const steps = [];
   const record = (status, detail) => {
     const state = { status, detail, steps, lastAttemptMs: nowMs, from: LEGACY_PLUGIN_NAME, to: PLUGIN_NAME };
@@ -257,12 +303,20 @@ export async function runMigration({
     return state;
   };
   try {
+    // Another run may have finished while this one waited to start.
+    const now = legacyKind({ root, home });
+    if (now === 'absent') return record('done', `moved from ${LEGACY_PLUGIN_NAME} to ${PLUGIN_NAME}`);
+    if (now !== 'ours') return record('skipped', `old copy is ${now}`);
     const opts = { bin: agyBin || findAgyBinary({ env, home }), env, home, execFileImpl };
     const disabled = await agy(['plugin', 'disable', LEGACY_PLUGIN_NAME], opts);
     steps.push({ step: 'disable', ok: disabled.ok, output: disabled.output || disabled.error });
     if (!disabled.ok) return record('failed', `agy plugin disable ${LEGACY_PLUGIN_NAME} failed: ${disabled.error}`);
 
-    steps.push({ step: 'plugin_data', copied: copyPluginData({ home }) });
+    const data = copyPluginData({ home });
+    steps.push({ step: 'plugin_data', ...data });
+    if (data.failed.length) {
+      return record('waiting', `kept the disabled old copy: couldn't copy ${data.failed.join(', ')}`);
+    }
 
     const settings = migrateSettings({ home });
     steps.push({ step: 'settings', ...settings });
@@ -270,20 +324,21 @@ export async function runMigration({
       return record('waiting', `kept the disabled old copy: ${settings.stillReferenced.join(', ')} still points into it`);
     }
 
+    // Uninstall goes by name: make sure that name still means our old copy.
+    const before = legacyKind({ root, home });
+    if (before === 'absent') return record('done', `moved from ${LEGACY_PLUGIN_NAME} to ${PLUGIN_NAME}`);
+    if (before !== 'ours') return record('skipped', `old copy is ${before}`);
     const removed = await agy(['plugin', 'uninstall', LEGACY_PLUGIN_NAME], opts);
     steps.push({ step: 'uninstall', ok: removed.ok, output: removed.output || removed.error });
-    if (!removed.ok || existsSync(legacyPath({ home }))) {
+    // The folder being gone is what counts (another run may have removed it first).
+    if (existsSync(legacyPath({ home }))) {
       return record('failed', `agy plugin uninstall ${LEGACY_PLUGIN_NAME} failed: ${removed.error || 'the folder is still there'}`);
     }
     return record('done', `moved from ${LEGACY_PLUGIN_NAME} to ${PLUGIN_NAME}`);
   } catch (err) {
     return record('failed', String(err?.message || err));
   } finally {
-    try {
-      rmSync(lockPath({ home }), { recursive: true, force: true });
-    } catch {
-      // A stale lock expires on its own.
-    }
+    releaseLock({ home, token });
   }
 }
 
@@ -306,6 +361,9 @@ export function startMigration({ root = DEFAULT_ROOT, home = homedir(), env = pr
       env,
       windowsHide: true,
     });
+    // A failed launch arrives as an 'error' event; unhandled, it would crash the hook or sidecar.
+    // The claimed attempt above makes it retry after RETRY_MS.
+    child.on?.('error', () => {});
     child.unref?.();
     return true;
   } catch {
