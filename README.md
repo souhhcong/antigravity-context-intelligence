@@ -41,7 +41,7 @@
 agy plugin install https://github.com/souhhcong/antigravity-context-intelligence
 ```
 
-Open the **+** menu in Antigravity's right-hand pane and select **Context** (see [Updating](docs/MANUAL.md#updating) for auto-updates).
+Open **Plugins → Context** via **Toggle Side Panels** or **Toggle Overview Panel** in Antigravity (see [Updating](docs/MANUAL.md#updating) for auto-updates).
 
 **Antigravity IDE / VS Code:** install **Antigravity Context Intelligence** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor) or [Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor) ([extension docs](vscode-extension/README.md)):
 
