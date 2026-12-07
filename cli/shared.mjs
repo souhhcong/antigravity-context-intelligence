@@ -320,6 +320,14 @@ export function friendlyAppLabel(appName) {
   return String(appName || '');
 }
 
+export function matchesAppFilter(dirPath, app = 'all') {
+  const filter = String(app || 'all').trim().toLowerCase();
+  if (!filter || filter === 'all') return true;
+  if (!dirPath) return false;
+  const targetName = APP_ALIASES[filter] || filter;
+  return basename(resolve(dirPath)).toLowerCase() === targetName;
+}
+
 export function resolveAppDataDirs({ appDataDirs = [], app = 'all', env = process.env, home = homedir() } = {}) {
   const dirs = [];
   if (appDataDirs.length > 0) {
@@ -746,8 +754,30 @@ export function writeSessionBeacon(
     };
   }
   existing.latest = entry;
-  if (termKey) existing.byTerminal[termKey] = entry;
-  if (normCwd) existing.byCwd[normCwd] = entry;
+  if (termKey) {
+    existing.byTerminal[termKey] = entry;
+    const tKeys = Object.keys(existing.byTerminal);
+    if (tKeys.length > MAX_BEACON_CWDS) {
+      tKeys
+        .sort((a, b) => (existing.byTerminal[b]?.updatedAtMs || 0) - (existing.byTerminal[a]?.updatedAtMs || 0))
+        .slice(MAX_BEACON_CWDS)
+        .forEach((k) => {
+          delete existing.byTerminal[k];
+        });
+    }
+  }
+  if (normCwd) {
+    existing.byCwd[normCwd] = entry;
+    const cKeys = Object.keys(existing.byCwd);
+    if (cKeys.length > MAX_BEACON_CWDS) {
+      cKeys
+        .sort((a, b) => (existing.byCwd[b]?.updatedAtMs || 0) - (existing.byCwd[a]?.updatedAtMs || 0))
+        .slice(MAX_BEACON_CWDS)
+        .forEach((k) => {
+          delete existing.byCwd[k];
+        });
+    }
+  }
 
   try {
     atomicWriteJson(file, existing);

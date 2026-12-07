@@ -176,7 +176,8 @@ export function parseStdinPayload(rawText) {
     const title = String(obj.title || '').trim();
     const rawWidth = Number(obj.terminal_width ?? obj.terminalWidth);
     const terminalWidth = Number.isFinite(rawWidth) && rawWidth >= 20 ? Math.floor(rawWidth) : null;
-    return { hasPayload: true, conversationId, transcriptPath, cwd, modelName, title, terminalWidth };
+    const quota = obj.quota ?? obj.quotas ?? null;
+    return { hasPayload: true, conversationId, transcriptPath, cwd, modelName, title, terminalWidth, quota };
   } catch {
     return { hasPayload: false };
   }
@@ -245,9 +246,130 @@ function loadPersistedAccountUsage(env = process.env) {
   return undefined;
 }
 
-function attachQuota(snap, accountUsage, payloadModelName, nowMs) {
-  if (!snap || accountUsage === undefined) return snap;
+function readBucketFraction(bucket) {
+  if (!bucket || typeof bucket !== 'object') return null;
+  const frac = bucket.remaining_fraction ?? bucket.remainingFraction;
+  if (typeof frac === 'number' && Number.isFinite(frac) && frac >= 0 && frac <= 1) return frac;
+  const pct = bucket.remaining_percentage ?? bucket.remainingPercentage ?? bucket.remaining_pct;
+  if (typeof pct === 'number' && Number.isFinite(pct) && pct >= 0 && pct <= 100) return pct / 100;
+  return null;
+}
+
+function readBucketResetMs(bucket) {
+  if (!bucket || typeof bucket !== 'object') return null;
+  const raw =
+    bucket.resetTimeMs ??
+    bucket.reset_time_ms ??
+    bucket.resetTime ??
+    bucket.reset_time ??
+    bucket.resets_at ??
+    bucket.resetAt;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function normalizeQuotaWindow(bucket, nowMs) {
+  const remainingFraction = readBucketFraction(bucket);
+  if (remainingFraction == null) return null;
+  const resetTimeMs = readBucketResetMs(bucket);
+  if (resetTimeMs != null && resetTimeMs <= nowMs) return null;
+  return { remainingFraction, resetTimeMs };
+}
+
+function inferBucketGroup(bucket) {
+  const tag = String(bucket?.group || bucket?.model || bucket?.id || bucket?.name || bucket?.label || '').toLowerCase();
+  if (!tag) return '';
+  if (/claude|anthropic/.test(tag)) return 'claude';
+  if (/gemini|google/.test(tag)) return 'gemini';
+  if (/openai|gpt|o1|o3|o4/.test(tag)) return 'openai';
+  return '';
+}
+
+export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.now()) {
+  if (!rawQuota || typeof rawQuota !== 'object') return null;
+
+  // Case 1: accountUsage shape ({ groups: { ... } })
+  if (!Array.isArray(rawQuota) && rawQuota.groups && typeof rawQuota.groups === 'object') {
+    return quotaBalanceForModel(rawQuota, activeModel, nowMs);
+  }
+
+  // Case 2: direct { fiveHour/five_hour, weekly } or single bucket
+  if (!Array.isArray(rawQuota)) {
+    const raw5 = rawQuota.fiveHour ?? rawQuota.five_hour;
+    const rawW = rawQuota.weekly;
+    if (raw5 || rawW) {
+      const fiveHour = normalizeQuotaWindow(raw5, nowMs);
+      const weekly = normalizeQuotaWindow(rawW, nowMs);
+      return fiveHour || weekly ? { fiveHour, weekly } : null;
+    }
+    if (readBucketFraction(rawQuota) != null) {
+      const win = normalizeQuotaWindow(rawQuota, nowMs);
+      if (!win) return null;
+      const isWeekly = /week|7d|wk/i.test(String(rawQuota.window || rawQuota.id || rawQuota.label || ''));
+      return isWeekly ? { fiveHour: null, weekly: win } : { fiveHour: win, weekly: null };
+    }
+  }
+
+  // Case 3: array of buckets or map of bucket objects
+  let buckets = [];
+  if (Array.isArray(rawQuota)) {
+    buckets = rawQuota.filter((b) => b && typeof b === 'object');
+  } else if (Array.isArray(rawQuota.buckets)) {
+    buckets = rawQuota.buckets.filter((b) => b && typeof b === 'object');
+  } else {
+    for (const [k, v] of Object.entries(rawQuota)) {
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        buckets.push({ id: k, ...v });
+      }
+    }
+  }
+  if (buckets.length === 0) return null;
+
+  const targetGroup = activeModel ? quotaGroupForModel(activeModel) : '';
+  let selected = buckets;
+  if (targetGroup) {
+    const tagged = buckets.filter((b) => inferBucketGroup(b) !== '');
+    if (tagged.length > 0) {
+      const matched = buckets.filter((b) => inferBucketGroup(b) === targetGroup);
+      selected = matched;
+    }
+  }
+
+  let fiveHour = null;
+  let weekly = null;
+  for (const b of selected) {
+    const win = normalizeQuotaWindow(b, nowMs);
+    if (!win) continue;
+    const isWeekly = /week|7d|wk/i.test(String(b.window || b.id || b.label || b.name || ''));
+    if (isWeekly) {
+      if (!weekly || win.remainingFraction < weekly.remainingFraction) weekly = win;
+    } else if (!fiveHour || win.remainingFraction < fiveHour.remainingFraction) {
+      fiveHour = win;
+    }
+  }
+  return fiveHour || weekly ? { fiveHour, weekly } : null;
+}
+
+function attachQuota(snap, accountUsage, payloadModelName, nowMs, payloadQuota = null) {
+  if (!snap) return snap;
   const activeModel = snap.rawModel || payloadModelName || snap.modelName || '';
+  if (payloadQuota) {
+    const incomingQuota = normalizeIncomingQuota(payloadQuota, activeModel, nowMs);
+    if (incomingQuota) {
+      return {
+        ...snap,
+        incomingQuota,
+        ...(accountUsage !== undefined ? { accountUsage } : {}),
+      };
+    }
+  }
+  if (accountUsage === undefined) return snap;
   const activeQuota = accountUsage ? quotaBalanceForModel(accountUsage, activeModel, nowMs) : null;
   return { ...snap, accountUsage, activeQuota };
 }
@@ -271,6 +393,7 @@ export function loadStatuslineSnapshot({
   const convId = explicitMode ? opts.conversation || '' : payload.conversationId || '';
   const transcriptPath = explicitMode ? opts.transcript || '' : payload.transcriptPath || '';
   const modelHint = explicitMode ? '' : payload.modelName;
+  const payloadQuota = explicitMode ? null : payload.quota;
   const cwd = payload.cwd || '';
 
   if (opts.beacon !== false && (convId || transcriptPath)) {
@@ -295,13 +418,14 @@ export function loadStatuslineSnapshot({
         accountUsage,
         modelHint,
         nowMs,
+        payloadQuota,
       );
     }
   }
 
   if (transcriptPath) {
     const direct = analyzeTranscriptDirect(transcriptPath, dirs, { env, home });
-    if (direct) return attachQuota(direct, accountUsage, modelHint, nowMs);
+    if (direct) return attachQuota(direct, accountUsage, modelHint, nowMs, payloadQuota);
   }
 
   // When agy piped a session payload or an explicit -c/-t was passed, never
@@ -326,8 +450,9 @@ export function loadStatuslineSnapshot({
       ...(accountUsage !== undefined ? { accountUsage } : {}),
     }),
     accountUsage,
-    payload.modelName,
+    modelHint,
     nowMs,
+    payloadQuota,
   );
 }
 
@@ -375,6 +500,8 @@ function collectAlerts(snap, comp, { nowMs = Date.now(), accountUsage } = {}) {
   let quota = null;
   if (accountUsage !== undefined) {
     quota = accountUsage ? quotaBalanceForModel(accountUsage, activeModel, nowMs) : null;
+  } else if (snap.incomingQuota !== undefined) {
+    quota = snap.incomingQuota;
   } else if (snap.accountUsage !== undefined) {
     quota = snap.accountUsage ? quotaBalanceForModel(snap.accountUsage, activeModel, nowMs) : null;
   } else if ('activeQuota' in snap) {

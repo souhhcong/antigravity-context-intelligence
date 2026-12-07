@@ -573,3 +573,73 @@ test('Codex round 3 regressions: explicit args precedence, open-stdin exit, conc
   assert.ok(slOut.includes('to full'), slOut);
   assert.ok(!slOut.includes('to compact'), slOut);
 });
+
+test('Codex round 4 regressions: agy incoming quota payload alerts and bounded beacon.json index', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sl-r4-'));
+  const cliDir = join(root, 'antigravity-cli');
+  const beaconFile = join(root, 'beacon.json');
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile, AGY_CTX_DISABLE_USAGE: '1' };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const dir = join(cliDir, 'brain', CONV_A, '.system_generated', 'logs');
+  mkdirSync(dir, { recursive: true });
+  const txPath = join(dir, 'transcript_full.jsonl');
+  writeFileSync(
+    txPath,
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Quota payload test' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 2_000).toISOString(),
+        model: 'gemini-3-pro',
+        input_tokens: 20_000,
+        cache_read_tokens: 10_000,
+        output_tokens: 200,
+      },
+    ]
+      .map((s) => JSON.stringify(s))
+      .join('\n') + '\n',
+  );
+
+  // 1. Incoming agy quota array triggers Quota 5h 15% even when local usage cache is disabled
+  const payload = parseStdinPayload(
+    JSON.stringify({
+      session_id: CONV_A,
+      transcript_path: txPath,
+      quota: [
+        { id: 'claude-5h', remaining_percentage: 5, window: '5h' },
+        { id: 'gemini-5h', remaining_percentage: 15, window: '5h', reset_time_ms: now + 3_600_000 },
+      ],
+    }),
+  );
+  const snap = loadStatuslineSnapshot({ opts: { appDataDirs: [cliDir] }, payload, env, home: root, nowMs: now });
+  const out = renderStatusline(snap, { lines: 'auto', width: 100, color: false, nowMs: now });
+  assert.ok(out.includes('Quota 5h 15%'), out);
+  assert.ok(!out.includes('Quota 5h 5%'), out);
+
+  // Expired incoming quota does not alert
+  const expiredPayload = parseStdinPayload(
+    JSON.stringify({
+      session_id: CONV_A,
+      transcript_path: txPath,
+      quota: [{ id: 'gemini-5h', remaining_percentage: 10, window: '5h', reset_time_ms: now - 1000 }],
+    }),
+  );
+  const expiredSnap = loadStatuslineSnapshot({ opts: { appDataDirs: [cliDir] }, payload: expiredPayload, env, home: root, nowMs: now });
+  const expiredOut = renderStatusline(expiredSnap, { lines: 'auto', width: 100, color: false, nowMs: now });
+  assert.ok(!expiredOut.includes('Quota 5h 10%'), expiredOut);
+
+  // 2. Main beacon.json index stays bounded to MAX_BEACON_CWDS (16) after 25 distinct panes/cwds
+  const boundedBeacon = join(root, 'bounded-beacon.json');
+  for (let i = 0; i < 25; i += 1) {
+    writeSessionBeacon(
+      { conversationId: CONV_A, cwd: `/tmp/bounded-${i}`, terminalKey: `tmux:%${i}`, nowMs: now + i * 1000 },
+      { env: { ...env, AGY_CTX_CLI_BEACON: boundedBeacon }, home: root },
+    );
+  }
+  const indexJson = JSON.parse(readFileSync(boundedBeacon, 'utf8'));
+  assert.ok(Object.keys(indexJson.byTerminal).length <= 16);
+  assert.ok(Object.keys(indexJson.byCwd).length <= 16);
+});

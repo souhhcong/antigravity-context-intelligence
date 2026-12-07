@@ -46,6 +46,7 @@ import {
   formatPresetLabel,
   friendlyAppLabel,
   loadCliConfig,
+  matchesAppFilter,
   padVisible,
   paint,
   readSessionBeacon,
@@ -161,6 +162,7 @@ export function createInitialState(opts = {}, { cliConfig = null, betaConfig = n
     wasteExpanded: false,
     subagentsExpanded: false,
     overviewScroll: 0,
+    historyScroll: 0,
     cacheScroll: 0,
     selectedTurnIdx: null,
     historyModelFilter: null,
@@ -276,16 +278,19 @@ export function pollSnapshot(
     }
     if (!resolvedId && beacon?.transcriptPath) {
       const candidate = resolve(beacon.transcriptPath);
-      try {
-        if (statSync(candidate).isFile()) {
-          directPath = candidate;
-          resolvedId =
-            beacon.conversationId && ID_RE.test(beacon.conversationId) ? beacon.conversationId : `path:${candidate}`;
-          sessionTitle = sanitizeTerminalText(extractConversationTitle(candidate) || '');
-          followSource = beacon.match === 'terminal' || beacon.match === 'cwd' ? 'beacon-cwd' : 'beacon-recent';
+      const inferredDir = appDataDirFromTranscriptPath(candidate);
+      if (matchesAppFilter(inferredDir, app)) {
+        try {
+          if (statSync(candidate).isFile()) {
+            directPath = candidate;
+            resolvedId =
+              beacon.conversationId && ID_RE.test(beacon.conversationId) ? beacon.conversationId : `path:${candidate}`;
+            sessionTitle = sanitizeTerminalText(extractConversationTitle(candidate) || '');
+            followSource = beacon.match === 'terminal' || beacon.match === 'cwd' ? 'beacon-cwd' : 'beacon-recent';
+          }
+        } catch {
+          // Ignore missing beacon transcript file.
         }
-      } catch {
-        // Ignore missing beacon transcript file.
       }
     }
   }
@@ -337,6 +342,7 @@ export function pollSnapshot(
     state.historyModelFilter = null;
     state.cacheModelIdx = 0;
     state.overviewScroll = 0;
+    state.historyScroll = 0;
     state.cacheScroll = 0;
   }
   state.sessionTitle = sessionTitle;
@@ -385,9 +391,13 @@ function cyclePreset(list, current, delta = 1) {
 }
 
 function visibleHistoryTurns(state) {
-  const all = (state.snapshot?.turns || []).filter((t) => !t.isCheckpoint);
+  const all = (state.snapshot?.turns || []).filter((t) => !t.isCheckpoint || (t.compacted && t.compaction));
   if (!state.historyModelFilter) return all;
-  return all.filter((t) => (t.modelName || t.model) === state.historyModelFilter);
+  return all.filter((t) => {
+    const model = t.modelName || t.model;
+    if (t.isCheckpoint && !model) return true;
+    return model === state.historyModelFilter;
+  });
 }
 
 function historyModels(state) {
@@ -551,8 +561,29 @@ export function handleKey(
         const idx = state.historyModelFilter ? models.indexOf(state.historyModelFilter) : -1;
         state.historyModelFilter = idx + 1 >= models.length ? null : models[idx + 1];
         state.selectedTurnIdx = null;
+        state.historyScroll = 0;
         res.needsRender = true;
       }
+      return res;
+    }
+    if (key === 'down' || key === 'j') {
+      state.historyScroll = (state.historyScroll || 0) + 1;
+      res.needsRender = true;
+      return res;
+    }
+    if (key === 'up' || key === 'k') {
+      state.historyScroll = Math.max(0, (state.historyScroll || 0) - 1);
+      res.needsRender = true;
+      return res;
+    }
+    if (key === 'pagedown') {
+      state.historyScroll = (state.historyScroll || 0) + 5;
+      res.needsRender = true;
+      return res;
+    }
+    if (key === 'pageup') {
+      state.historyScroll = Math.max(0, (state.historyScroll || 0) - 5);
+      res.needsRender = true;
       return res;
     }
     if (turns.length === 0) return res;
@@ -947,18 +978,27 @@ function renderHistoryTab(state, width, height) {
   const t = turns[selIdx];
   const deltaNum = Number(t.deltaTokens) || 0;
   const deltaStr = deltaNum ? ` (${deltaNum > 0 ? '+' : '-'}${fmtTok(Math.abs(deltaNum))})` : '';
-  lines.push(
-    truncateVisible(
-      paint(`Turn ${t.turn} · ${sanitizeTerminalText(t.modelName || t.model || 'model')} · ${fmtTok(t.contextTokens)}${deltaStr}`, ANSI.bold, c),
-      width,
-    ),
-  );
-  lines.push(
-    truncateVisible(
-      `Cache ${fmtPct(t.cacheRate || 0)} (${fmtTok(t.cacheReadTokens || 0)} hit / ${fmtTok(t.newInputTokens || 0)} new) · Out ${fmtTok(t.outputTokens || 0)}`,
-      width,
-    ),
-  );
+  if (t.isCheckpoint) {
+    lines.push(
+      truncateVisible(
+        paint(`Compaction checkpoint · ~${fmtTok(t.contextTokens)}${deltaStr} (estimated)`, ANSI.bold, c),
+        width,
+      ),
+    );
+  } else {
+    lines.push(
+      truncateVisible(
+        paint(`Turn ${t.turn} · ${sanitizeTerminalText(t.modelName || t.model || 'model')} · ${fmtTok(t.contextTokens)}${deltaStr}`, ANSI.bold, c),
+        width,
+      ),
+    );
+    lines.push(
+      truncateVisible(
+        `Cache ${fmtPct(t.cacheRate || 0)} (${fmtTok(t.cacheReadTokens || 0)} hit / ${fmtTok(t.newInputTokens || 0)} new) · Out ${fmtTok(t.outputTokens || 0)}`,
+        width,
+      ),
+    );
+  }
   if (t.cacheEvent) {
     if (CACHE_DROP_EVENTS.has(t.cacheEvent)) {
       lines.push(truncateVisible(paint(`Cache bust: ${describeCacheEvent(t)} (-${fmtTok(t.missedCacheTokens || 0)})`, ANSI.red, c), width));
@@ -973,16 +1013,10 @@ function renderHistoryTab(state, width, height) {
     const dropPct = Number.isFinite(roi.dropPct) ? Math.round(roi.dropPct) : before > 0 ? Math.round(((before - after) / before) * 100) : 0;
     const reReadCount = Number(roi.reReadFiles ?? roi.rereadCount) || 0;
     const reReadTok = Number(roi.reReadTokens ?? roi.rereadTokens) || 0;
-    lines.push(
-      truncateVisible(
-        paint(
-          `Compaction ROI: ${fmtTok(before)} -> ${fmtTok(after)} (-${dropPct}%) · ${reReadCount} re-reads (+${fmtTok(reReadTok)})`,
-          ANSI.cyan,
-          c,
-        ),
-        width,
-      ),
-    );
+    const roiText = t.isCheckpoint
+      ? `Compaction ROI (estimated): ${fmtTok(before)} -> ${fmtTok(after)} (-${dropPct}%)`
+      : `Compaction ROI: ${fmtTok(before)} -> ${fmtTok(after)} (-${dropPct}%) · ${reReadCount} re-reads (+${fmtTok(reReadTok)})`;
+    lines.push(truncateVisible(paint(roiText, ANSI.cyan, c), width));
   }
 
   // Top context hogs
@@ -996,7 +1030,7 @@ function renderHistoryTab(state, width, height) {
     lines.push(truncateVisible(`${badge} ${tok}  ${sanitizeTerminalText(h.label)}`, width));
   }
 
-  return sliceScrollableRows(lines, 'cacheScroll', state, width, height);
+  return sliceScrollableRows(lines, 'historyScroll', state, width, height);
 }
 
 function renderCacheTab(state, width, height) {
@@ -1149,10 +1183,37 @@ function renderOverlayBox(title, bodyLines, cols, bodyHeight, color, activeIdx =
 }
 
 export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } = {}) {
-  const w = Math.max(30, Math.floor(Number(cols) || 80));
-  const h = Math.max(12, Math.floor(Number(rows) || 28));
+  const rawW = Math.max(1, Math.floor(Number(cols) || 80));
+  const rawH = Math.max(1, Math.floor(Number(rows) || 28));
   const c = state.color;
   const snap = state.snapshot;
+
+  if (rawW < 30 || rawH < 12) {
+    const compact = [];
+    if (snap?.hasData) {
+      const limit = resolveLimit(snap, state.cliConfig.limit);
+      const ctx = Number(snap.currentContext) || 0;
+      const pct = limit > 0 ? Math.round((ctx / limit) * 100) : 0;
+      compact.push(padVisible(paint(`${pct}% ${fmtTok(ctx)}/${fmtLimit(limit)}`, ANSI.bold, c), rawW));
+      if (rawH >= 2) {
+        compact.push(padVisible(`Cache ${fmtPct(snap.cache?.cacheRate || 0)}`, rawW));
+      }
+    } else {
+      compact.push(padVisible(paint('Context (waiting)', ANSI.bold, c), rawW));
+      if (rawH >= 2) compact.push(padVisible(paint('Resize >= 30x12', ANSI.dim, c), rawW));
+    }
+    while (compact.length < rawH) {
+      if (compact.length === rawH - 1 && rawH >= 3) {
+        compact.push(padVisible(paint('Resize >= 30x12 · q quit', ANSI.dim, c), rawW));
+      } else {
+        compact.push(padVisible('', rawW));
+      }
+    }
+    return compact.slice(0, rawH);
+  }
+
+  const w = rawW;
+  const h = rawH;
 
   // Header row 1
   const modeBadge =
@@ -1202,7 +1263,7 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
   } else if (state.overlay === 'help') {
     const helpItems = [
       '1-4 / Tab       Switch tabs (Overview, History, Cache, Settings)',
-      'Up/Down/j/k     Scroll Overview & Cache / navigate Settings & Sessions',
+      'Up/Down/j/k     Scroll tabs / navigate Settings & Sessions',
       'Left/Right/h/l  Scrub turns (History) or bins (Cache) / cycle settings',
       'Home / End      Jump to first / last turn, bin, or Overview edge',
       'w / u           Expand waste / subagents on Overview',
@@ -1241,7 +1302,7 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
     state.tab === 'overview'
       ? '↑↓ scroll · w waste · u subagents'
       : state.tab === 'history'
-        ? '←→ scrub · m model'
+        ? '←→ scrub · ↑↓ scroll · m model'
         : state.tab === 'cache'
           ? '←→ bin · ↑↓ scroll · m model'
           : '↑↓ select · Space toggle';

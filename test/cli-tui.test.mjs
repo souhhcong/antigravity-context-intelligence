@@ -667,3 +667,80 @@ test('Codex round 3 regressions: Cache tab scrolling on short panes and Window <
   assert.ok(overview.includes('to full'), overview);
   assert.ok(!overview.includes('to compact'), overview);
 });
+
+test('Codex round 4 regressions: History independent scroll, --app beacon filter, small viewport fit, compaction checkpoints', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-tui-r4-'));
+  const beaconFile = join(root, 'beacon.json');
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile, AGY_CTX_DISABLE_USAGE: '1' };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const rich = makeRichSnap();
+
+  // 1. History scrolls independently via historyScroll without mutating cacheScroll
+  const histState = createInitialState({ color: false, tab: 'history' });
+  histState.rawSnapshot = rich;
+  histState.snapshot = rich;
+  histState.cacheScroll = 3;
+  const shortHistTop = renderFrame(histState, 80, 12).join('\n');
+  assert.ok(shortHistTop.includes('more'), shortHistTop);
+  handleKey(histState, 'pagedown');
+  assert.ok(histState.historyScroll > 0);
+  assert.equal(histState.cacheScroll, 3);
+  const shortHistBottom = renderFrame(histState, 80, 12).join('\n');
+  assert.ok(shortHistBottom.includes('Turn ') || shortHistBottom.includes('Top context hogs'), shortHistBottom);
+
+  // 2. --app ide ignores a CLI beacon's direct transcriptPath and picks the IDE session
+  const cliDir = join(root, 'antigravity-cli');
+  const ideDir = join(root, 'antigravity-ide');
+  const cliTx = writeTranscript(
+    cliDir,
+    CONV_A,
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'CLI session' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date(now).toISOString(), model: 'gemini-4-hydrogen-high', input_tokens: 15_000, cache_read_tokens: 0, output_tokens: 100 },
+    ],
+    now,
+  );
+  writeTranscript(
+    ideDir,
+    CONV_B,
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'IDE session' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date(now - 5_000).toISOString(), model: 'gemini-4-hydrogen-high', input_tokens: 25_000, cache_read_tokens: 0, output_tokens: 100 },
+    ],
+    now - 5_000,
+  );
+  writeSessionBeacon({ conversationId: CONV_A, transcriptPath: cliTx, cwd: '/tmp/app-filter', nowMs: now }, { env, home: root });
+  const ideState = createInitialState({ color: false });
+  pollSnapshot(ideState, { appDataDirs: [cliDir, ideDir], app: 'ide', cwd: '/tmp/app-filter', env, home: root, nowMs: now });
+  assert.equal(ideState.resolvedConvId, CONV_B);
+
+  // 3. Small viewport (25x9) emits strictly 9 rows each <= 25 visible cells
+  const tinyLines = renderFrame(histState, 25, 9);
+  assert.equal(tinyLines.length, 9);
+  for (const l of tinyLines) assert.ok(visibleLen(l) <= 25, `exceeded 25 cells: ${visibleLen(l)}`);
+
+  // 4. Completed compaction checkpoint stays selectable in History and is labeled (estimated)
+  const cpState = createInitialState({ color: false, tab: 'history' });
+  const cpSnap = {
+    ...rich,
+    turns: [
+      ...rich.turns,
+      {
+        turn: 4,
+        contextTokens: 20_000,
+        deltaTokens: -130_000,
+        compacted: true,
+        isCheckpoint: true,
+        cacheEvent: 'compacted',
+        compaction: { beforeTokens: 150_000, afterTokens: 20_000, reReadFiles: 0, reReadTokens: 0 },
+      },
+    ],
+  };
+  cpState.rawSnapshot = cpSnap;
+  cpState.snapshot = cpSnap;
+  const cpFrame = renderFrame(cpState, 90, 24).join('\n');
+  assert.ok(cpFrame.includes('(estimated)'), cpFrame);
+  assert.ok(cpFrame.includes('150K -> 20K'), cpFrame);
+});
