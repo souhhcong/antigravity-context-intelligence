@@ -278,3 +278,51 @@ test('statusline CLI outputs empty string for empty/new agy sessions instead of 
   assert.equal(noTurns.status, 0, noTurns.stderr);
   assert.equal(noTurns.stdout, '');
 });
+
+test('statusline applies manual TTL to live warmth and suppresses compact countdown when --compact off', () => {
+  const now = Date.now();
+  // Idle 6m: cold under 5m learned TTL, warm under --ttl 600000 (10m).
+  const snap = makeSnap({
+    currentContext: 105_000,
+    autoCompactLimit: 128_000,
+    modelContextLimit: 128_000,
+    cache: {
+      ...makeSnap().cache,
+      lastTurnMs: now - 360_000,
+      ttl: { ttlMs: 300_000, source: 'learned', regime: 'fixed', sampleCount: 6 },
+    },
+    growth: {
+      turnsSinceCompact: 6,
+      models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 105_000, perTurn: 12_000, sampleTurns: 4 }],
+    },
+  });
+
+  const autoTtl = renderStatusline(snap, { lines: '1', width: 100, color: false, cliConfig: { ttl: 'auto', compactAt: 'auto' }, nowMs: now });
+  assert.ok(autoTtl.includes('cold'), autoTtl);
+
+  const manualTtl = renderStatusline(snap, { lines: '1', width: 100, color: false, cliConfig: { ttl: '600000', compactAt: 'auto' }, nowMs: now });
+  assert.ok(!manualTtl.includes('cold'), manualTtl);
+  assert.match(manualTtl, /4:00|3:59/);
+
+  const compactOff = renderStatusline(snap, { lines: 'auto', width: 100, color: false, cliConfig: { ttl: '600000', compactAt: 'off' }, nowMs: now });
+  assert.ok(!compactOff.includes('to compact'), compactOff);
+  assert.equal(compactOff.split('\n').length, 1);
+});
+
+test('session beacon disambiguates two terminals sharing the same cwd via terminal key', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-beacon-term-'));
+  const beaconFile = join(root, 'beacon.json');
+  const baseEnv = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const t0 = 1_700_000_000_000;
+  writeSessionBeacon({ conversationId: CONV_A, cwd: '/tmp/shared-repo', nowMs: t0 }, { env: { ...baseEnv, TMUX_PANE: '%1' }, home: root });
+  writeSessionBeacon({ conversationId: CONV_B, cwd: '/tmp/shared-repo', nowMs: t0 + 1000 }, { env: { ...baseEnv, TMUX_PANE: '%2' }, home: root });
+
+  const pane1 = readSessionBeacon({ cwd: '/tmp/shared-repo', nowMs: t0 + 2000 }, { env: { ...baseEnv, TMUX_PANE: '%1' }, home: root });
+  const pane2 = readSessionBeacon({ cwd: '/tmp/shared-repo', nowMs: t0 + 2000 }, { env: { ...baseEnv, TMUX_PANE: '%2' }, home: root });
+  assert.equal(pane1?.conversationId, CONV_A);
+  assert.equal(pane1?.match, 'terminal');
+  assert.equal(pane2?.conversationId, CONV_B);
+  assert.equal(pane2?.match, 'terminal');
+});

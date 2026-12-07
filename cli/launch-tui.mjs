@@ -13,6 +13,17 @@ export function shellQuote(str) {
   return `'${String(str ?? '').replace(/'/g, "'\\''")}'`;
 }
 
+export function winQuote(str) {
+  const s = String(str ?? '');
+  if (!/[\s"&|<>^%]/.test(s)) return s;
+  return `"${s.replace(/"/g, '\\"')}"`;
+}
+
+export function formatLaunchCommand(execArgs, platform = process.platform) {
+  const q = platform === 'win32' ? winQuote : shellQuote;
+  return execArgs.map(q).join(' ');
+}
+
 export function escapeAppleScript(str) {
   return String(str ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
@@ -154,7 +165,7 @@ export function launchTui({
   tuiPath = DEFAULT_TUI_PATH,
 } = {}) {
   const tuiArgs = buildTuiArgs({ conversationId, appDataDir, tab });
-  const command = [nodePath, tuiPath, ...tuiArgs].map(shellQuote).join(' ');
+  const command = formatLaunchCommand([nodePath, tuiPath, ...tuiArgs], platform);
   const target = detectLauncher({ env, platform, isTty, split, nodePath, tuiPath, tuiArgs });
 
   if (!target) {
@@ -162,18 +173,39 @@ export function launchTui({
   }
 
   if (target.mode === 'inherit') {
-    spawnSyncImpl(target.cmd, target.args, { stdio: 'inherit', env });
+    const res = spawnSyncImpl(target.cmd, target.args, { stdio: 'inherit', env });
+    if (res?.error) return { launched: false, method: 'none', label: '', command };
     return { launched: true, method: target.method, label: target.label, command };
   }
 
-  try {
-    const child = spawnImpl(target.cmd, target.args, { detached: true, stdio: 'ignore', env });
-    child.on?.('error', () => {});
-    child.unref?.();
-    return { launched: true, method: target.method, label: target.label, command };
-  } catch {
+  // tmux display-popup blocks until dismissed, so preflight tmux reachability
+  // synchronously before spawning detached.
+  if (target.method === 'tmux-popup') {
+    const probe = spawnSyncImpl('tmux', ['display-message', '-p', '#{session_id}'], {
+      stdio: 'ignore',
+      timeout: 1500,
+      env,
+    });
+    if (probe?.error || probe?.status !== 0) {
+      return { launched: false, method: 'none', label: '', command };
+    }
+    try {
+      const child = spawnImpl(target.cmd, target.args, { detached: true, stdio: 'ignore', env });
+      child.on?.('error', () => {});
+      child.unref?.();
+      return { launched: true, method: target.method, label: target.label, command };
+    } catch {
+      return { launched: false, method: 'none', label: '', command };
+    }
+  }
+
+  // Other launchers (tmux split, zellij, wezterm, kitty, osascript, open) exit
+  // immediately after creating the pane/window; verify exit status synchronously.
+  const res = spawnSyncImpl(target.cmd, target.args, { stdio: 'ignore', timeout: 3000, env });
+  if (res?.error || res?.status !== 0) {
     return { launched: false, method: 'none', label: '', command };
   }
+  return { launched: true, method: target.method, label: target.label, command };
 }
 
 function parseArgs(argv = []) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ID_RE,
@@ -208,6 +208,26 @@ function analyzeTranscriptDirect(transcriptPath, candidateDirs, { env, home }) {
   return { ...snap, cost, subagents };
 }
 
+function loadPersistedAccountUsage(env = process.env) {
+  const candidates = [];
+  if (env.AGY_CTX_USAGE_CACHE) candidates.push(env.AGY_CTX_USAGE_CACHE);
+  if (env.AGY_CTX_HOOK_STATE_DIR) candidates.push(join(env.AGY_CTX_HOOK_STATE_DIR, 'account-usage.json'));
+  if (env.PLUGIN_DATA) candidates.push(join(env.PLUGIN_DATA, 'hooks', 'account-usage.json'));
+  candidates.push(join(tmpdir(), 'agy-context-monitor-hooks', 'account-usage.json'));
+  for (const file of candidates) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      const data = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+      if (data && typeof data === 'object' && (Array.isArray(data.models) || data.fetchedAtMs)) {
+        return data;
+      }
+    } catch {
+      // Try next cache location.
+    }
+  }
+  return undefined;
+}
+
 export function loadStatuslineSnapshot({
   opts = {},
   payload = {},
@@ -224,6 +244,7 @@ export function loadStatuslineSnapshot({
   }
 
   const dirs = resolveAppDataDirs({ appDataDirs: opts.appDataDirs, app: opts.app, env, home });
+  const accountUsage = env.AGY_CTX_DISABLE_USAGE === '1' ? null : loadPersistedAccountUsage(env);
 
   if (convId && ID_RE.test(convId)) {
     const inferredDir = transcriptPath ? appDataDirFromTranscriptPath(resolve(transcriptPath)) : '';
@@ -234,6 +255,7 @@ export function loadStatuslineSnapshot({
         appDataDirs: searchDirs,
         siblingBudgetMs: SIBLING_BUDGET_MS,
         nowMs,
+        ...(accountUsage !== undefined ? { accountUsage } : {}),
       });
     }
   }
@@ -261,6 +283,7 @@ export function loadStatuslineSnapshot({
     appDataDirs: dirs,
     siblingBudgetMs: SIBLING_BUDGET_MS,
     nowMs,
+    ...(accountUsage !== undefined ? { accountUsage } : {}),
   });
 }
 
@@ -273,7 +296,7 @@ function collectAlerts(snap, comp) {
   } else if (comp.status === 'good_window') {
     const why = comp.reasons.length ? ` (${comp.reasons.join(', ')})` : '';
     alerts.push(`Cheap to compact${why}`);
-  } else if (comp.turnsLeft && comp.turnsLeft.turns <= 3) {
+  } else if (comp.status !== 'off' && comp.turnsLeft && comp.turnsLeft.turns <= 3) {
     alerts.push(`~${comp.turnsLeft.turns}t to compact`);
   }
 

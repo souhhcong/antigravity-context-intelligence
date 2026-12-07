@@ -86,7 +86,7 @@ tmux display-popup -E -w 85% -h 85% "node ~/.gemini/config/plugins/context-monit
 ```
 
 - **Adaptive `/statusline`** — Line 1 shows a compact segmented context bar, usage %, compaction status, cache hit % + live TTL warmth, and cost. Line 2 appears automatically (`--lines auto`) only when actionable alerts fire (compact ready / cheap to compact, reclaimable waste, cache busts, quota pressure, or heavy subagents). Use `--lines 1` or `--lines 2` to force row count.
-- **Session beacon correlation** — When `agy` runs `cli/statusline.mjs`, it writes a small local beacon (`~/.gemini/context-monitor-cli-beacon.json`, override with `AGY_CTX_CLI_BEACON`) keyed by working directory so `cli/tui.mjs` automatically follows the exact `agy` terminal in that repo even with multiple CLI sessions open.
+- **Session beacon correlation** — When `agy` runs `cli/statusline.mjs`, it writes a small local beacon (`~/.gemini/context-monitor-cli-beacon.json`, override with `AGY_CTX_CLI_BEACON`) keyed by terminal pane ID (when available) and working directory so `cli/tui.mjs` follows the active `agy` session (or pin any session with `s` or `--conversation`).
 - **4-Tab Interactive TUI** — Mirrors the sidecar's **Overview** (`1`), **History** (`2`, turn chart + `←`/`→` turn scrubbing + cache-bust autopsy + compaction ROI + top hogs), **Cache** (`3`, 8-bin empirical survival chart + self-eviction & effort-switch callouts), and **Settings** (`4`, display ceiling/compact/TTL presets shared with `/statusline` via `~/.gemini/context-monitor-cli.json` / `AGY_CTX_CLI_CONFIG`, plus the 6 Beta flags in `~/.gemini/context-monitor-beta.json`). Press `s` to switch or pin any session, `w`/`u` to expand waste/subagents, `m` to cycle models, `?` for keybindings, and `q` to quit.
 
 ## FAQ

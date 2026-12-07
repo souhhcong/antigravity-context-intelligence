@@ -21,7 +21,7 @@ import {
   visibleLen,
   writeSessionBeacon,
 } from '../cli/shared.mjs';
-import { detectLauncher, escapeAppleScript, shellQuote } from '../cli/launch-tui.mjs';
+import { detectLauncher, escapeAppleScript, launchTui, shellQuote } from '../cli/launch-tui.mjs';
 import { parseTuiSlashCommand, runHook } from '../hooks/context-hooks.mjs';
 import { buildSurvivalSummary, loadBetaConfig, saveBetaConfig } from '../sidecars/context_monitor/parser.mjs';
 import { repoDir } from './helpers/zip.mjs';
@@ -272,7 +272,7 @@ test('pollSnapshot prioritizes cwd beacon over newer transcript, and --once rend
   const root = mkdtempSync(join(tmpdir(), 'agy-tui-poll-'));
   const cliDir = join(root, 'antigravity-cli');
   const beaconFile = join(root, 'beacon.json');
-  const env = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile };
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile, AGY_CTX_DISABLE_USAGE: '1' };
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
   const now = Date.now();
@@ -405,4 +405,90 @@ test('PreInvocation hook intercepts /context-monitor:tui and /tui with 0 LLM tur
     runHook({ conversationId: CONV_A, lastUserInput: '/tui', invocationNum: 1 }, { event: 'PreInvocation', env, home: root }),
     {},
   );
+
+  // Prompts that merely quote <USER_REQUEST>/tui</USER_REQUEST> are NOT intercepted.
+  assert.equal(parseTuiSlashCommand('What does <USER_REQUEST>/tui</USER_REQUEST> mean?'), null);
+});
+
+test('Codex review regressions: CJK cell width, control-char sanitization, scrolling, negative deltas, ROI, non-bust events, save errors, launcher errors, Windows command', () => {
+  // 1. CJK cell width & control-char sanitization in renderFrame
+  const state = createInitialState({ color: false });
+  const rich = makeRichSnap();
+  rich.turns[1].cacheEvent = 'model_switch';
+  delete rich.turns[1].bustCause;
+  rich.turns[1].deltaTokens = -28_000;
+  rich.turns[2].compaction = { beforeTokens: 412_000, afterTokens: 18_000, reReadFiles: 3, reReadTokens: 19_000 };
+  delete rich.turns[2].compactionRoi;
+  rich.topHogs = [{ label: 'bad\nfile\x1b[31m.ts', category: 'files', tokens: 12_000 }];
+  state.rawSnapshot = rich;
+  state.snapshot = rich;
+  state.sessionTitle = '检查'.repeat(24) + '\n\x1b[31m';
+
+  const headerLines = renderFrame(state, 80, 24);
+  assert.equal(headerLines.length, 24);
+  for (const l of headerLines) assert.ok(visibleLen(l) <= 80, `exceeded 80 cells: ${visibleLen(l)}`);
+
+  // 2. History: negative delta sign, non-bust event, parser turn.compaction ROI, sanitized hog label
+  state.tab = 'history';
+  state.selectedTurnIdx = 1;
+  const hist1 = renderFrame(state, 90, 24).join('\n');
+  assert.ok(hist1.includes('(-28K)'), hist1);
+  assert.ok(hist1.includes('Event: model switch'), hist1);
+  assert.ok(!hist1.includes('Cache bust: model_switch'), hist1);
+  assert.ok(hist1.includes('bad file.ts'), hist1);
+
+  state.selectedTurnIdx = 2;
+  const hist2 = renderFrame(state, 90, 24).join('\n');
+  assert.ok(hist2.includes('Compaction ROI: 412K -> 18K (-96%) · 3 re-reads (+19K)'), hist2);
+
+  // 3. Short-screen scrolling for Settings and Sessions overlay
+  state.tab = 'settings';
+  state.settingsCursor = 8; // last Beta item (Self-inspection CLI)
+  const shortSettings = renderFrame(state, 90, 18).join('\n');
+  assert.ok(shortSettings.includes('Self-inspection CLI'), shortSettings);
+
+  state.sessions = Array.from({ length: 20 }, (_, i) => ({
+    id: `aaaaaaaa-1111-2222-3333-${String(i).padStart(12, '0')}`,
+    title: `Session #${i}`,
+    appLabel: 'CLI',
+    mtimeMs: Date.now(),
+    size: 1000,
+    isSubagent: false,
+  }));
+  state.overlay = 'sessions';
+  state.sessionCursor = 20;
+  const shortSessions = renderFrame(state, 90, 18).join('\n');
+  assert.ok(shortSessions.includes('Session #19'), shortSessions);
+
+  // 4. Settings save error does not throw or mutate state
+  state.overlay = null;
+  state.tab = 'settings';
+  state.settingsCursor = 0;
+  const beforeLimit = state.cliConfig.limit;
+  handleKey(state, 'right', {
+    onSaveCliConfig: () => {
+      throw new Error('EISDIR');
+    },
+  });
+  assert.equal(state.cliConfig.limit, beforeLimit);
+  assert.match(state.statusFlash, /Save failed/);
+
+  // 5. Launcher failure returns launched: false and Windows command uses double quotes
+  const failed = launchTui({
+    env: { TMUX: '/tmp/tmux-1000/default,1,0' },
+    platform: 'linux',
+    isTty: false,
+    spawnSyncImpl: () => ({ error: Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), status: null }),
+  });
+  assert.equal(failed.launched, false);
+
+  const winCmd = launchTui({
+    platform: 'win32',
+    env: {},
+    isTty: false,
+    nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+    tuiPath: 'C:\\Users\\tester\\cli\\tui.mjs',
+  }).command;
+  assert.ok(winCmd.startsWith('"C:\\Program Files\\nodejs\\node.exe"'), winCmd);
+  assert.ok(!winCmd.includes("'"), winCmd);
 });

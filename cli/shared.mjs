@@ -91,7 +91,64 @@ const APP_ALIASES = {
   ide: 'antigravity-ide',
 };
 
-const ANSI_RE = /\x1b\[[0-9;]*m/g;
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const CTRL_RE = /[\x00-\x1f\x7f-\x9f]/g;
+
+export function sanitizeTerminalText(str) {
+  return String(str ?? '')
+    .replace(ANSI_RE, '')
+    .replace(CTRL_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isWideCodePoint(cp) {
+  if (cp < 0x1100) return false;
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+function isZeroWidthCodePoint(cp) {
+  return (
+    cp === 0x200d ||
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f)
+  );
+}
+
+function segmentDisplayWidth(seg) {
+  let w = 0;
+  for (const ch of seg) {
+    const cp = ch.codePointAt(0);
+    if (cp == null || isZeroWidthCodePoint(cp)) continue;
+    w += isWideCodePoint(cp) ? 2 : 1;
+  }
+  return w;
+}
+
+const GRAPHEME_SEGMENTER = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+
+function splitGraphemes(text) {
+  if (!GRAPHEME_SEGMENTER) return [...text];
+  return [...GRAPHEME_SEGMENTER.segment(text)].map((s) => s.segment);
+}
 
 export const ANSI = {
   reset: '\x1b[0m',
@@ -119,7 +176,12 @@ export function stripAnsi(str) {
 }
 
 export function visibleLen(str) {
-  return stripAnsi(str).length;
+  const plain = stripAnsi(str);
+  let width = 0;
+  for (const seg of splitGraphemes(plain)) {
+    width += segmentDisplayWidth(seg);
+  }
+  return width;
 }
 
 export function truncateVisible(str, maxWidth) {
@@ -144,9 +206,22 @@ export function truncateVisible(str, maxWidth) {
         continue;
       }
     }
-    out += raw[i];
-    vis += 1;
-    i += 1;
+    const nextEsc = raw.indexOf('\x1b', i);
+    const chunk = nextEsc === -1 ? raw.slice(i) : raw.slice(i, nextEsc);
+    let consumed = 0;
+    let stopped = false;
+    for (const seg of splitGraphemes(chunk)) {
+      const w = segmentDisplayWidth(seg);
+      if (vis + w > target) {
+        stopped = true;
+        break;
+      }
+      out += seg;
+      vis += w;
+      consumed += seg.length;
+    }
+    i += consumed;
+    if (stopped) break;
   }
   if (limit > 1) out += '…';
   if (sawAnsi) out += ANSI.reset;
@@ -314,14 +389,15 @@ export function applyManualTtl(snap, ttlSetting = 'auto') {
     counts[MISS_FIELDS[cacheEvent]] += 1;
     return { ...t, cacheEvent, missTtlMs: manualMs, missTtlSource: 'manual' };
   });
-  return { ...snap, turns, cache: { ...(snap.cache || {}), busts: { ...busts, ...counts } } };
+  return { ...snap, turns, cache: { ...(snap.cache || {}), manualTtlMs: manualMs, busts: { ...busts, ...counts } } };
 }
 
 export function evaluateCacheWarmth(snap, nowMs = Date.now()) {
   const cache = snap?.cache || {};
   const ttl = cache.ttl || null;
-  const regime = ttl?.regime === 'variable' ? 'variable' : 'fixed';
-  const ttlMs = Math.max(1, Number(ttl?.ttlMs) || DEFAULT_TTL_MS);
+  const manualMs = Number(cache.manualTtlMs) || 0;
+  const regime = manualMs > 0 ? 'fixed' : ttl?.regime === 'variable' ? 'variable' : 'fixed';
+  const ttlMs = manualMs > 0 ? manualMs : Math.max(1, Number(ttl?.ttlMs) || DEFAULT_TTL_MS);
 
   if (cache.compacted) {
     return { state: 'reset', short: 'reset', label: 'Reset after compact', ttlMs, regime };
@@ -421,15 +497,18 @@ export function describeTtl(ttl) {
 
 export function describeCacheEvent(turn) {
   if (!turn?.cacheEvent) return '';
-  if (turn.bustCause) return String(turn.bustCause);
+  if (turn.cacheBreak?.label) return sanitizeTerminalText(turn.cacheBreak.label);
+  if (turn.bustCause) return sanitizeTerminalText(turn.bustCause);
   const map = {
     ttl_expired: 'TTL expired',
     likely_ttl_expired: 'likely TTL expired',
     cache_evicted: 'evicted before TTL',
     cache_miss: 'cache miss',
     prefix_mutated: 'prefix changed',
+    model_switch: 'model switch',
+    compacted: 'compacted',
   };
-  return map[turn.cacheEvent] || String(turn.cacheEvent);
+  return map[turn.cacheEvent] || sanitizeTerminalText(turn.cacheEvent);
 }
 
 export function formatPresetLabel(kind, value) {
@@ -535,6 +614,23 @@ export function saveCliConfig(patch = {}, { env = process.env, home = homedir() 
 
 const MAX_BEACON_CWDS = 16;
 
+export function detectTerminalKey(env = process.env) {
+  const keys = [
+    ['TMUX_PANE', 'tmux'],
+    ['WEZTERM_PANE', 'wezterm'],
+    ['KITTY_WINDOW_ID', 'kitty'],
+    ['ZELLIJ_PANE_ID', 'zellij'],
+    ['ITERM_SESSION_ID', 'iterm'],
+    ['TERM_SESSION_ID', 'term'],
+    ['WT_SESSION', 'wt'],
+  ];
+  for (const [envVar, prefix] of keys) {
+    const val = String(env?.[envVar] || '').trim();
+    if (val) return `${prefix}:${val}`;
+  }
+  return '';
+}
+
 export function beaconPath({ env = process.env, home = homedir() } = {}) {
   return env.AGY_CTX_CLI_BEACON || join(home, '.gemini', 'context-monitor-cli-beacon.json');
 }
@@ -546,18 +642,19 @@ function normalizeCwdKey(cwd) {
 }
 
 export function writeSessionBeacon(
-  { conversationId = '', transcriptPath = '', cwd = '', nowMs = Date.now() } = {},
+  { conversationId = '', transcriptPath = '', cwd = '', terminalKey, nowMs = Date.now() } = {},
   { env = process.env, home = homedir() } = {},
 ) {
   if (!conversationId && !transcriptPath) return null;
   const file = beaconPath({ env, home });
-  let existing = { latest: null, byCwd: {} };
+  let existing = { latest: null, byCwd: {}, byTerminal: {} };
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'));
     if (parsed && typeof parsed === 'object') {
       existing = {
         latest: parsed.latest || null,
         byCwd: parsed.byCwd && typeof parsed.byCwd === 'object' ? { ...parsed.byCwd } : {},
+        byTerminal: parsed.byTerminal && typeof parsed.byTerminal === 'object' ? { ...parsed.byTerminal } : {},
       };
     }
   } catch {
@@ -565,14 +662,28 @@ export function writeSessionBeacon(
   }
 
   const normCwd = normalizeCwdKey(cwd);
+  const termKey = terminalKey !== undefined ? String(terminalKey || '') : detectTerminalKey(env);
   const entry = {
     conversationId: String(conversationId || ''),
     transcriptPath: String(transcriptPath || ''),
     cwd: normCwd,
+    terminalKey: termKey,
     updatedAtMs: Number(nowMs) || Date.now(),
   };
 
   existing.latest = entry;
+  if (termKey) {
+    existing.byTerminal[termKey] = entry;
+    const tKeys = Object.keys(existing.byTerminal);
+    if (tKeys.length > MAX_BEACON_CWDS) {
+      tKeys
+        .sort((a, b) => (existing.byTerminal[b]?.updatedAtMs || 0) - (existing.byTerminal[a]?.updatedAtMs || 0))
+        .slice(MAX_BEACON_CWDS)
+        .forEach((k) => {
+          delete existing.byTerminal[k];
+        });
+    }
+  }
   if (normCwd) {
     existing.byCwd[normCwd] = entry;
     const keys = Object.keys(existing.byCwd);
@@ -595,7 +706,7 @@ export function writeSessionBeacon(
 }
 
 export function readSessionBeacon(
-  { cwd = process.cwd(), nowMs = Date.now(), maxCwdAgeMs = 30 * 60_000, maxGlobalAgeMs = 10 * 60_000 } = {},
+  { cwd = process.cwd(), terminalKey, nowMs = Date.now(), maxCwdAgeMs = 30 * 60_000, maxGlobalAgeMs = 10 * 60_000 } = {},
   { env = process.env, home = homedir() } = {},
 ) {
   const file = beaconPath({ env, home });
@@ -606,6 +717,15 @@ export function readSessionBeacon(
     return null;
   }
   if (!parsed || typeof parsed !== 'object') return null;
+
+  const termKey = terminalKey !== undefined ? String(terminalKey || '') : detectTerminalKey(env);
+  const byTerminal = parsed.byTerminal && typeof parsed.byTerminal === 'object' ? parsed.byTerminal : {};
+  if (termKey) {
+    const exactTerm = byTerminal[termKey];
+    if (exactTerm && nowMs - (exactTerm.updatedAtMs || 0) <= maxCwdAgeMs) {
+      return { ...exactTerm, match: 'terminal' };
+    }
+  }
 
   const normCwd = normalizeCwdKey(cwd);
   const byCwd = parsed.byCwd && typeof parsed.byCwd === 'object' ? parsed.byCwd : {};

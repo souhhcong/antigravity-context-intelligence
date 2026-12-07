@@ -397,13 +397,12 @@ const TUI_TABS = new Set(['overview', 'history', 'cache', 'settings']);
 
 /** Parse `/context-monitor:tui` or `/tui` (with optional `--split` / `--tab <name>`). */
 export function parseTuiSlashCommand(lastUserInput) {
-  const raw = String(lastUserInput || '');
-  const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(raw);
-  const cleaned = (reqMatch ? reqMatch[1] : raw)
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, ' ')
-    .replace(/<\/?USER_REQUEST>/gi, ' ')
-    .trim();
+  const raw = String(lastUserInput || '').trim();
+  const envelopeMatch =
+    /^<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>(?:\s*<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>)*$/i.exec(
+      raw,
+    );
+  const cleaned = (envelopeMatch ? envelopeMatch[1] : raw).trim();
   const m = /^\/(?:context-monitor:)?tui(?:\s+(.*))?$/i.exec(cleaned);
   if (!m) return null;
   let split = false;

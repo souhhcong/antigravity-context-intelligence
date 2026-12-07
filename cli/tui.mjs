@@ -1,16 +1,24 @@
 #!/usr/bin/env node
-import { realpathSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  CACHE_DROP_EVENTS,
   ID_RE,
+  analyzeTranscriptSteps,
+  computeCostSummary,
   extractConversationTitle,
+  findSubagentLinks,
   findTranscriptFile,
   listRecentConversations,
   loadBetaConfig,
+  loadPricingOverrides,
   readContextSnapshot,
+  readTranscriptSteps,
   refreshAccountUsage,
   saveBetaConfig,
+  summarizeSubagents,
 } from '../sidecars/context_monitor/parser.mjs';
 import {
   ANSI,
@@ -41,6 +49,7 @@ import {
   renderSegmentedBar,
   resolveAppDataDirs,
   resolveLimit,
+  sanitizeTerminalText,
   saveCliConfig,
   truncateVisible,
   visibleLen,
@@ -178,15 +187,49 @@ export function refreshSessionList(state, { appDataDirs = [], app = 'all', env =
   return state.sessions;
 }
 
+function analyzeDirectTranscript(filePath, dirs, { env, home }) {
+  let stat;
+  try {
+    stat = statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+  const steps = readTranscriptSteps(filePath, stat);
+  const snap = analyzeTranscriptSteps(steps, stat.size, stat.mtimeMs);
+  const prices = loadPricingOverrides({ env, home });
+  const cost = Object.keys(prices).length
+    ? computeCostSummary(snap.turns, {
+        overrides: prices,
+        plannerModelName: snap.plannerModelName,
+        usedPlanExecute: Boolean(snap.executorModelName),
+      })
+    : snap.cost;
+  const subagents = summarizeSubagents(snap.subagentLinks || findSubagentLinks(steps), {
+    appDataDirs: dirs,
+    pricing: prices,
+  });
+  return {
+    ...snap,
+    etag: `direct:${stat.ino}:${stat.size}:${stat.mtimeMs}`,
+    cost,
+    subagents,
+  };
+}
+
 export function pollSnapshot(
   state,
   { appDataDirs = [], app = 'all', cwd = process.cwd(), env = process.env, home = homedir(), nowMs = Date.now(), force = false } = {},
 ) {
   const dirs = resolveAppDataDirs({ appDataDirs, app, env, home });
   const startMs = performance.now();
-  refreshAccountUsage?.({ force: force || state.etag === '', env, home });
+  const disableUsage = env?.AGY_CTX_DISABLE_USAGE === '1';
+  if (!disableUsage) {
+    refreshAccountUsage?.({ force: force || state.etag === '', env, home });
+  }
 
   let resolvedId = '';
+  let directPath = '';
   let sessionTitle = '';
   let followSource = 'none';
 
@@ -194,7 +237,7 @@ export function pollSnapshot(
     const found = findTranscriptFile(state.pinnedConvId, dirs);
     if (found) {
       resolvedId = state.pinnedConvId;
-      sessionTitle = extractConversationTitle(found.path) || '';
+      sessionTitle = sanitizeTerminalText(extractConversationTitle(found.path) || '');
       followSource = 'pinned';
     }
   }
@@ -205,8 +248,20 @@ export function pollSnapshot(
       const found = findTranscriptFile(beacon.conversationId, dirs);
       if (found) {
         resolvedId = beacon.conversationId;
-        sessionTitle = extractConversationTitle(found.path) || '';
-        followSource = beacon.match === 'cwd' ? 'beacon-cwd' : 'beacon-recent';
+        sessionTitle = sanitizeTerminalText(extractConversationTitle(found.path) || '');
+        followSource = beacon.match === 'terminal' || beacon.match === 'cwd' ? 'beacon-cwd' : 'beacon-recent';
+      }
+    } else if (beacon?.transcriptPath) {
+      const candidate = resolve(beacon.transcriptPath);
+      try {
+        if (statSync(candidate).isFile()) {
+          directPath = candidate;
+          resolvedId = `path:${candidate}`;
+          sessionTitle = sanitizeTerminalText(extractConversationTitle(candidate) || '');
+          followSource = beacon.match === 'terminal' || beacon.match === 'cwd' ? 'beacon-cwd' : 'beacon-recent';
+        }
+      } catch {
+        // Ignore missing beacon transcript file.
       }
     }
   }
@@ -220,7 +275,7 @@ export function pollSnapshot(
     })[0];
     if (latest) {
       resolvedId = latest.id;
-      sessionTitle = latest.title || '';
+      sessionTitle = sanitizeTerminalText(latest.title || '');
       followSource = 'latest';
     }
   }
@@ -242,12 +297,15 @@ export function pollSnapshot(
   const rawEtag = !force && !switched && state.etag.startsWith(prefix) ? state.etag.slice(prefix.length) : '';
   const remaining = Math.max(0, SIBLING_BUDGET_MS - (performance.now() - startMs));
 
-  const snap = readContextSnapshot(resolvedId, {
-    etag: rawEtag,
-    appDataDirs: dirs,
-    siblingBudgetMs: remaining,
-    nowMs,
-  });
+  const snap = directPath
+    ? analyzeDirectTranscript(directPath, dirs, { env, home })
+    : readContextSnapshot(resolvedId, {
+        etag: rawEtag,
+        appDataDirs: dirs,
+        siblingBudgetMs: remaining,
+        nowMs,
+        ...(disableUsage ? { accountUsage: null } : {}),
+      });
 
   if (switched) {
     state.resolvedConvId = resolvedId;
@@ -256,6 +314,13 @@ export function pollSnapshot(
     state.cacheModelIdx = 0;
   }
   state.sessionTitle = sessionTitle;
+
+  if (!snap) {
+    state.rawSnapshot = null;
+    state.snapshot = null;
+    state.etag = '';
+    return true;
+  }
 
   if (snap.unchanged && !switched) {
     if (snap.etag) state.etag = `${prefix}${snap.etag}`;
@@ -496,32 +561,34 @@ export function handleKey(
       res.needsRender = true;
     } else if (key === 'enter' || key === ' ' || key === 'right' || key === 'left' || key === 'l' || key === 'h') {
       const delta = key === 'left' || key === 'h' ? -1 : 1;
-      if (state.settingsCursor === 0) {
-        const next = cyclePreset(LIMIT_PRESETS, state.cliConfig.limit, delta);
-        state.cliConfig = { ...state.cliConfig, limit: next };
-        onSaveCliConfig(state.cliConfig);
-        state.statusFlash = `Ceiling: ${formatPresetLabel('limit', next)}`;
-        res.needsRender = true;
-      } else if (state.settingsCursor === 1) {
-        const next = cyclePreset(COMPACT_PRESETS, state.cliConfig.compactAt, delta);
-        state.cliConfig = { ...state.cliConfig, compactAt: next };
-        onSaveCliConfig(state.cliConfig);
-        state.statusFlash = `Compact alert: ${formatPresetLabel('compact', next)}`;
-        res.needsRender = true;
-      } else if (state.settingsCursor === 2) {
-        const next = cyclePreset(TTL_PRESETS, state.cliConfig.ttl, delta);
-        state.cliConfig = { ...state.cliConfig, ttl: next };
-        if (state.rawSnapshot) state.snapshot = applyManualTtl(state.rawSnapshot, next);
-        onSaveCliConfig(state.cliConfig);
-        state.statusFlash = `Cache TTL: ${formatPresetLabel('ttl', next)}`;
+      if (state.settingsCursor <= 2) {
+        const prev = state.cliConfig;
+        const field = state.settingsCursor === 0 ? 'limit' : state.settingsCursor === 1 ? 'compactAt' : 'ttl';
+        const presets = state.settingsCursor === 0 ? LIMIT_PRESETS : state.settingsCursor === 1 ? COMPACT_PRESETS : TTL_PRESETS;
+        const nextVal = cyclePreset(presets, prev[field], delta);
+        const nextCfg = { ...prev, [field]: nextVal };
+        try {
+          onSaveCliConfig(nextCfg);
+          state.cliConfig = nextCfg;
+          if (field === 'ttl' && state.rawSnapshot) state.snapshot = applyManualTtl(state.rawSnapshot, nextVal);
+          const label = field === 'limit' ? 'Ceiling' : field === 'compactAt' ? 'Compact alert' : 'Cache TTL';
+          const kind = field === 'limit' ? 'limit' : field === 'compactAt' ? 'compact' : 'ttl';
+          state.statusFlash = `${label}: ${formatPresetLabel(kind, nextVal)}`;
+        } catch (err) {
+          state.statusFlash = `Save failed: ${sanitizeTerminalText(err?.message || 'write error')}`;
+        }
         res.needsRender = true;
       } else if (key === 'enter' || key === ' ') {
         const item = BETA_ITEMS[state.settingsCursor - 3];
         if (item) {
           const nextVal = !state.betaConfig[item.flag];
-          state.betaConfig = { ...state.betaConfig, [item.flag]: nextVal };
-          onSaveBetaConfig({ [item.flag]: nextVal });
-          state.statusFlash = `${item.label}: ${nextVal ? 'ON' : 'OFF'}`;
+          try {
+            onSaveBetaConfig({ [item.flag]: nextVal });
+            state.betaConfig = { ...state.betaConfig, [item.flag]: nextVal };
+            state.statusFlash = `${item.label}: ${nextVal ? 'ON' : 'OFF'}`;
+          } catch (err) {
+            state.statusFlash = `Save failed: ${sanitizeTerminalText(err?.message || 'write error')}`;
+          }
           res.needsRender = true;
         }
       }
@@ -594,7 +661,7 @@ function renderOverviewLeft(state, width, nowMs) {
     );
     if (state.wasteExpanded) {
       for (const item of (dw.topItems || []).slice(0, 4)) {
-        lines.push(truncateVisible(`  ${paint(fmtTok(item.tokens), ANSI.dim, c)} ${item.label} (${item.reason})`, width));
+        lines.push(truncateVisible(`  ${paint(fmtTok(item.tokens), ANSI.dim, c)} ${sanitizeTerminalText(item.label)} (${sanitizeTerminalText(item.reason)})`, width));
       }
     }
   }
@@ -676,7 +743,7 @@ function renderOverviewRight(state, width, nowMs) {
       for (const it of (sub.items || []).slice(0, 5)) {
         const flags = [it.heavyStart ? 'heavy' : '', it.longRun ? 'long' : ''].filter(Boolean).join(',');
         const tag = flags ? ` [${flags}]` : '';
-        lines.push(truncateVisible(`  ${it.role || 'sub'} (${it.turns}t, ${fmtTok(it.peakContext)})${tag}`, width));
+        lines.push(truncateVisible(`  ${sanitizeTerminalText(it.role || 'sub')} (${it.turns}t, ${fmtTok(it.peakContext)})${tag}`, width));
       }
     }
   }
@@ -763,15 +830,21 @@ function renderHistoryTab(state, width, height) {
     const { turn } = colsData[x];
     if (x === selCol) markerRow += paint('▲', ANSI.bold, c);
     else if (turn.compacted) markerRow += paint('c', ANSI.cyan, c);
-    else if (turn.cacheEvent) markerRow += paint('×', ANSI.red, c);
+    else if (CACHE_DROP_EVENTS.has(turn.cacheEvent)) markerRow += paint('×', ANSI.red, c);
     else markerRow += ' ';
   }
   lines.push(truncateVisible(markerRow, width));
 
   // Selected turn inspector
   const t = turns[selIdx];
-  const deltaStr = t.deltaTokens ? ` (${t.deltaTokens > 0 ? '+' : ''}${fmtTok(t.deltaTokens)})` : '';
-  lines.push(truncateVisible(paint(`Turn ${t.turn} · ${t.modelName || t.model || 'model'} · ${fmtTok(t.contextTokens)}${deltaStr}`, ANSI.bold, c), width));
+  const deltaNum = Number(t.deltaTokens) || 0;
+  const deltaStr = deltaNum ? ` (${deltaNum > 0 ? '+' : '-'}${fmtTok(Math.abs(deltaNum))})` : '';
+  lines.push(
+    truncateVisible(
+      paint(`Turn ${t.turn} · ${sanitizeTerminalText(t.modelName || t.model || 'model')} · ${fmtTok(t.contextTokens)}${deltaStr}`, ANSI.bold, c),
+      width,
+    ),
+  );
   lines.push(
     truncateVisible(
       `Cache ${fmtPct(t.cacheRate || 0)} (${fmtTok(t.cacheReadTokens || 0)} hit / ${fmtTok(t.newInputTokens || 0)} new) · Out ${fmtTok(t.outputTokens || 0)}`,
@@ -779,14 +852,23 @@ function renderHistoryTab(state, width, height) {
     ),
   );
   if (t.cacheEvent) {
-    lines.push(truncateVisible(paint(`Cache bust: ${describeCacheEvent(t)} (-${fmtTok(t.missedCacheTokens || 0)})`, ANSI.red, c), width));
+    if (CACHE_DROP_EVENTS.has(t.cacheEvent)) {
+      lines.push(truncateVisible(paint(`Cache bust: ${describeCacheEvent(t)} (-${fmtTok(t.missedCacheTokens || 0)})`, ANSI.red, c), width));
+    } else {
+      lines.push(truncateVisible(paint(`Event: ${describeCacheEvent(t)}`, ANSI.cyan, c), width));
+    }
   }
-  if (t.compacted && t.compactionRoi) {
-    const roi = t.compactionRoi;
+  const roi = t.compaction || t.compactionRoi;
+  if (t.compacted && roi) {
+    const before = Number(roi.beforeTokens ?? roi.before) || 0;
+    const after = Number(roi.afterTokens ?? roi.after) || 0;
+    const dropPct = Number.isFinite(roi.dropPct) ? Math.round(roi.dropPct) : before > 0 ? Math.round(((before - after) / before) * 100) : 0;
+    const reReadCount = Number(roi.reReadFiles ?? roi.rereadCount) || 0;
+    const reReadTok = Number(roi.reReadTokens ?? roi.rereadTokens) || 0;
     lines.push(
       truncateVisible(
         paint(
-          `Compaction ROI: ${fmtTok(roi.before)} -> ${fmtTok(roi.after)} (-${Math.round(roi.dropPct || 0)}%) · ${roi.rereadCount || 0} re-reads (+${fmtTok(roi.rereadTokens || 0)})`,
+          `Compaction ROI: ${fmtTok(before)} -> ${fmtTok(after)} (-${dropPct}%) · ${reReadCount} re-reads (+${fmtTok(reReadTok)})`,
           ANSI.cyan,
           c,
         ),
@@ -803,7 +885,7 @@ function renderHistoryTab(state, width, height) {
     const cat = CATEGORY_BY_KEY[h.category];
     const badge = paint(padVisible(cat?.shortLabel || h.category || 'item', 6), cat ? ANSI.fg256(cat.color256) : ANSI.dim, c);
     const tok = padVisible(fmtTok(h.tokens), 6, 'right');
-    lines.push(truncateVisible(`${badge} ${tok}  ${h.label}`, width));
+    lines.push(truncateVisible(`${badge} ${tok}  ${sanitizeTerminalText(h.label)}`, width));
   }
 
   return lines.slice(0, height);
@@ -891,8 +973,9 @@ function renderCacheTab(state, width, height) {
 
 function renderSettingsTab(state, width, height) {
   const c = state.color;
-  const lines = [];
-  lines.push(sectionTitle('Display settings', 'shared with /statusline', width, c));
+  const showDesc = width >= 52 && height >= 19;
+  const rows = [];
+  rows.push({ line: sectionTitle('Display settings', 'shared with /statusline', width, c), cursor: -1 });
 
   const displayRows = [
     { label: 'Context ceiling', value: formatPresetLabel('limit', state.cliConfig.limit) },
@@ -903,13 +986,15 @@ function renderSettingsTab(state, width, height) {
     const active = state.settingsCursor === i;
     const ptr = active ? paint('▸', ANSI.bold, c) : ' ';
     const val = `< ${displayRows[i].value} >`;
-    const row = kvRow(`${ptr} ${displayRows[i].label}`, val, width, c, active ? ANSI.bold + ANSI.cyan : '');
-    lines.push(row);
+    rows.push({
+      line: kvRow(`${ptr} ${displayRows[i].label}`, val, width, c, active ? ANSI.bold + ANSI.cyan : ''),
+      cursor: i,
+    });
   }
 
   const enabledCount = BETA_ITEMS.filter((b) => state.betaConfig[b.flag]).length;
-  lines.push('');
-  lines.push(sectionTitle('Beta features (opt-in)', `${enabledCount}/${BETA_ITEMS.length}`, width, c));
+  rows.push({ line: '', cursor: -1 });
+  rows.push({ line: sectionTitle('Beta features (opt-in)', `${enabledCount}/${BETA_ITEMS.length}`, width, c), cursor: -1 });
 
   for (let i = 0; i < BETA_ITEMS.length; i += 1) {
     const item = BETA_ITEMS[i];
@@ -919,20 +1004,32 @@ function renderSettingsTab(state, width, height) {
     const ptr = active ? paint('▸', ANSI.bold, c) : ' ';
     const box = checked ? paint('[x]', ANSI.green, c) : paint('[ ]', ANSI.dim, c);
     const name = active ? paint(item.label, ANSI.bold, c) : item.label;
-    lines.push(truncateVisible(`${ptr} ${box} ${name} ${paint(`(${item.hook})`, ANSI.dim, c)}`, width));
-    if (width >= 52) {
-      lines.push(truncateVisible(`      ${paint(item.desc, ANSI.dim, c)}`, width));
+    rows.push({
+      line: truncateVisible(`${ptr} ${box} ${name} ${paint(`(${item.hook})`, ANSI.dim, c)}`, width),
+      cursor: rowIdx,
+    });
+    if (showDesc) {
+      rows.push({ line: truncateVisible(`      ${paint(item.desc, ANSI.dim, c)}`, width), cursor: rowIdx });
     }
   }
 
-  return lines.slice(0, height);
+  if (rows.length <= height) return rows.map((r) => r.line);
+
+  // Scroll window to keep the active settingsCursor row visible on short terminals.
+  const activeIdx = rows.findIndex((r) => r.cursor === state.settingsCursor);
+  const start = Math.max(0, Math.min(rows.length - height, Math.max(0, activeIdx - Math.floor(height / 2))));
+  return rows.slice(start, start + height).map((r) => r.line);
 }
 
-function renderOverlayBox(title, bodyLines, cols, rows, color) {
+function renderOverlayBox(title, bodyLines, cols, bodyHeight, color, activeIdx = 0) {
   const boxW = Math.min(cols - 2, Math.max(36, Math.min(68, cols - 4)));
   const innerW = boxW - 2;
-  const maxBody = Math.max(1, rows - 6);
-  const clipped = bodyLines.slice(0, maxBody);
+  const maxBody = Math.max(1, bodyHeight - 2);
+  let start = 0;
+  if (bodyLines.length > maxBody && activeIdx >= 0) {
+    start = Math.max(0, Math.min(bodyLines.length - maxBody, activeIdx - Math.floor(maxBody / 2)));
+  }
+  const clipped = bodyLines.slice(start, start + maxBody);
   const top = `┌─ ${truncateVisible(title, innerW - 3)} ${'─'.repeat(Math.max(0, innerW - visibleLen(title) - 3))}┐`;
   const bottom = `└${'─'.repeat(innerW)}┘`;
   const out = [paint(truncateVisible(top, boxW), ANSI.cyan, color)];
@@ -958,8 +1055,8 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
         : paint('AUTO', ANSI.cyan, c);
   const titleText = w < 64 ? 'Context' : 'Context Intelligence';
   const titlePart = paint(titleText, ANSI.bold, c);
-  const modelPart = snap?.modelName ? ` · ${snap.modelName}` : '';
-  const sessionPart = state.sessionTitle ? ` · ${state.sessionTitle}` : '';
+  const modelPart = snap?.modelName ? ` · ${sanitizeTerminalText(snap.modelName)}` : '';
+  const sessionPart = state.sessionTitle ? ` · ${sanitizeTerminalText(state.sessionTitle)}` : '';
   const header1 = padVisible(`${titlePart} [${modeBadge}]${modelPart}${sessionPart}`, w);
 
   // Header row 2 (tabs)
@@ -989,11 +1086,11 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
       const ptr = state.sessionCursor === i + 1 ? paint('▸', ANSI.bold, c) : ' ';
       const mark = state.pinnedConvId === s.id ? paint('✓', ANSI.green, c) : ' ';
       const subTag = s.isSubagent ? '[sub] ' : '';
-      const label = s.title || s.id.slice(0, 8);
+      const label = sanitizeTerminalText(s.title || s.id.slice(0, 8));
       const meta = `${s.appLabel} · ${fmtRelTime(s.mtimeMs, nowMs)} · ${fmtBytes(s.size)}`;
       items.push(`${ptr} ${mark} ${subTag}${label}  ${paint(meta, ANSI.dim, c)}`);
     }
-    bodyLines = renderOverlayBox('Select Session (Enter to pick, Esc to close)', items, w, h, c);
+    bodyLines = renderOverlayBox('Select Session (Enter to pick, Esc to close)', items, w, bodyHeight, c, state.sessionCursor);
   } else if (state.overlay === 'help') {
     const helpItems = [
       '1-4 / Tab       Switch tabs (Overview, History, Cache, Settings)',
@@ -1008,7 +1105,7 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
       'tmux popup tip:',
       'tmux display-popup -E -w 85% -h 85% "node .../cli/tui.mjs"',
     ];
-    bodyLines = renderOverlayBox('Keybindings (? or Esc to close)', helpItems, w, h, c);
+    bodyLines = renderOverlayBox('Keybindings (? or Esc to close)', helpItems, w, bodyHeight, c, 0);
   } else if (!snap?.hasData && state.tab !== 'settings') {
     bodyLines = [
       '',
