@@ -11,6 +11,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findAgyBinary } from './parser.mjs';
 
+// The plugin id from plugin.json. agy installs to plugins/<id> and namespaces
+// skills as /<id>:<skill>, so this stays 'context-monitor' after the product
+// rename: changing it would make Update install a second copy beside the old
+// one and strand users' /statusline paths.
 export const PLUGIN_NAME = 'context-monitor';
 export const REPO_URL = 'https://github.com/souhhcong/antigravity-context-intelligence';
 export const LATEST_RELEASE_API = 'https://api.github.com/repos/souhhcong/antigravity-context-intelligence/releases/latest';
