@@ -25,6 +25,7 @@ import {
   refreshAccountUsage,
 } from '../sidecars/context_monitor/parser.mjs';
 import { evaluateCompactionStatus, fmtPct, fmtTok } from '../skills/context-intelligence/scripts/inspect.mjs';
+import { launchTui } from '../cli/launch-tui.mjs';
 
 /** Every injected message starts with this, so the parser can name it as our own. */
 export const NUDGE_PREFIX = '[Context Intelligence]';
@@ -392,6 +393,38 @@ function eventFlags(event) {
 }
 
 /** What to print when the hook has nothing to say for this event. */
+const TUI_TABS = new Set(['overview', 'history', 'cache', 'settings']);
+
+/** Parse `/context-monitor:tui` or `/tui` (with optional `--split` / `--tab <name>`). */
+export function parseTuiSlashCommand(lastUserInput) {
+  const raw = String(lastUserInput || '');
+  const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(raw);
+  const cleaned = (reqMatch ? reqMatch[1] : raw)
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, ' ')
+    .replace(/<\/?USER_REQUEST>/gi, ' ')
+    .trim();
+  const m = /^\/(?:context-monitor:)?tui(?:\s+(.*))?$/i.exec(cleaned);
+  if (!m) return null;
+  let split = false;
+  let tab = '';
+  const tokens = (m[1] || '').trim().split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === '--split') {
+      split = true;
+    } else if (tok.startsWith('--tab=')) {
+      const val = tok.slice(6).toLowerCase();
+      if (TUI_TABS.has(val)) tab = val;
+    } else if (tok === '--tab' && i + 1 < tokens.length) {
+      const val = tokens[i + 1].toLowerCase();
+      if (TUI_TABS.has(val)) tab = val;
+      i += 1;
+    }
+  }
+  return { matched: true, split, tab };
+}
+
 export function noOpinion(event) {
   return event === 'PreToolUse' ? PASS_THROUGH : {};
 }
@@ -403,7 +436,43 @@ export function runHook(payload, opts = {}) {
   return out && Object.keys(out).length ? out : noOpinion(name);
 }
 
-function runHookInner(payload, { event: name, env = process.env, home = homedir(), nowMs = Date.now() } = {}) {
+function runHookInner(
+  payload,
+  { event: name, env = process.env, home = homedir(), nowMs = Date.now(), launchTuiImpl = launchTui } = {},
+) {
+  if (name === 'PreInvocation' && (payload?.invocationNum == null || Number(payload.invocationNum) === 0)) {
+    const tuiCmd = parseTuiSlashCommand(payload?.lastUserInput);
+    if (tuiCmd) {
+      const conversationId =
+        typeof payload?.conversationId === 'string' && ID_RE.test(payload.conversationId) ? payload.conversationId : '';
+      const stepKey = payload?.initialNumSteps != null ? Number(payload.initialNumSteps) : null;
+      if (conversationId && stepKey != null) {
+        const stateOpts = { env };
+        const state = loadHookState(conversationId, stateOpts);
+        if (state.lastTuiStep === stepKey) {
+          return { terminationBehavior: 'terminate' };
+        }
+        saveHookState(conversationId, { ...state, lastTuiStep: stepKey }, stateOpts);
+      }
+      const appDataDir = resolveTranscript(payload, { env, home })?.appDataDir || '';
+      const res = launchTuiImpl({
+        conversationId,
+        appDataDir,
+        tab: tuiCmd.tab,
+        split: tuiCmd.split,
+        env,
+        isTty: false,
+      });
+      const msg = res.launched
+        ? `${NUDGE_PREFIX} Opened Context Intelligence TUI in ${res.label}.`
+        : `${NUDGE_PREFIX} Could not detect a terminal multiplexer or window to open the TUI automatically. Run in another pane:\n${res.command}`;
+      return {
+        injectSteps: [{ systemMessage: { systemMessage: msg } }],
+        terminationBehavior: 'terminate',
+      };
+    }
+  }
+
   const cfg = loadBetaConfig({ env, home });
   // Zero-cost path: nothing this event serves is on.
   if (!eventFlags(name).some((f) => cfg[f])) return {};

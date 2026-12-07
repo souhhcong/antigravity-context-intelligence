@@ -74,9 +74,9 @@ test('repo paths and anchors referenced in docs exist', () => {
         assert.ok(headingSlugs(readFileSync(target, 'utf8')).has(anchor), `${file} references missing anchor #${anchor} in ${relative(repo, target)}`);
       }
     }
-    for (const [, p] of text.matchAll(/`((?:\.github|docs|sidecars|skills|bench|hooks|vscode-extension|assets|test)\/[^`*\s]+)`/g)) refs.add(join(repo, p));
+    for (const [, p] of text.matchAll(/`((?:\.github|cli|docs|sidecars|skills|bench|hooks|vscode-extension|assets|test)\/[^`*\s]+)`/g)) refs.add(join(repo, p));
     for (const [, p] of text.matchAll(/`(hooks\.json|plugin\.json)`/g)) refs.add(join(repo, p));
-    for (const [, p] of text.matchAll(/node ((?:vscode-extension|sidecars)\/\S+\.m?js)/g)) refs.add(join(repo, p));
+    for (const [, p] of text.matchAll(/node ((?:cli|vscode-extension|sidecars)\/\S+\.m?js)/g)) refs.add(join(repo, p));
     assert.ok(refs.size > 0, `${file}: found no path references; did the extraction break?`);
     for (const p of refs) assert.ok(existsSync(p), `${file} references missing path ${relative(repo, p)}`);
   }
@@ -121,7 +121,7 @@ test('"zero npm dependencies": no manifest declares any, and code imports only n
       if (n === 'node_modules') return [];
       return statSync(join(repo, p)).isDirectory() ? walk(p) : /\.(m?js|cjs)$/.test(n) ? [p] : [];
     });
-  for (const file of [...walk('sidecars'), ...walk('skills'), ...walk('bench'), ...walk('hooks'), ...walk('vscode-extension')]) {
+  for (const file of [...walk('cli'), ...walk('sidecars'), ...walk('skills'), ...walk('bench'), ...walk('hooks'), ...walk('vscode-extension')]) {
     const src = read(file);
     const specs = [
       ...src.matchAll(/^\s*import\s[^'"]*?from\s+['"]([^'"]+)['"]/gm),
@@ -138,6 +138,10 @@ test('"zero npm dependencies": no manifest declares any, and code imports only n
 
 test('"zero outbound network requests": parser, sidecar and extension host load no network modules', () => {
   const files = [
+    'cli/shared.mjs',
+    'cli/statusline.mjs',
+    'cli/tui.mjs',
+    'cli/launch-tui.mjs',
     'sidecars/context_monitor/parser.mjs',
     'sidecars/context_monitor/main.mjs',
     'skills/context-intelligence/scripts/inspect.mjs',

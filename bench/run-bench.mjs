@@ -10,8 +10,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_SCENARIOS_PATH = join(__dirname, 'scenarios.json');
 // The checkout this script lives in: the plugin the treatment arm runs.
 const DEFAULT_PLUGIN_SOURCE = dirname(__dirname);
-// What a plugin install contains (see plugin.json, hooks.json, skills/, sidecars/).
-const PLUGIN_ENTRIES = ['plugin.json', 'hooks.json', 'hooks', 'skills', 'sidecars', 'assets', 'LICENSE'];
+// What a plugin install contains (see plugin.json, hooks.json, cli/, hooks/, skills/, sidecars/).
+const PLUGIN_ENTRIES = ['plugin.json', 'hooks.json', 'cli', 'hooks', 'skills', 'sidecars', 'assets', 'LICENSE'];
 const READ_TOOLS = new Set(['read_file', 'view_file']);
 
 function splitCsv(raw) {

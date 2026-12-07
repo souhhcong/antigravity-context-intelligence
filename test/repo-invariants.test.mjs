@@ -37,7 +37,7 @@ test('numeric lists keep a space after each comma', () => {
   }
 });
 
-test('agy plugin validate --strict passes and counts the hook, skill and sidecar', (t) => {
+test('agy plugin validate --strict passes and counts the hook, skills and sidecar', (t) => {
   const probe = spawnSync('agy', ['plugin', 'validate', '--strict', '--json', repoDir], { encoding: 'utf8' });
   if (probe.error) {
     t.skip('agy CLI not installed');
@@ -47,6 +47,6 @@ test('agy plugin validate --strict passes and counts the hook, skill and sidecar
   const report = JSON.parse(probe.stdout);
   assert.deepEqual(report.findings, []);
   assert.equal(report.components.hooks, 1);
-  assert.equal(report.components.skills, 1);
+  assert.equal(report.components.skills, 2);
   assert.equal(report.components.sidecars, 1);
 });

@@ -1,0 +1,280 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  parseArgs,
+  parseStdinPayload,
+  renderStatusline,
+  usageText,
+} from '../cli/statusline.mjs';
+import {
+  readSessionBeacon,
+  stripAnsi,
+  visibleLen,
+  writeSessionBeacon,
+} from '../cli/shared.mjs';
+import { repoDir } from './helpers/zip.mjs';
+
+const CONV_A = 'aaaaaaaa-1111-2222-3333-444444444444';
+const CONV_B = 'bbbbbbbb-1111-2222-3333-444444444444';
+
+function makeSnap(overrides = {}) {
+  const now = Date.now();
+  return {
+    conversationId: CONV_A,
+    hasData: true,
+    modelName: 'Gemini 4 Hydrogen',
+    modelContextLimit: 1_000_000,
+    autoCompactLimit: 512_000,
+    currentContext: 120_000,
+    compactedPending: false,
+    turnCount: 10,
+    breakdown: {
+      files: 60_000,
+      thinking: 30_000,
+      assistant: 20_000,
+      systemPrompt: 10_000,
+    },
+    cache: {
+      cacheRate: 0.91,
+      cachedPrefix: 100_000,
+      newInput: 20_000,
+      lastOutput: 500,
+      totalOutput: 8_400,
+      lastTurnMs: now - 60_000,
+      compacted: false,
+      ttl: { ttlMs: 300_000, source: 'learned', regime: 'fixed', sampleCount: 8 },
+      busts: { ttlExpired: 0, likelyTtlExpired: 0, evicted: 0, unknown: 0, prefixMutated: 0, wastedTokens: 0, causes: {} },
+    },
+    compactionPlan: {
+      target: 280_000,
+      lo: 220_000,
+      hi: 340_000,
+      floor: 100_000,
+      capped: false,
+      floorAboveCap: false,
+    },
+    growth: {
+      turnsSinceCompact: 10,
+      models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 120_000, perTurn: 10_000, sampleTurns: 6 }],
+    },
+    deadWeight: { totalTokens: 2_000, staleCount: 0, duplicateCount: 0, topItems: [] },
+    cost: { total: 1.42, saved: 3.1, estimated: false, quota: null },
+    subagents: null,
+    turns: [],
+    ...overrides,
+  };
+}
+
+test('statusline parseArgs parses flags and rejects invalid values', () => {
+  const def = parseArgs([], { env: {}, columns: 90 });
+  assert.equal(def.lines, 'auto');
+  assert.equal(def.width, 90);
+  assert.equal(def.beacon, true);
+  assert.equal(def.color, true);
+
+  const custom = parseArgs(
+    ['--lines=2', '--width', '64', '-c', CONV_A, '--app', 'cli', '--limit', '200000', '--compact', 'pct:80', '--ttl', '600000', '--no-beacon', '--no-color'],
+    { env: {} },
+  );
+  assert.equal(custom.lines, '2');
+  assert.equal(custom.width, 64);
+  assert.equal(custom.conversation, CONV_A);
+  assert.equal(custom.app, 'cli');
+  assert.equal(custom.limit, '200000');
+  assert.equal(custom.compact, 'pct:80');
+  assert.equal(custom.ttl, '600000');
+  assert.equal(custom.beacon, false);
+  assert.equal(custom.color, false);
+
+  assert.equal(parseArgs(['-h']).help, true);
+  assert.ok(usageText().includes('statusline.mjs'));
+
+  assert.throws(() => parseArgs(['--lines', '3']), /Invalid --lines/);
+  assert.throws(() => parseArgs(['--width', '5']), /Invalid --width/);
+  assert.throws(() => parseArgs(['--conversation', 'bad']), /Invalid --conversation/);
+  assert.throws(() => parseArgs(['--unknown']), /Unknown argument/);
+});
+
+test('parseStdinPayload extracts agy statusline JSON fields safely', () => {
+  assert.deepEqual(parseStdinPayload(''), { hasPayload: false });
+  assert.deepEqual(parseStdinPayload('{bad'), { hasPayload: false });
+  const p = parseStdinPayload(
+    JSON.stringify({
+      conversationId: CONV_A,
+      transcriptPath: '/tmp/t.jsonl',
+      cwd: '/Users/dev/repo',
+      modelName: 'Gemini 4 Neon',
+      title: 'Fix tests',
+    }),
+  );
+  assert.equal(p.hasPayload, true);
+  assert.equal(p.conversationId, CONV_A);
+  assert.equal(p.transcriptPath, '/tmp/t.jsonl');
+  assert.equal(p.cwd, '/Users/dev/repo');
+  assert.equal(p.modelName, 'Gemini 4 Neon');
+});
+
+test('session beacon correlates by cwd, falls back to recent, and expires stale entries', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-beacon-'));
+  const beaconFile = join(root, 'beacon.json');
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const t0 = 1_700_000_000_000;
+  writeSessionBeacon({ conversationId: CONV_A, cwd: '/tmp/repo-a', nowMs: t0 }, { env, home: root });
+  writeSessionBeacon({ conversationId: CONV_B, cwd: '/tmp/repo-b', nowMs: t0 + 5_000 }, { env, home: root });
+
+  const matchA = readSessionBeacon({ cwd: '/tmp/repo-a', nowMs: t0 + 10_000 }, { env, home: root });
+  assert.equal(matchA?.conversationId, CONV_A);
+  assert.equal(matchA?.match, 'cwd');
+
+  const subA = readSessionBeacon({ cwd: '/tmp/repo-a/src/sub', nowMs: t0 + 10_000 }, { env, home: root });
+  assert.equal(subA?.conversationId, CONV_A);
+  assert.equal(subA?.match, 'cwd');
+
+  const other = readSessionBeacon({ cwd: '/tmp/other', nowMs: t0 + 10_000 }, { env, home: root });
+  assert.equal(other?.conversationId, CONV_B);
+  assert.equal(other?.match, 'recent');
+
+  const expired = readSessionBeacon({ cwd: '/tmp/repo-a', nowMs: t0 + 40 * 60_000 }, { env, home: root });
+  assert.equal(expired, null);
+});
+
+test('renderStatusline adapts between 1 line, 2-line alerts, narrow width, and --no-color', () => {
+  assert.equal(renderStatusline(null, { color: false, width: 80 }), '');
+  assert.equal(renderStatusline({ hasData: false }, { color: false, width: 80 }), '');
+
+  // Normal state: --lines auto emits 1 line (no alerts).
+  const normal = renderStatusline(makeSnap(), { lines: 'auto', width: 100, color: false });
+  assert.equal(normal.split('\n').length, 1);
+  assert.ok(normal.includes('23%'));
+  assert.ok(normal.includes('120K/512K'));
+  assert.ok(normal.includes('Cache 91%'));
+  assert.ok(normal.includes('$1.42'));
+
+  // --lines 2 with no alerts shows top categories + output.
+  const twoLines = renderStatusline(makeSnap(), { lines: '2', width: 100, color: false });
+  assert.equal(twoLines.split('\n').length, 2);
+  assert.match(twoLines.split('\n')[1], /Files 50%.*Out 8\.4K/);
+
+  // Alert state: --lines auto emits 2 lines with alerts.
+  const alertSnap = makeSnap({
+    currentContext: 300_000,
+    deadWeight: { totalTokens: 45_000, staleCount: 2, duplicateCount: 1, topItems: [] },
+    cache: {
+      ...makeSnap().cache,
+      busts: { ttlExpired: 2, likelyTtlExpired: 0, evicted: 0, unknown: 0, prefixMutated: 0, wastedTokens: 42_000, causes: {} },
+    },
+    cost: {
+      total: 2.5,
+      estimated: false,
+      quota: { groupName: 'Pro', fiveHour: { remainingFraction: 0.18 }, weekly: { remainingFraction: 0.5 } },
+    },
+    subagents: { count: 3, heavy: 1, totalTokens: 40_000, cacheRate: 0.5, cost: 0.3 },
+  });
+  const alerted = renderStatusline(alertSnap, { lines: 'auto', width: 120, color: false });
+  const parts = alerted.split('\n');
+  assert.equal(parts.length, 2);
+  assert.ok(parts[0].includes('Compact ready'));
+  assert.ok(parts[1].includes('Waste 45K'));
+  assert.ok(parts[1].includes('2 busts'));
+  assert.ok(parts[1].includes('Quota 5h 18%'));
+  assert.ok(parts[1].includes('3 sub (1 heavy)'));
+
+  // --lines 1 suppresses Line 2 even with alerts.
+  assert.equal(renderStatusline(alertSnap, { lines: '1', width: 120, color: false }).split('\n').length, 1);
+
+  // Narrow width fits strictly within width and --no-color has zero ANSI escapes.
+  const narrow = renderStatusline(alertSnap, { lines: 'auto', width: 48, color: true });
+  for (const line of narrow.split('\n')) {
+    assert.ok(visibleLen(line) <= 48, `line exceeded 48 cols: ${visibleLen(line)}`);
+  }
+  const plain = renderStatusline(alertSnap, { lines: 'auto', width: 100, color: false });
+  assert.equal(plain, stripAnsi(plain));
+});
+
+test('statusline CLI reads agy JSON from stdin, prints telemetry, and writes beacon', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-statusline-e2e-'));
+  const cliDir = join(root, 'antigravity-cli');
+  const logs = join(cliDir, 'brain', CONV_A, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const transcriptPath = join(logs, 'transcript_full.jsonl');
+  const lines = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Inspect statusline' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: new Date(Date.now() - 20_000).toISOString(),
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 18_000,
+      cache_read_tokens: 12_000,
+      output_tokens: 250,
+    },
+  ];
+  writeFileSync(transcriptPath, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  const beaconFile = join(root, 'beacon.json');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const proc = spawnSync(
+    process.execPath,
+    [join(repoDir, 'cli', 'statusline.mjs'), '--no-color', '-d', cliDir],
+    {
+      input: JSON.stringify({ conversationId: CONV_A, transcriptPath, cwd: '/tmp/my-project' }),
+      encoding: 'utf8',
+      env: { ...process.env, AGY_CTX_CLI_BEACON: beaconFile },
+    },
+  );
+  assert.equal(proc.status, 0, proc.stderr);
+  assert.ok(proc.stdout.includes('30K/512K'), proc.stdout);
+
+  const beacon = JSON.parse(readFileSync(beaconFile, 'utf8'));
+  assert.equal(beacon.latest.conversationId, CONV_A);
+});
+
+test('statusline CLI outputs empty string for empty/new agy sessions instead of capturing another session', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-statusline-empty-'));
+  const cliDir = join(root, 'antigravity-cli');
+  const existingLogs = join(cliDir, 'brain', CONV_A, '.system_generated', 'logs');
+  mkdirSync(existingLogs, { recursive: true });
+  writeFileSync(
+    join(existingLogs, 'transcript_full.jsonl'),
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Older session' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date().toISOString(), model: 'gemini-4-hydrogen-high', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 100 },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+  );
+  const beaconFile = join(root, 'beacon.json');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const runWith = (stdinObj) =>
+    spawnSync(process.execPath, [join(repoDir, 'cli', 'statusline.mjs'), '--no-color', '-d', cliDir], {
+      input: JSON.stringify(stdinObj),
+      encoding: 'utf8',
+      env: { ...process.env, AGY_CTX_CLI_BEACON: beaconFile },
+    });
+
+  // 1. Fresh agy launch with no conversationId/transcriptPath yet.
+  const emptyLaunch = runWith({ cwd: '/tmp/fresh-repo', modelName: 'Gemini 4 Neon' });
+  assert.equal(emptyLaunch.status, 0, emptyLaunch.stderr);
+  assert.equal(emptyLaunch.stdout, '');
+
+  // 2. New conversationId whose transcript file does not exist yet on disk.
+  const newSession = runWith({ conversationId: CONV_B, cwd: '/tmp/fresh-repo' });
+  assert.equal(newSession.status, 0, newSession.stderr);
+  assert.equal(newSession.stdout, '');
+
+  // 3. Transcript exists with only USER_INPUT and 0 model turns (hasData: false).
+  const userOnlyLogs = join(cliDir, 'brain', CONV_B, '.system_generated', 'logs');
+  mkdirSync(userOnlyLogs, { recursive: true });
+  const userOnlyPath = join(userOnlyLogs, 'transcript_full.jsonl');
+  writeFileSync(userOnlyPath, `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hello' })}\n`);
+  const noTurns = runWith({ conversationId: CONV_B, transcriptPath: userOnlyPath, cwd: '/tmp/fresh-repo' });
+  assert.equal(noTurns.status, 0, noTurns.stderr);
+  assert.equal(noTurns.stdout, '');
+});
