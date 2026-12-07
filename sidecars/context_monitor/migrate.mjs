@@ -248,7 +248,9 @@ export function copyPluginData({ home = homedir() } = {}) {
     apps = readdirSync(gemini).filter((name) => {
       try {
         return statSync(join(gemini, name)).isDirectory();
-      } catch {
+      } catch (err) {
+        // A dangling link is nothing to copy; an unreadable folder may hold data.
+        if (err?.code !== 'ENOENT') failed.push(join(gemini, name));
         return false;
       }
     });

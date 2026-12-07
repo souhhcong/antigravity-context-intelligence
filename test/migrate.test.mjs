@@ -402,3 +402,19 @@ test('the settings rewrite keeps the exact mode, whatever the umask', { skip: pr
   assert.equal(statSync(file).mode & 0o777, 0o664);
   assert.equal(statSync(`${file}.${LEGACY_PLUGIN_NAME}.bak`).mode & 0o777, 0o664);
 });
+
+test('an app folder that cannot be read holds the move back instead of being skipped', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, (t) => {
+  const { home } = setup(t);
+  const vault = join(home, 'vault');
+  mkdirSync(join(vault, 'antigravity-cli', 'plugin_data', LEGACY_PLUGIN_NAME), { recursive: true });
+  symlinkSync(join(vault, 'antigravity-cli'), join(home, '.gemini', 'antigravity-cli'), DIR_LINK);
+  symlinkSync(join(home, 'nowhere'), join(home, '.gemini', 'dangling'), DIR_LINK);
+  chmodSync(vault, 0o000);
+  let res;
+  try {
+    res = copyPluginData({ home });
+  } finally {
+    chmodSync(vault, 0o755);
+  }
+  assert.deepEqual(res.failed, [join(home, '.gemini', 'antigravity-cli')], 'a dangling link is not a failure');
+});
