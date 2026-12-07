@@ -437,3 +437,17 @@ test('an unreadable entry that is not an app folder does not hold the move back'
   symlinkSync(loop, loop);
   assert.deepEqual(copyPluginData({ home }).failed, []);
 });
+
+test('a path that ends at the old folder before a shell operator is repointed too', () => {
+  for (const [before, after] of [
+    ['cd ~/.gemini/config/plugins/context-monitor; node cli/statusline.mjs', 'cd ~/.gemini/config/plugins/context-intelligence; node cli/statusline.mjs'],
+    ['node "$(realpath ~/.gemini/config/plugins/context-monitor)/cli/statusline.mjs"', 'node "$(realpath ~/.gemini/config/plugins/context-intelligence)/cli/statusline.mjs"'],
+    ['cd ~/.gemini/config/plugins/context-monitor&&node cli/statusline.mjs', 'cd ~/.gemini/config/plugins/context-intelligence&&node cli/statusline.mjs'],
+  ]) {
+    assert.equal(referencesLegacy(before), true, before);
+    assert.equal(rewriteLegacyPaths(before), after);
+  }
+  for (const keep of ['~/.gemini/config/plugins/context-monitor.old/cli.mjs', '~/.gemini/config/plugins/context-monitor_2/cli.mjs']) {
+    assert.equal(referencesLegacy(keep), false, keep);
+  }
+});

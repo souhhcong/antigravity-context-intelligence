@@ -1954,6 +1954,9 @@ export function stagePlugin(source, workDir, name) {
  * Both arms would load a copy installed and enabled in the user's profile, so
  * the control would not be a control. Refuse to run rather than mis-measure.
  */
+/** Every id this plugin has had, and the default bench stage name of each: any of them loads the plugin. */
+const PLUGIN_IDS_EVER = ['context-intelligence', 'context-monitor'].flatMap((id) => [id, `${id}-bench`]);
+
 export function assertPluginNotInstalled(opts) {
   const res = invokeAgy(opts.agyBin, ['plugin', 'list', '--json'], process.cwd());
   let list;
@@ -1962,8 +1965,8 @@ export function assertPluginNotInstalled(opts) {
   } catch {
     throw new Error(`Could not read installed plugins with \`${opts.agyBin} plugin list --json\`: ${(res.stderr || res.stdout || '').trim()}`);
   }
-  // A copy still installed under the old id loads just the same.
-  const names = new Set([opts.pluginName, resolvedStageName(opts), 'context-monitor']);
+  // A copy installed under the other id (or staged under either) loads just the same.
+  const names = new Set([opts.pluginName, resolvedStageName(opts), ...PLUGIN_IDS_EVER]);
   const hit = (Array.isArray(list) ? list : []).find((p) => names.has(p?.name) && p?.enabled !== false);
   if (hit) {
     throw new Error(
@@ -2289,8 +2292,8 @@ export function runBenchmark(opts) {
             // A copy already in the workspace (committed, or left in a plain
             // folder) would load in the control arm too: start every arm clean.
             // rmSync removes a symlink itself rather than what it points to.
-            // Copies staged under the pre-rename id count too.
-            for (const name of new Set([opts.pluginName, stageName, 'context-monitor', 'context-monitor-bench'])) {
+            // Copies staged under the other id count too.
+            for (const name of new Set([opts.pluginName, stageName, ...PLUGIN_IDS_EVER])) {
               rmSync(pluginStageDir(workDir, name), { recursive: true, force: true });
             }
             if (enabled) stagePlugin(opts.pluginSource, workDir, stageName);

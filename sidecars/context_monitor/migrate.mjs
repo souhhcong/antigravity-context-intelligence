@@ -39,9 +39,9 @@ const AGY_TIMEOUT_MS = 60_000;
 const DEFAULT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 // A path to or into the old install, with either separator and any case
 // (Windows paths are case-insensitive): .gemini/config/plugins/context-monitor
-// followed by a separator, a quote, whitespace or the end, so a sibling such
-// as context-monitor-bench never matches.
-const LEGACY_PATH_RE = new RegExp(`(\\.gemini[\\\\/]+config[\\\\/]+plugins[\\\\/]+)${LEGACY_PLUGIN_NAME}(?=[\\\\/"'\\s]|$)`, 'gi');
+// where the name ends there (a separator, quote, space, ; ) or the end), so a
+// sibling such as context-monitor-bench or context-monitor.old never matches.
+const LEGACY_PATH_RE = new RegExp(`(\\.gemini[\\\\/]+config[\\\\/]+plugins[\\\\/]+)${LEGACY_PLUGIN_NAME}(?![\\w.-])`, 'gi');
 
 export function legacyPath({ home = homedir() } = {}) {
   return join(home, '.gemini', 'config', 'plugins', LEGACY_PLUGIN_NAME);
