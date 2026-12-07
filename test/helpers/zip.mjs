@@ -62,13 +62,17 @@ export function readZip(buf) {
   return entries;
 }
 
+let cachedVsix = null;
+
 /** Build the real .vsix with the packaging script and return its path and package.json. */
 export function buildVsix() {
+  if (cachedVsix) return cachedVsix;
   const outDir = mkdtempSync(join(tmpdir(), 'agy-vsix-'));
   process.once('exit', () => rmSync(outDir, { recursive: true, force: true }));
   execFileSync(process.execPath, [join(extDir, 'scripts', 'package-vsix.mjs'), '--out-dir', outDir], { stdio: 'pipe' });
   const pkg = JSON.parse(readFileSync(join(extDir, 'package.json'), 'utf8'));
-  return { pkg, vsixPath: join(outDir, `${pkg.name}-${pkg.version}.vsix`) };
+  cachedVsix = { pkg, vsixPath: join(outDir, `${pkg.name}-${pkg.version}.vsix`) };
+  return cachedVsix;
 }
 
 /** Unpack a .vsix the way VS Code installs it: the `extension/` folder becomes the install dir. */

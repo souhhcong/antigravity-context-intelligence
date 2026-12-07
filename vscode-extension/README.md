@@ -1,6 +1,6 @@
 # Antigravity Context Intelligence
 
-Live session context window breakdown, prompt cache survival & adaptive learned TTLs, compaction timing, cost, subagents, and opt-in agent telemetry for **Google Antigravity** inside VS Code — using **0 extra LLM tokens** by default and **zero npm dependencies**.
+Live session context window breakdown, prompt cache survival & adaptive learned TTLs, compaction timing, cost, subagents, and opt-in agent telemetry for **Google Antigravity** inside VS Code — using **0 extra LLM tokens** by default and **zero runtime dependencies**.
 
 [![VS Code Marketplace](https://vsmarketplacebadges.dev/version-short/souhhcong.antigravity-context-monitor.svg?label=VS%20Code%20Marketplace&colorB=4c8bf5)](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor)
 [![VS Code Installs](https://vsmarketplacebadges.dev/installs-short/souhhcong.antigravity-context-monitor.svg?colorB=22c55e)](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor)

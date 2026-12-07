@@ -25,7 +25,6 @@ function turn(n, ctx, extra = {}) {
     outputTokens: 400,
     deltaTokens: 0,
     cacheRate: 0.8,
-    toolCount: 0,
     compacted: false,
     cacheEvent: null,
     gapMs: null,
@@ -242,6 +241,15 @@ test('multi-model sessions isolate the Orchestrator by default; toggling it off 
   app.$('chart-legend').querySelectorAll('.legend-item')[1].click();
   assert.equal(app.hooks.state.chartModelFilter, 'Gemini 4 Hydrogen');
   assert.equal(app.hooks.state.hoverTurnIdx, null);
+
+  // Named Orchestrator (<model>) sessions isolate by default too.
+  const named = orchestratorSnap(6);
+  for (const t of named.turns) {
+    if (t.modelName === 'Orchestrator') t.modelName = 'Orchestrator (Gemini 4 Neon)';
+  }
+  named.plannerModelName = 'Orchestrator (Gemini 4 Neon)';
+  const namedApp = await bootApp({ snapshot: named, search: historyQuery });
+  assert.equal(namedApp.hooks.state.chartModelFilter, 'Orchestrator (Gemini 4 Neon)');
 });
 
 test('plan/execute sessions without an Orchestrator default to the planner model', async () => {
@@ -403,6 +411,7 @@ test('polling sends the etag back and skips re-render on unchanged', async () =>
   });
   assert.equal(app.requests[0].conversationId, CONV);
   assert.equal(app.requests[0].etag, undefined);
+  assert.ok(app.timeouts.some((t) => t.ms === 1500), 'visible poll scheduled');
   assert.equal(app.$('used-tokens').textContent, '40.0K');
   app.$('used-tokens').textContent = 'sentinel';
   await app.pollNow();
@@ -1734,16 +1743,6 @@ test('the compact marker and band are labelled on the usage bar and in Turn hist
   assert.match(fresh.$('compact-btn').textContent, /^Auto · 243/);
 });
 
-test('chart legend isolates Orchestrator (<model>) sessions by default', async () => {
-  const s = orchestratorSnap(6);
-  for (const t of s.turns) {
-    if (t.modelName === 'Orchestrator') t.modelName = 'Orchestrator (Gemini 4 Neon)';
-  }
-  s.plannerModelName = 'Orchestrator (Gemini 4 Neon)';
-  const app = await bootApp({ snapshot: s, search: historyQuery });
-  assert.equal(app.hooks.state.chartModelFilter, 'Orchestrator (Gemini 4 Neon)');
-});
-
 test('a host that pushes snapshots replaces the page poll loop', async () => {
   const handlers = [];
   const requests = [];
@@ -1777,11 +1776,6 @@ test('a host that pushes snapshots replaces the page poll loop', async () => {
   assert.equal(app.hooks.state.snapshot.currentContext, 55_000);
   assert.equal(app.hooks.state.etag, 'e-same');
   assert.equal(requests.length, 1);
-});
-
-test('without a push channel the page keeps polling on its own', async () => {
-  const app = await bootApp({ snapshot: snap() });
-  assert.ok(app.timeouts.some((t) => t.ms === 1500), 'visible poll scheduled');
 });
 
 test('the page loads nothing from the network: no external fonts, styles or scripts', () => {

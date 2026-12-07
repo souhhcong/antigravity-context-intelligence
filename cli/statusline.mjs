@@ -1,22 +1,17 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join, resolve } from 'node:path';
 import {
   ID_RE,
-  analyzeTranscriptSteps,
-  computeCostSummary,
-  findSubagentLinks,
+  appDataDirFromTranscriptPath,
   findTranscriptFile,
   getCachedAccountUsage,
   listRecentConversations,
-  loadPricingOverrides,
   quotaBalanceForModel,
   quotaGroupForModel,
   readContextSnapshot,
-  readTranscriptSteps,
-  summarizeSubagents,
+  readDirectTranscriptSnapshot,
 } from '../sidecars/context_monitor/parser.mjs';
 import {
   ANSI,
@@ -31,6 +26,8 @@ import {
   fmtPct,
   fmtTok,
   fmtUsd,
+  forEachCliFlag,
+  isDirectEntrypoint,
   loadCliConfig,
   paint,
   renderSegmentedBar,
@@ -65,18 +62,7 @@ export function parseArgs(argv = [], { env = process.env, columns = process.stdo
     help: false,
   };
 
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    const eq = arg.indexOf('=');
-    const flag = eq > 0 && arg.startsWith('--') ? arg.slice(0, eq) : arg;
-    const inlineVal = eq > 0 && arg.startsWith('--') ? arg.slice(eq + 1) : null;
-    const takeValue = () => {
-      if (inlineVal !== null) return inlineVal;
-      if (i + 1 >= argv.length) throw new Error(`Missing value for ${flag}`);
-      i += 1;
-      return argv[i];
-    };
-
+  forEachCliFlag(argv, (flag, takeValue, arg) => {
     if (flag === '--help' || flag === '-h') {
       opts.help = true;
     } else if (flag === '--no-beacon') {
@@ -127,7 +113,7 @@ export function parseArgs(argv = [], { env = process.env, columns = process.stdo
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
-  }
+  });
   return opts;
 }
 
@@ -181,45 +167,6 @@ export function parseStdinPayload(rawText) {
   } catch {
     return { hasPayload: false };
   }
-}
-
-function appDataDirFromTranscriptPath(transcriptPath) {
-  const logsDir = dirname(transcriptPath);
-  const sysGenDir = dirname(logsDir);
-  const convDir = dirname(sysGenDir);
-  const brainDir = dirname(convDir);
-  if (brainDir.endsWith('/brain') || brainDir.endsWith('\\brain') || brainDir === 'brain') {
-    return dirname(brainDir);
-  }
-  return '';
-}
-
-function analyzeTranscriptDirect(transcriptPath, candidateDirs, { env, home }) {
-  const filePath = resolve(transcriptPath);
-  let stat;
-  try {
-    stat = statSync(filePath);
-  } catch {
-    return null;
-  }
-  if (!stat.isFile()) return null;
-  const steps = readTranscriptSteps(filePath, stat);
-  const snap = analyzeTranscriptSteps(steps, stat.size, stat.mtimeMs);
-  const prices = loadPricingOverrides({ env, home });
-  const cost = Object.keys(prices).length
-    ? computeCostSummary(snap.turns, {
-        overrides: prices,
-        plannerModelName: snap.plannerModelName,
-        usedPlanExecute: Boolean(snap.executorModelName),
-      })
-    : snap.cost;
-  const inferredDir = appDataDirFromTranscriptPath(filePath);
-  const subDirs = inferredDir ? [inferredDir, ...candidateDirs] : candidateDirs;
-  const subagents = summarizeSubagents(snap.subagentLinks || findSubagentLinks(steps), {
-    appDataDirs: subDirs,
-    pricing: prices,
-  });
-  return { ...snap, cost, subagents };
 }
 
 function loadPersistedAccountUsage(env = process.env) {
@@ -424,7 +371,7 @@ export function loadStatuslineSnapshot({
   }
 
   if (transcriptPath) {
-    const direct = analyzeTranscriptDirect(transcriptPath, dirs, { env, home });
+    const direct = readDirectTranscriptSnapshot(transcriptPath, { appDataDirs: dirs, env, home });
     if (direct) return attachQuota(direct, accountUsage, modelHint, nowMs, payloadQuota);
   }
 
@@ -664,16 +611,7 @@ function readStdinBounded(maxBytes = 131_072, timeoutMs = 150) {
   });
 }
 
-function isDirectRun() {
-  if (!process.argv[1]) return false;
-  try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
-  } catch {
-    return false;
-  }
-}
-
-if (isDirectRun()) {
+if (isDirectEntrypoint(import.meta.url)) {
   let opts;
   try {
     opts = parseArgs(process.argv.slice(2));

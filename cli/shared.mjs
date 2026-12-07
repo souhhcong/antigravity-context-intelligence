@@ -1,15 +1,19 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   BETA_FLAGS,
+  applyManualTtl,
   clampCompactionPlan,
   effectiveContextLimit,
   estimateTurnsToTarget,
   findAppDataDirs,
   predictCacheWarmProbability,
 } from '../sidecars/context_monitor/parser.mjs';
+
+export { applyManualTtl };
 
 export const DEFAULT_TTL_MS = 300_000;
 
@@ -268,10 +272,10 @@ export function fmtPct(frac) {
   return `${pct >= 10 || pct === 0 ? pct.toFixed(0) : pct.toFixed(1)}%`;
 }
 
-export function fmtUsd(n, estimated = false) {
+export function fmtUsd(n, estimated = false, approx = '~') {
   const val = Number(n);
   if (!Number.isFinite(val)) return '$0.00';
-  const prefix = estimated ? '~$' : '$';
+  const prefix = estimated ? `${approx}$` : '$';
   if (val > 0 && val < 0.01) return `${prefix}${val.toFixed(4)}`;
   return `${prefix}${val.toFixed(2)}`;
 }
@@ -364,43 +368,6 @@ export function resolveCompactTarget(compactSetting = 'auto', limit = 0, snap = 
   }
   const n = Number(s);
   return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-const MISS_FIELDS = {
-  ttl_expired: 'ttlExpired',
-  likely_ttl_expired: 'likelyTtlExpired',
-  cache_evicted: 'evicted',
-  cache_miss: 'unknown',
-};
-
-export function applyManualTtl(snap, ttlSetting = 'auto') {
-  const manualMs = ttlSetting && ttlSetting !== 'auto' ? Number(ttlSetting) : 0;
-  if (!(manualMs > 0) || !Array.isArray(snap?.turns)) return snap;
-  const busts = snap.cache?.busts || {};
-  const counts = {
-    ttlExpired: busts.ttlExpired || 0,
-    likelyTtlExpired: busts.likelyTtlExpired || 0,
-    evicted: busts.evicted || 0,
-    unknown: busts.unknown || 0,
-  };
-  const turns = snap.turns.map((t) => {
-    if (!t?.missUnattributed) return t;
-    const gap = t.gapMs;
-    const cacheEvent =
-      gap == null || !Number.isFinite(gap)
-        ? 'cache_miss'
-        : gap >= manualMs
-          ? 'ttl_expired'
-          : gap >= manualMs * 0.8
-            ? 'likely_ttl_expired'
-            : 'cache_evicted';
-    if (MISS_FIELDS[t.cacheEvent]) {
-      counts[MISS_FIELDS[t.cacheEvent]] = Math.max(0, counts[MISS_FIELDS[t.cacheEvent]] - 1);
-    }
-    counts[MISS_FIELDS[cacheEvent]] += 1;
-    return { ...t, cacheEvent, missTtlMs: manualMs, missTtlSource: 'manual' };
-  });
-  return { ...snap, turns, cache: { ...(snap.cache || {}), manualTtlMs: manualMs, busts: { ...busts, ...counts } } };
 }
 
 export function evaluateCacheWarmth(snap, nowMs = Date.now()) {
@@ -528,7 +495,6 @@ export function describeTtl(ttl) {
 export function describeCacheEvent(turn) {
   if (!turn?.cacheEvent) return '';
   if (turn.cacheBreak?.label) return sanitizeTerminalText(turn.cacheBreak.label);
-  if (turn.bustCause) return sanitizeTerminalText(turn.bustCause);
   const map = {
     ttl_expired: 'TTL expired',
     likely_ttl_expired: 'likely TTL expired',
@@ -625,13 +591,38 @@ export function loadCliConfig({ env = process.env, home = homedir() } = {}) {
   }
 }
 
-function atomicWriteJson(filePath, data) {
+export function atomicWriteJson(filePath, data, { pretty = true } = {}) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
   const rand = Math.random().toString(36).slice(2, 8);
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${rand}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  writeFileSync(tmp, pretty ? `${JSON.stringify(data, null, 2)}\n` : JSON.stringify(data), 'utf8');
   renameSync(tmp, filePath);
+}
+
+export function isDirectEntrypoint(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  try {
+    return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(argv1));
+  } catch {
+    return metaUrl === pathToFileURL(resolve(argv1)).href;
+  }
+}
+
+export function forEachCliFlag(argv = [], handler) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    const eq = arg.indexOf('=');
+    const flag = eq > 0 && arg.startsWith('--') ? arg.slice(0, eq) : arg;
+    const inlineVal = eq > 0 && arg.startsWith('--') ? arg.slice(eq + 1) : null;
+    const takeValue = () => {
+      if (inlineVal !== null) return inlineVal;
+      if (i + 1 >= argv.length) throw new Error(`Missing value for ${flag}`);
+      i += 1;
+      return argv[i];
+    };
+    handler(flag, takeValue, arg);
+  }
 }
 
 export function saveCliConfig(patch = {}, { env = process.env, home = homedir() } = {}) {
@@ -733,56 +724,76 @@ export function writeSessionBeacon(
 
   // Write per-pane and per-cwd entries as independent atomic files so
   // concurrent statusline refreshes never lose each other's updates.
-  try {
-    if (termKey) {
-      atomicWriteJson(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`), entry);
-      pruneBeaconEntries(entriesDir, 't-', MAX_BEACON_CWDS);
-    }
-    if (normCwd) {
-      atomicWriteJson(join(entriesDir, `c-${hashBeaconKey(normCwd)}.json`), entry);
-      pruneBeaconEntries(entriesDir, 'c-', MAX_BEACON_CWDS);
-    }
-  } catch {
-    // Never fail statusline if beacon path is read-only.
-  }
-
-  let existing = { latest: null, byCwd: {}, byTerminal: {} };
-  const parsed = readJsonFile(file);
-  if (parsed) {
-    existing = {
-      latest: parsed.latest || null,
-      byCwd: parsed.byCwd && typeof parsed.byCwd === 'object' ? { ...parsed.byCwd } : {},
-      byTerminal: parsed.byTerminal && typeof parsed.byTerminal === 'object' ? { ...parsed.byTerminal } : {},
-    };
-  }
-  existing.latest = entry;
+  let termWriteOk = false;
+  let cwdWriteOk = false;
   if (termKey) {
-    existing.byTerminal[termKey] = entry;
-    const tKeys = Object.keys(existing.byTerminal);
-    if (tKeys.length > MAX_BEACON_CWDS) {
-      tKeys
-        .sort((a, b) => (existing.byTerminal[b]?.updatedAtMs || 0) - (existing.byTerminal[a]?.updatedAtMs || 0))
-        .slice(MAX_BEACON_CWDS)
-        .forEach((k) => {
-          delete existing.byTerminal[k];
-        });
+    try {
+      atomicWriteJson(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`), entry);
+      termWriteOk = true;
+      pruneBeaconEntries(entriesDir, 't-', MAX_BEACON_CWDS);
+    } catch {
+      // Fall back to main beacon JSON below.
     }
   }
   if (normCwd) {
-    existing.byCwd[normCwd] = entry;
-    const cKeys = Object.keys(existing.byCwd);
-    if (cKeys.length > MAX_BEACON_CWDS) {
-      cKeys
-        .sort((a, b) => (existing.byCwd[b]?.updatedAtMs || 0) - (existing.byCwd[a]?.updatedAtMs || 0))
-        .slice(MAX_BEACON_CWDS)
-        .forEach((k) => {
-          delete existing.byCwd[k];
-        });
+    try {
+      atomicWriteJson(join(entriesDir, `c-${hashBeaconKey(normCwd)}.json`), entry);
+      cwdWriteOk = true;
+      pruneBeaconEntries(entriesDir, 'c-', MAX_BEACON_CWDS);
+    } catch {
+      // Fall back to main beacon JSON below.
     }
   }
 
   try {
-    atomicWriteJson(file, existing);
+    const existing = readJsonFile(file) || {};
+    const byTerminal = existing.byTerminal && typeof existing.byTerminal === 'object' ? { ...existing.byTerminal } : {};
+    const byCwd = existing.byCwd && typeof existing.byCwd === 'object' ? { ...existing.byCwd } : {};
+    if (termKey) {
+      if (termWriteOk) delete byTerminal[termKey];
+      else byTerminal[termKey] = entry;
+    }
+    if (normCwd) {
+      if (cwdWriteOk) delete byCwd[normCwd];
+      else byCwd[normCwd] = entry;
+    }
+    const pruneFallbackMap = (map, prefix, keyField) => {
+      const entries = Object.entries(map);
+      if (entries.length === 0) return {};
+      const fileByKey = new Map();
+      const combined = [];
+      try {
+        for (const name of readdirSync(entriesDir)) {
+          if (!name.startsWith(prefix) || !name.endsWith('.json')) continue;
+          const v = readJsonFile(join(entriesDir, name));
+          if (!v) continue;
+          const ts = Number(v.updatedAtMs) || 0;
+          const k = v[keyField] ? String(v[keyField]) : name;
+          if (v[keyField]) fileByKey.set(k, Math.max(fileByKey.get(k) || 0, ts));
+          combined.push({ source: 'file', key: k, ts });
+        }
+      } catch {
+        // Directory may not exist or be unreadable.
+      }
+      for (const [k, v] of entries) {
+        if (!v) continue;
+        const ts = Number(v.updatedAtMs) || 0;
+        if (fileByKey.has(k) && fileByKey.get(k) >= ts) continue;
+        combined.push({ source: 'fallback', key: k, ts, entry: v });
+      }
+      combined.sort((a, b) => b.ts - a.ts);
+      const kept = {};
+      for (const item of combined.slice(0, MAX_BEACON_CWDS)) {
+        if (item.source === 'fallback') kept[item.key] = item.entry;
+      }
+      return kept;
+    };
+    const next = { latest: entry };
+    const keptTerm = pruneFallbackMap(byTerminal, 't-', 'terminalKey');
+    const keptCwd = pruneFallbackMap(byCwd, 'c-', 'cwd');
+    if (Object.keys(keptTerm).length) next.byTerminal = keptTerm;
+    if (Object.keys(keptCwd).length) next.byCwd = keptCwd;
+    atomicWriteJson(file, next);
   } catch {
     // Never fail statusline if beacon path is read-only.
   }
@@ -805,9 +816,10 @@ export function readSessionBeacon(
 
   const termKey = terminalKey !== undefined ? String(terminalKey || '') : detectTerminalKey(env);
   if (termKey) {
-    const fileTerm = readJsonFile(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`));
-    const legacyTerm = parsed?.byTerminal && typeof parsed.byTerminal === 'object' ? parsed.byTerminal[termKey] : null;
-    const exactTerm = pickFresher(fileTerm, legacyTerm);
+    const exactTerm = pickFresher(
+      readJsonFile(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`)),
+      parsed?.byTerminal?.[termKey] || null,
+    );
     if (exactTerm && nowMs - (exactTerm.updatedAtMs || 0) <= maxCwdAgeMs) {
       return { ...exactTerm, match: 'terminal' };
     }
@@ -815,9 +827,10 @@ export function readSessionBeacon(
 
   const normCwd = normalizeCwdKey(cwd);
   if (normCwd) {
-    const fileCwd = readJsonFile(join(entriesDir, `c-${hashBeaconKey(normCwd)}.json`));
-    const legacyCwd = parsed?.byCwd && typeof parsed.byCwd === 'object' ? parsed.byCwd[normCwd] : null;
-    const exact = pickFresher(fileCwd, legacyCwd);
+    const exact = pickFresher(
+      readJsonFile(join(entriesDir, `c-${hashBeaconKey(normCwd)}.json`)),
+      parsed?.byCwd?.[normCwd] || null,
+    );
     if (exact && nowMs - (exact.updatedAtMs || 0) <= maxCwdAgeMs) {
       return { ...exact, match: 'cwd' };
     }

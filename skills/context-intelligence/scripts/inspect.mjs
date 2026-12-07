@@ -1,25 +1,30 @@
-import { readdirSync, realpathSync, statSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join, resolve } from 'node:path';
 import {
   ID_RE,
-  analyzeTranscriptSteps,
+  appDataDirFromTranscriptPath,
   clampCompactionPlan,
-  computeCostSummary,
   effectiveContextLimit,
   estimateTurnsToTarget,
   findAppDataDirs,
-  findSubagentLinks,
   findTranscriptFile,
   listRecentConversations,
   loadBetaConfig,
-  loadPricingOverrides,
   predictCacheWarmProbability,
   readContextSnapshot,
-  readTranscriptSteps,
-  summarizeSubagents,
+  readDirectTranscriptSnapshot,
 } from '../../../sidecars/context_monitor/parser.mjs';
+import {
+  fmtDuration,
+  fmtPct,
+  fmtTok,
+  fmtUsd as sharedFmtUsd,
+  forEachCliFlag,
+  isDirectEntrypoint,
+} from '../../../cli/shared.mjs';
+
+export { fmtDuration, fmtPct, fmtTok };
 
 const DEFAULT_TTL_MS = 300_000;
 const SECTIONS = new Set(['summary', 'hogs', 'waste', 'cache', 'compaction', 'subagents', 'cost', 'all']);
@@ -37,38 +42,8 @@ const CATEGORY_LABELS = {
   userMessages: 'User messages',
 };
 
-export function fmtTok(n) {
-  const num = Number(n);
-  if (!Number.isFinite(num) || num <= 0) return '0';
-  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(num >= 10_000_000 ? 1 : 2).replace(/\.?0+$/, '')}M`;
-  if (num >= 1_000) return `${(num / 1_000).toFixed(num >= 100_000 ? 0 : 1).replace(/\.0$/, '')}K`;
-  return String(Math.round(num));
-}
-
-export function fmtPct(frac) {
-  const n = Number(frac);
-  if (!Number.isFinite(n)) return '0%';
-  const pct = n * 100;
-  return `${pct >= 10 || pct === 0 ? pct.toFixed(0) : pct.toFixed(1)}%`;
-}
-
 export function fmtUsd(n, estimated = false) {
-  const val = Number(n);
-  if (!Number.isFinite(val)) return '$0.00';
-  const prefix = estimated ? '≈$' : '$';
-  if (val > 0 && val < 0.01) return `${prefix}${val.toFixed(4)}`;
-  return `${prefix}${val.toFixed(2)}`;
-}
-
-export function fmtDuration(ms) {
-  const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
-  if (sec < 60) return `${sec}s`;
-  const mins = Math.floor(sec / 60);
-  const remSec = sec % 60;
-  if (mins < 60) return remSec > 0 ? `${mins}m${String(remSec).padStart(2, '0')}s` : `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  const remMin = mins % 60;
-  return remMin > 0 ? `${hrs}h${remMin}m` : `${hrs}h`;
+  return sharedFmtUsd(n, estimated, '≈');
 }
 
 function parseTokenCount(raw) {
@@ -92,18 +67,7 @@ export function parseArgs(argv = []) {
     help: false,
   };
 
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    const eq = arg.indexOf('=');
-    const flag = eq > 0 && arg.startsWith('--') ? arg.slice(0, eq) : arg;
-    const inlineVal = eq > 0 && arg.startsWith('--') ? arg.slice(eq + 1) : null;
-    const takeValue = () => {
-      if (inlineVal !== null) return inlineVal;
-      if (i + 1 >= argv.length) throw new Error(`Missing value for ${flag}`);
-      i += 1;
-      return argv[i];
-    };
-
+  forEachCliFlag(argv, (flag, takeValue, arg) => {
     if (flag === '--help' || flag === '-h') {
       opts.help = true;
     } else if (flag === '--json') {
@@ -134,7 +98,7 @@ export function parseArgs(argv = []) {
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
-  }
+  });
   return opts;
 }
 
@@ -175,18 +139,6 @@ function canListBrainDir(appDataDir) {
   }
 }
 
-function appDataDirFromTranscriptPath(transcriptPath) {
-  // Expected: <appDataDir>/brain/<conversationId>/.system_generated/logs/<file>
-  const logsDir = dirname(transcriptPath);
-  const sysGenDir = dirname(logsDir);
-  const convDir = dirname(sysGenDir);
-  const brainDir = dirname(convDir);
-  if (brainDir.endsWith(`${join('', 'brain')}`) || brainDir === 'brain') {
-    return dirname(brainDir);
-  }
-  return '';
-}
-
 export function resolveSnapshot(opts = {}, { env = process.env, home = homedir(), nowMs = Date.now() } = {}) {
   const candidateDirs = [];
   const pushDir = (d) => {
@@ -212,25 +164,15 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
     if (!stat.isFile()) {
       throw new Error(`Transcript path is not a file: ${filePath}`);
     }
-    const steps = readTranscriptSteps(filePath, stat);
-    const snap = analyzeTranscriptSteps(steps, stat.size, stat.mtimeMs);
-    const prices = loadPricingOverrides({ env, home });
-    const cost = Object.keys(prices).length
-      ? computeCostSummary(snap.turns, {
-          overrides: prices,
-          plannerModelName: snap.plannerModelName,
-          usedPlanExecute: Boolean(snap.executorModelName),
-        })
-      : snap.cost;
-    const inferredAppDir = appDataDirFromTranscriptPath(filePath);
-    const subDirs = inferredAppDir ? [inferredAppDir, ...candidateDirs] : candidateDirs;
-    const subagents = summarizeSubagents(snap.subagentLinks || findSubagentLinks(steps), {
-      appDataDirs: subDirs,
-      pricing: prices,
+    const snapshot = readDirectTranscriptSnapshot(filePath, {
+      appDataDirs: candidateDirs,
+      env,
+      home,
+      stripInternal: true,
     });
-    const { compactionLearning, ttlObservations, survivalEvents, compactionCount, subagentLinks, liveReads, ...publicSnap } = snap;
+    const inferredAppDir = appDataDirFromTranscriptPath(filePath);
     return {
-      snapshot: { ...publicSnap, cost, subagents },
+      snapshot,
       source: 'transcript',
       conversationId: opts.conversation || '',
       appDataDir: inferredAppDir || '',
@@ -764,15 +706,6 @@ export function main(argv = process.argv.slice(2), { env = process.env } = {}) {
   }
 }
 
-function isDirectEntrypoint() {
-  if (!process.argv[1]) return false;
-  try {
-    return import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href;
-  } catch {
-    return import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
-  }
-}
-
-if (isDirectEntrypoint()) {
+if (isDirectEntrypoint(import.meta.url)) {
   process.exitCode = main();
 }

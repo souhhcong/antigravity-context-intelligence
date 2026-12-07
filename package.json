@@ -5,7 +5,9 @@
   "scripts": {
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
-    "test": "node --test"
+    "test": "node --test",
+    "test:bench": "node --test bench/bench.suite.mjs",
+    "test:all": "npm test && npm run test:bench"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

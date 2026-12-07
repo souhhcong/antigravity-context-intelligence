@@ -11,7 +11,7 @@
 [![VS Code Installs](https://vsmarketplacebadges.dev/installs-short/souhhcong.antigravity-context-monitor.svg?colorB=22c55e)](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor)
 [![Open VSX Version](https://img.shields.io/open-vsx/v/souhhcong/antigravity-context-monitor?label=Open%20VSX&color=4c8bf5)](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)
 [![Open VSX Downloads](https://img.shields.io/open-vsx/dt/souhhcong/antigravity-context-monitor?color=22c55e)](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-22c55e)](#)
+[![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20dependencies-zero-22c55e)](#)
 [![LLM Overhead](https://img.shields.io/badge/LLM_overhead-0_tokens-4c8bf5)](docs/MANUAL.md#how-it-works)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a1a1aa)](LICENSE)
 

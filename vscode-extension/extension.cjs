@@ -8,7 +8,40 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
 const DEFAULT_POLL_MS = 1500;
-const AUTO_TIERS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000];
+
+function resolveRealDir(extPath = __dirname) {
+  try {
+    return fs.realpathSync(extPath);
+  } catch {
+    return extPath;
+  }
+}
+
+function resolveParserPath(extPath = __dirname) {
+  const canonical = path.join(resolveRealDir(extPath), '..', 'sidecars', 'context_monitor', 'parser.mjs');
+  if (fs.existsSync(canonical)) return canonical;
+  return path.join(extPath, 'shared', 'parser.mjs');
+}
+
+function resolveMediaDir(extPath = __dirname) {
+  const canonical = path.join(resolveRealDir(extPath), '..', 'sidecars', 'context_monitor');
+  if (fs.existsSync(path.join(canonical, 'index.html'))) return canonical;
+  return path.join(extPath, 'media');
+}
+
+let loadedParser = null;
+function setParser(mod) {
+  loadedParser = mod;
+}
+function getParserSync(extPath = __dirname) {
+  if (loadedParser) return loadedParser;
+  try {
+    loadedParser = require(resolveParserPath(extPath));
+  } catch {
+    // Node < 20.19 without require(esm): activate() populates loadedParser via import().
+  }
+  return loadedParser;
+}
 
 function fmtTok(n) {
   const v = Math.max(0, Math.round(Number(n) || 0));
@@ -24,20 +57,6 @@ function fmtLimit(n) {
     return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
   }
   return `${Math.round(v / 1_000)}K`;
-}
-
-function resolveAutoLimit(snap) {
-  // Same as the panel: Antigravity compacts on its own at this point, unless
-  // context ran well past it (then it did not apply to this session).
-  const autoCompact = Number(snap?.autoCompactLimit) || 0;
-  const peak = snap?.cache?.peakContext || snap?.currentContext || 0;
-  if (autoCompact > 0 && peak <= autoCompact * 1.1) return autoCompact; // AUTO_COMPACT_SLACK in parser.mjs
-  const base = snap?.modelContextLimit || 200_000;
-  if (peak <= base) return base;
-  for (const tier of AUTO_TIERS) {
-    if (peak <= tier) return tier;
-  }
-  return AUTO_TIERS[AUTO_TIERS.length - 1];
 }
 
 function formatRelTime(mtimeMs) {
@@ -82,30 +101,6 @@ function fmtClock(ms) {
   return `${Math.floor(totalSec / 60)}:${String(totalSec % 60).padStart(2, '0')}`;
 }
 
-/** Describe the learned (or default) cache TTL profile in a few words. */
-const MISS_FIELDS = { ttl_expired: 'ttlExpired', likely_ttl_expired: 'likelyTtlExpired', cache_evicted: 'evicted', cache_miss: 'unknown' };
-
-/**
- * With the panel's manual TTL override, re-classify unattributed cache misses
- * against it, as the panel does (mirrors applyManualTtl in app.js).
- */
-function applyManualTtl(snap, ttlSetting) {
-  const manualMs = ttlSetting && ttlSetting !== 'auto' ? Number(ttlSetting) : 0;
-  if (!(manualMs > 0) || !Array.isArray(snap?.turns)) return snap;
-  const busts = snap.cache?.busts || {};
-  const counts = { ttlExpired: busts.ttlExpired || 0, likelyTtlExpired: busts.likelyTtlExpired || 0, evicted: busts.evicted || 0, unknown: busts.unknown || 0 };
-  const turns = snap.turns.map((t) => {
-    if (!t?.missUnattributed) return t;
-    const gap = t.gapMs;
-    const cacheEvent =
-      gap == null || !Number.isFinite(gap) ? 'cache_miss' : gap >= manualMs ? 'ttl_expired' : gap >= manualMs * 0.8 ? 'likely_ttl_expired' : 'cache_evicted';
-    if (MISS_FIELDS[t.cacheEvent]) counts[MISS_FIELDS[t.cacheEvent]] = Math.max(0, counts[MISS_FIELDS[t.cacheEvent]] - 1);
-    counts[MISS_FIELDS[cacheEvent]] += 1;
-    return { ...t, cacheEvent, missTtlMs: manualMs, missTtlSource: 'manual' };
-  });
-  return { ...snap, turns, cache: { ...(snap.cache || {}), busts: { ...busts, ...counts } } };
-}
-
 // Status bar wording per cache-drop event; uncertain causes say so.
 const DROP_REASONS = {
   ttl_expired: 'TTL expired',
@@ -137,8 +132,11 @@ function cacheWarmth(snap, nowMs = Date.now()) {
   const ttlMs = Math.max(1, Number(ttl.ttlMs) || DEFAULT_TTL_MS);
   const elapsedMs = Math.max(0, nowMs - last);
   if (ttl.regime === 'variable') {
-    const k = Math.max(0.5, Number(ttl.sharpness) || 2);
-    const pct = Math.round(100 / (1 + Math.pow(elapsedMs / ttlMs, k)));
+    const p = getParserSync();
+    const prob = p?.predictCacheWarmProbability
+      ? p.predictCacheWarmProbability(elapsedMs, ttl)
+      : 1 / (1 + Math.pow(elapsedMs / ttlMs, Math.max(0.5, Number(ttl.sharpness) || 2)));
+    const pct = Math.round(prob * 100);
     if (pct >= 35) {
       return { state: pct >= 70 ? 'warm' : 'expiring', short: `~${pct}%`, label: `~${pct}% likely warm` };
     }
@@ -154,24 +152,6 @@ function cacheWarmth(snap, nowMs = Date.now()) {
     };
   }
   return { state: 'cold', short: 'cold', label: `cold · ${fmtDurationShort(elapsedMs)} idle` };
-}
-
-/**
- * Turns until the first model's context reaches `target` at its recent rate
- * (mirrors estimateTurnsToTarget in the shared parser), or null when noise.
- */
-function turnsToTarget(growth, target) {
-  if (!growth || !(target > 0) || (growth.turnsSinceCompact || 0) < 3) return null;
-  const models = Array.isArray(growth.models) ? growth.models : [];
-  let best = null;
-  for (const m of models) {
-    if (!(m.contextTokens < target)) return null;
-    if ((m.sampleTurns || 0) < 2 || !(m.perTurn > 0)) continue;
-    const turns = Math.ceil((target - m.contextTokens) / m.perTurn);
-    if (!best || turns < best.turns) best = { turns, perTurn: m.perTurn, modelName: m.modelName };
-  }
-  if (!best || best.turns > 200) return null;
-  return { ...best, multiModel: models.length > 1 };
 }
 
 const CACHE_ICONS = { warm: '$(database)', expiring: '$(watch)', cold: '$(database)' };
@@ -199,57 +179,17 @@ function sanitizeUiSetting(key, value) {
 }
 
 /** The window limit the panel shows: the user's custom limit, else the auto tier. */
-function resolveLimit(snap, limitSetting) {
+function resolveLimit(snap, limitSetting, parser) {
   const n = Number(limitSetting);
   if (limitSetting && limitSetting !== 'auto' && Number.isFinite(n) && n > 0) return n;
-  return resolveAutoLimit(snap);
-}
-
-/**
- * The learned compaction plan fitted to the window in use. Mirrors
- * clampCompactionPlan in parser.mjs (keep in sync).
- */
-function clampCompactionPlan(plan, limit) {
-  if (!plan || !(plan.target > 0)) return null;
-  const cap = limit > 0 ? Math.round(limit * 0.85) : Infinity;
-  const out = { ...plan, capped: plan.target > cap, floorAboveCap: plan.floor >= cap };
-  if (!out.capped) return { ...out, hi: Math.min(plan.hi, cap) };
-  out.target = cap;
-  out.hi = cap;
-  if (out.floorAboveCap) {
-    out.lo = cap;
-  } else if (plan.lo >= cap) {
-    const p = plan.params || {};
-    // Dollar-weighted plans carry g and K; older ones are token-weighted.
-    const g = Number.isFinite(p.K) ? p.g || 0 : 0;
-    const K = Number.isFinite(p.K) ? p.K : p.SUMM + p.P * p.S;
-    const cost = (T) => {
-      const n = (T - p.S) / p.D;
-      return n > p.P ? (n * ((p.S + T) / 2 + g) + T + K) / (n - p.P) : Infinity;
-    };
-    const level = cost(cap) * 1.1;
-    if (!Number.isFinite(level)) {
-      // No params, or the cap sits between the rounded floor and the true one.
-      out.lo = cap;
-    } else {
-      let a = plan.floor;
-      let b = cap;
-      for (let i = 0; i < 50; i++) {
-        const m = (a + b) / 2;
-        if (cost(m) > level) a = m;
-        else b = m;
-      }
-      out.lo = Math.round(b / 1000) * 1000;
-    }
-  }
-  return out;
+  return parser ? parser.effectiveContextLimit(snap) : snap?.modelContextLimit || 200_000;
 }
 
 /** The panel's compact alert threshold in tokens, or null when off. */
-function resolveCompactTarget(compactSetting, limit, snap = null) {
+function resolveCompactTarget(compactSetting, limit, snap = null, parser = null) {
   const s = String(compactSetting || 'auto');
   if (s === 'off') return null;
-  if (s === 'auto') return clampCompactionPlan(snap?.compactionPlan, limit)?.target ?? null;
+  if (s === 'auto') return parser ? (parser.clampCompactionPlan(snap?.compactionPlan, limit)?.target ?? null) : null;
   if (s.startsWith('pct:')) {
     const pct = Number(s.slice(4));
     return Number.isFinite(pct) && pct > 0 && limit > 0 ? Math.round((limit * pct) / 100) : null;
@@ -266,30 +206,30 @@ function resolveCompactTarget(compactSetting, limit, snap = null) {
  */
 function buildStatusBarView(
   rawSnap,
-  { title = '', pinned = false, nowMs = Date.now(), config = {}, uiSettings = {} } = {},
+  { title = '', pinned = false, nowMs = Date.now(), config = {}, uiSettings = {}, parser = getParserSync() } = {},
 ) {
-  const snap = applyManualTtl(rawSnap, uiSettings[UI_SETTING_KEYS.ttl]);
+  const snap = parser ? parser.applyManualTtl(rawSnap, uiSettings[UI_SETTING_KEYS.ttl]) : rawSnap;
   const warnAtPercent = Number.isFinite(config.warnAtPercent) ? config.warnAtPercent : DEFAULT_WARN_AT_PERCENT;
   const warnings = config.statusBarWarnings !== false;
   if (!snap || !snap.hasData) {
     return { text: '$(pulse) Context', tooltip: null, warning: false };
   }
-  const limit = resolveLimit(snap, uiSettings[UI_SETTING_KEYS.limit]);
-  const compactTarget = resolveCompactTarget(uiSettings[UI_SETTING_KEYS.compactAt], limit, snap);
+  const limit = resolveLimit(snap, uiSettings[UI_SETTING_KEYS.limit], parser);
+  const compactTarget = resolveCompactTarget(uiSettings[UI_SETTING_KEYS.compactAt], limit, snap, parser);
   const ctx = snap.currentContext || 0;
   const pct = limit > 0 ? Math.round((ctx / limit) * 100) : 0;
   const cache = snap.cache || {};
   const cachePct = Math.round((cache.cacheRate || 0) * 100);
   const warmth = cacheWarmth(snap, nowMs);
   const compactSetting = uiSettings[UI_SETTING_KEYS.compactAt] || 'auto';
-  const autoPlan = compactSetting === 'auto' ? clampCompactionPlan(snap.compactionPlan, limit) : null;
+  const autoPlan = compactSetting === 'auto' && parser ? parser.clampCompactionPlan(snap.compactionPlan, limit) : null;
   // A window below the compaction floor makes Auto's target a safety cap, not a
   // cheap moment to compact (matches the panel's "Window < floor").
   const belowFloor = Boolean(autoPlan?.floorAboveCap);
   const compactReached = compactTarget != null && ctx >= compactTarget && !belowFloor;
   // Below the floor, Auto's target is only a safety cap: count down to full, not to compact.
   const countdownTarget = belowFloor ? null : compactTarget;
-  const turnsLeft = snap.compactedPending ? null : turnsToTarget(snap.growth, countdownTarget || limit);
+  const turnsLeft = snap.compactedPending || !parser ? null : parser.estimateTurnsToTarget(snap.growth, countdownTarget || limit);
   const warning =
     warnings && (pct >= warnAtPercent || compactReached || (turnsLeft != null && turnsLeft.turns <= 3));
 
@@ -509,11 +449,18 @@ function buildBridgeScript() {
   })();`;
 }
 
+function mediaFileUri(context, mediaDir, file) {
+  if (mediaDir === path.join(context.extensionPath, 'media')) {
+    return vscode.Uri.joinPath(context.extensionUri, 'media', file);
+  }
+  return vscode.Uri.file ? vscode.Uri.file(path.join(mediaDir, file)) : { fsPath: path.join(mediaDir, file) };
+}
+
 function buildWebviewHtml(context, webview) {
-  const mediaDir = path.join(context.extensionPath, 'media');
+  const mediaDir = resolveMediaDir(context.extensionPath);
   const rawHtml = fs.readFileSync(path.join(mediaDir, 'index.html'), 'utf-8');
-  const stylesUri = webview.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, 'media', 'styles.css'));
-  const appUri = webview.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, 'media', 'app.js'));
+  const stylesUri = webview.asWebviewUri(mediaFileUri(context, mediaDir, 'styles.css'));
+  const appUri = webview.asWebviewUri(mediaFileUri(context, mediaDir, 'app.js'));
   const nonce = crypto.randomBytes(16).toString('base64');
 
   const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource} data: blob:; style-src ${webview.cspSource} 'unsafe-inline'; script-src ${webview.cspSource} 'nonce-${nonce}';">`;
@@ -553,8 +500,11 @@ const EMPTY_SNAPSHOT = Object.freeze({ conversationId: '', etag: 'empty', hasDat
 function activate(context) {
   usageAbort?.abort();
   usageAbort = typeof AbortController === 'function' ? new AbortController() : null;
-  const parserUrl = pathToFileURL(path.join(context.extensionPath, 'shared', 'parser.mjs')).href;
-  const parserReady = import(parserUrl);
+  const parserUrl = pathToFileURL(resolveParserPath(context.extensionPath)).href;
+  const parserReady = import(parserUrl).then((p) => {
+    loadedParser = p;
+    return p;
+  });
 
   let pinnedConvId = null;
   // The one poll's latest result, shared by the status bar and the webview:
@@ -704,9 +654,16 @@ function activate(context) {
   const provider = {
     resolveWebviewView(webviewView) {
       webviewViewRef = webviewView;
+      const mediaDir = resolveMediaDir(context.extensionPath);
+      const mediaRoot =
+        mediaDir === path.join(context.extensionPath, 'media')
+          ? vscode.Uri.joinPath(context.extensionUri, 'media')
+          : vscode.Uri.file
+            ? vscode.Uri.file(mediaDir)
+            : { fsPath: mediaDir };
       webviewView.webview.options = {
         enableScripts: true,
-        localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],
+        localResourceRoots: [mediaRoot],
       };
       webviewView.webview.html = buildWebviewHtml(context, webviewView.webview);
 
@@ -850,15 +807,13 @@ function deactivate() {
 }
 
 module.exports = {
-  clampCompactionPlan,
   activate,
   deactivate,
   // Pure helpers, exported for tests.
-  resolveAutoLimit,
+  setParser,
   buildStatusBarView,
   buildBridgeScript,
   cacheWarmth,
-  turnsToTarget,
   describeTtl,
   validateExportRequest,
   saveExportFile,

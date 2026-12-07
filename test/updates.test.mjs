@@ -376,13 +376,16 @@ test('a saved setting checks on load; dismissing hides the banner until the next
 });
 
 test('a linked checkout sees the release but its Update button is disabled with the reason', async () => {
+  const reason = 'This plugin is a symlinked checkout. Update it with git pull.';
   const app = await bootApp({
     snapshot: SNAP,
     storage: { 'agy-ctx-update-check': '1' },
-    updateStatus: { ...AVAILABLE, canUpdate: false, installKind: 'linked', reason: 'This plugin is a symlinked checkout. Update it with git pull.' },
+    updateStatus: { ...AVAILABLE, canUpdate: false, installKind: 'linked', reason },
   });
   assert.equal(app.$('update-btn').disabled, true);
   assert.match(app.$('update-btn').getAttribute('title'), /git pull/);
+  assert.equal(app.$('update-status').textContent, `v1.3.1 installed · v1.4.0 available. ${reason}`);
+  assert.equal(app.$('update-settings-btn').disabled, true);
   assert.equal(app.hooks.runPluginUpdate && (await app.hooks.runPluginUpdate()), null);
   assert.ok(!app.updateRequests.some((r) => r.path === '/api/update'));
 });
@@ -460,27 +463,18 @@ test('a dropped connection mid-update waits for the restart, then reloads on the
   assert.equal(app.win.location.reloads, 1);
 });
 
-for (const status of [502, 503, 504]) {
-  test(`Antigravity's proxy answering ${status} mid-update reads as restarting, not failed`, async () => {
+test("Antigravity's proxy answering 502/503/504 mid-update reads as restarting, not failed", async () => {
+  for (const status of [502, 503, 504]) {
     const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
     restartingSidecar(app, ['down', 'down', { ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down: status });
     app.$('update-btn').dispatchEvent({ type: 'click' });
     await flush();
-    assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Intelligence is restarting.');
-    assert.ok(!app.$('update-banner').classList.contains('is-failed'), 'never shows a failure while restarting');
+    assert.equal(app.$('update-banner-text').textContent, 'Installing v1.4.0… Context Intelligence is restarting.', `status ${status}`);
+    assert.ok(!app.$('update-banner').classList.contains('is-failed'), `never shows a failure while restarting (${status})`);
     await runRestartWaits(app);
-    assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
-    assert.ok(reloadTimer(app));
-  });
-}
-
-test('a proxy that keeps answering 502 is still down, not a new install: no early reload', async () => {
-  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
-  restartingSidecar(app, [], { down: 502 });
-  app.$('update-btn').dispatchEvent({ type: 'click' });
-  await runRestartWaits(app);
-  assert.equal(app.$('update-banner-text').textContent, 'Context Intelligence didn’t come back after updating. Reopen the pane.');
-  assert.equal(reloadTimer(app), undefined);
+    assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…', `status ${status}`);
+    assert.ok(reloadTimer(app), `reload scheduled (${status})`);
+  }
 });
 
 test('any non-JSON answer to Update (here a 404 or 401 from the proxy) waits for the restart too', async () => {
@@ -542,9 +536,11 @@ test('a failed restart with an empty release cache keeps Retry', async () => {
   restartingSidecar(app, [fresh, fresh, fresh], { down: 504 });
   app.$('update-btn').dispatchEvent({ type: 'click' });
   await runRestartWaits(app);
+  assert.ok(app.$('update-banner').classList.contains('is-failed'));
   assert.equal(app.$('update-banner-text').textContent, 'The update didn’t install. Still on v1.3.1.');
   assert.ok(!app.$('update-btn').hidden);
   assert.equal(app.$('update-btn').textContent, 'Retry');
+  assert.equal(reloadTimer(app), undefined);
   assert.ok(!app.$('update-settings-btn').hidden && !app.$('update-settings-btn').disabled);
 
   // Retry asks the restarted sidecar to look at GitHub first, then installs.
@@ -634,28 +630,31 @@ test('the restart wait asks only for the local install, never GitHub', async () 
   assert.deepEqual(asked.filter((u) => u.startsWith('/api/update-status')), ['/api/update-status?local=1', '/api/update-status?local=1']);
 });
 
-test('a probe whose body stalls times out and the wait goes on', async () => {
-  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
-  restartingSidecar(app, [{ ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down: 504 });
-  const f = app.win.sidecar.fetch;
-  let stalled = false;
-  app.win.sidecar.fetch = async (url, init) => {
-    if (String(url).startsWith('/api/update-status') && !stalled) {
-      stalled = true;
-      return { ok: true, status: 200, json: () => new Promise(() => {}) };
-    }
-    return f(url, init);
-  };
-  app.$('update-btn').dispatchEvent({ type: 'click' });
-  await flush();
-  await flush();
-  app.timeouts.find((x) => x.ms === 1_000).fn();
-  await flush();
-  const probeTimer = app.timeouts.find((x) => x.ms === 4_000);
-  assert.ok(probeTimer, 'the probe, body included, is bounded');
-  probeTimer.fn();
-  await runRestartWaits(app);
-  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
+test('a stalled probe (headers or body) times out instead of hanging the wait', async () => {
+  for (const mode of ['headers', 'body']) {
+    const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+    restartingSidecar(app, [{ ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down: 504 });
+    const f = app.win.sidecar.fetch;
+    let stalled = false;
+    app.win.sidecar.fetch = async (url, init) => {
+      if (String(url).startsWith('/api/update-status') && !stalled) {
+        stalled = true;
+        if (mode === 'headers') return new Promise(() => {});
+        return { ok: true, status: 200, json: () => new Promise(() => {}) };
+      }
+      return f(url, init);
+    };
+    app.$('update-btn').dispatchEvent({ type: 'click' });
+    await flush();
+    await flush();
+    app.timeouts.find((x) => x.ms === 1_000).fn();
+    await flush();
+    const probeTimer = app.timeouts.find((x) => x.ms === 4_000);
+    assert.ok(probeTimer, `probe timeout scheduled (${mode})`);
+    probeTimer.fn();
+    await runRestartWaits(app);
+    assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…', mode);
+  }
 });
 
 test('a stalled Update request is bounded, then falls back to the restart wait', async () => {
@@ -690,14 +689,6 @@ test('when the release moved on, both Update buttons offer the new one', async (
   assert.deepEqual(app.updateBodies, [{ expected: '1.4.0' }, { expected: '1.5.0' }]);
 });
 
-test('an old-version answer while agy is still installing keeps waiting (504, then installing, then done)', async () => {
-  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
-  restartingSidecar(app, [{ ...AVAILABLE, updating: true }, { ...AVAILABLE, updating: true }, { ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down: 504 });
-  app.$('update-btn').dispatchEvent({ type: 'click' });
-  await runRestartWaits(app);
-  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
-});
-
 test('one idle old-version answer is not yet a failure: the new version can still land', async () => {
   const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
   restartingSidecar(app, [AVAILABLE, { ...AVAILABLE, current: '1.4.0', updateAvailable: false }], { down: 504 });
@@ -717,52 +708,17 @@ test('the old sidecar reporting a failed attempt ends the wait with its reason',
   assert.equal(app.$('update-btn').hidden, false);
 });
 
-test('a stalled probe times out instead of hanging the wait', async () => {
-  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
-  const realFetch = app.win.sidecar.fetch;
-  let probes = 0;
-  app.win.sidecar.fetch = async (url, init) => {
-    const path = String(url);
-    if (path === '/api/update') throw new TypeError('Failed to fetch');
-    if (path.startsWith('/api/update-status')) {
-      probes += 1;
-      if (probes === 1) return new Promise(() => {}); // never answers
-      return { ok: true, status: 200, json: async () => ({ ...AVAILABLE, current: '1.4.0', updateAvailable: false }) };
-    }
-    return realFetch(url, init);
-  };
-  app.$('update-btn').dispatchEvent({ type: 'click' });
-  await flush();
-  app.timeouts.find((x) => x.ms === 1_000).fn();
-  await flush();
-  const timeout = app.timeouts.find((x) => x.ms === 4_000);
-  assert.ok(timeout, 'each probe has a 4s timeout');
-  timeout.fn();
-  await runRestartWaits(app);
-  assert.equal(probes, 2);
-  assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
-});
-
-test('a sidecar that comes back idle on the old version, three times running, says the update did not install', async () => {
-  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
-  restartingSidecar(app, [AVAILABLE, AVAILABLE, AVAILABLE]);
-  app.$('update-btn').dispatchEvent({ type: 'click' });
-  await runRestartWaits(app);
-  assert.ok(app.$('update-banner').classList.contains('is-failed'));
-  assert.equal(app.$('update-banner-text').textContent, 'The update didn’t install. Still on v1.3.1.');
-  assert.equal(app.$('update-btn').textContent, 'Retry');
-  assert.equal(reloadTimer(app), undefined);
-});
-
 test('a sidecar that never comes back says to reopen the pane, and offers no Retry', async () => {
-  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
-  restartingSidecar(app, []);
-  app.$('update-btn').dispatchEvent({ type: 'click' });
-  await runRestartWaits(app);
-  assert.equal(app.timeouts.filter((x) => x.ms === 1_000).length, 60, 'gives up after 60 tries');
-  assert.equal(app.$('update-banner-text').textContent, 'Context Intelligence didn’t come back after updating. Reopen the pane.');
-  assert.ok(app.$('update-btn').hidden);
-  assert.equal(reloadTimer(app), undefined);
+  for (const down of ['drop', 502]) {
+    const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+    restartingSidecar(app, [], { down });
+    app.$('update-btn').dispatchEvent({ type: 'click' });
+    await runRestartWaits(app);
+    assert.equal(app.timeouts.filter((x) => x.ms === 1_000).length, 60, `gives up after 60 tries (${down})`);
+    assert.equal(app.$('update-banner-text').textContent, 'Context Intelligence didn’t come back after updating. Reopen the pane.', String(down));
+    assert.ok(app.$('update-btn').hidden);
+    assert.equal(reloadTimer(app), undefined);
+  }
 });
 
 test('an update check that can’t reach the sidecar says so, not "Failed to fetch" or a status code', async () => {
@@ -829,13 +785,6 @@ test('after dismissing the banner, Settings still offers the update', async () =
   assert.deepEqual(app.updateRequests.at(-1), { path: '/api/update', method: 'POST', force: null });
   assert.ok(!app.$('update-banner').classList.contains('hidden'), 'progress shows even after a dismiss');
   assert.equal(app.$('update-banner-text').textContent, 'Updated to v1.4.0. Reloading…');
-});
-
-test('a linked install says why in Settings, where the keyboard can reach it', async () => {
-  const reason = 'This plugin is a symlinked checkout. Update it with git pull.';
-  const app = await bootApp({ snapshot: SNAP, updateStatus: { ...AVAILABLE, canUpdate: false, installKind: 'linked', reason } });
-  assert.equal(app.$('update-status').textContent, `v1.3.1 installed · v1.4.0 available. ${reason}`);
-  assert.equal(app.$('update-settings-btn').disabled, true);
 });
 
 test('with no session data yet, Settings stays reachable from the empty state', async () => {

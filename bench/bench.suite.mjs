@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { repoDir } from './helpers/zip.mjs';
+import { repoDir } from '../test/helpers/zip.mjs';
 import {
   benchUsageText,
   buildVerifierLaunch,
@@ -32,7 +32,7 @@ import {
   summarizeAblations,
   summarizeComparison,
   verifyContextAudit,
-} from '../bench/run-bench.mjs';
+} from './run-bench.mjs';
 import { clearParserCaches } from '../sidecars/context_monitor/parser.mjs';
 
 const BENCH_SCRIPT = join(repoDir, 'bench', 'run-bench.mjs');
@@ -340,21 +340,21 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     writeFileSync(failTest, "import test from 'node:test'; import assert from 'node:assert/strict'; test('bad', () => assert.equal(1, 2));\n");
 
     const cmdBlocked = evaluateVerify(
-      `node -e "const fs=require('fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
+      `node -e "const fs=require('node:fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
       { workDir: tempDir, finalResponse: 'hello world' },
     );
     assert.equal(cmdBlocked.passed, false);
     assert.match(cmdBlocked.checks[0].detail, /allow-unsafe-shell-verifier/i);
 
     const cmdStillBlocked = evaluateVerify(
-      `node -e "const fs=require('fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
+      `node -e "const fs=require('node:fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
       { workDir: tempDir, finalResponse: 'hello world', allowHostFallback: true },
     );
     assert.equal(cmdStillBlocked.passed, false);
     assert.match(cmdStillBlocked.checks[0].detail, /allow-unsafe-shell-verifier/i);
 
     const cmdRes = evaluateVerify(
-      `node -e "const fs=require('fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
+      `node -e "const fs=require('node:fs'); process.exit(fs.readFileSync(process.env.AGY_BENCH_RESPONSE_FILE,'utf8').includes('hello') ? 0 : 1)"`,
       { workDir: tempDir, finalResponse: 'hello world', allowShellCommand: true },
     );
     assert.equal(cmdRes.passed, true);
@@ -1353,7 +1353,7 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
     writeFileSync(
       twoScenarioPath,
       JSON.stringify([
-        { id: 'p1', tier: 'A', suites: ['smoke'], turns: ['one'], verify: `${JSON.stringify(process.execPath)} -e "process.exit(require('fs').existsSync('notes.txt') ? 0 : 1)"` },
+        { id: 'p1', tier: 'A', suites: ['smoke'], turns: ['one'], verify: `${JSON.stringify(process.execPath)} -e "process.exit(require('node:fs').existsSync('notes.txt') ? 0 : 1)"` },
         { id: 'p2', tier: 'A', suites: ['smoke'], turns: ['two'], verify: null },
       ]),
     );

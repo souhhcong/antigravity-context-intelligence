@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
@@ -268,7 +268,6 @@ function createCompactionRoiTracker() {
         files: [],
         windowTurns: 0,
         windowSize: COMPACTION_ROI_WINDOW,
-        filesBefore: preReads.size,
         summaryTokens: Number.isFinite(summaryTokens) ? summaryTokens : null,
       };
       active = { info, preReads, turn, seen: new Set() };
@@ -924,6 +923,29 @@ export function classifyCacheMisses(turns = [], busts = {}, ttlForKey = () => nu
       : { ...t, cacheEvent, missTtlMs, missTtlSource };
   });
   return { turns: out, busts: { ...busts, ...counts } };
+}
+
+/**
+ * Re-classify unattributed cache misses against a manual TTL override (ms or 'auto').
+ */
+export function applyManualTtl(snap, ttlSetting = 'auto') {
+  const manualMs = ttlSetting && ttlSetting !== 'auto' ? Number(ttlSetting) : 0;
+  if (!(manualMs > 0) || !Array.isArray(snap?.turns)) return snap;
+  const { turns, busts } = classifyCacheMisses(snap.turns, snap.cache?.busts || {}, () => manualMs);
+  return { ...snap, turns, cache: { ...(snap.cache || {}), manualTtlMs: manualMs, busts } };
+}
+
+/**
+ * Infer `<appDataDir>` from `<appDataDir>/brain/<id>/.system_generated/logs/<file>`.
+ */
+export function appDataDirFromTranscriptPath(transcriptPath, { requireLogs = false } = {}) {
+  if (!transcriptPath) return '';
+  const logsDir = dirname(transcriptPath);
+  const convDir = dirname(dirname(logsDir));
+  const brainDir = dirname(convDir);
+  if (basename(brainDir) !== 'brain') return '';
+  if (requireLogs && basename(logsDir) !== 'logs') return '';
+  return dirname(brainDir);
 }
 
 /**
@@ -2719,7 +2741,7 @@ export function readTranscriptSteps(path, stat = statSync(path)) {
 /**
  * Analyze already-parsed transcript steps (see `readTranscriptSteps`) into a snapshot.
  */
-export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs = 0) {
+export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeMs = 0) {
   const buckets = {
     files: 0,
     skills: 0,
@@ -2866,7 +2888,6 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
     };
     const pendingHogs = [];
     const readEst = new Map();
-    let toolCount = 0;
     let toolResultIdx = 0;
 
     for (const s of between) {
@@ -2883,7 +2904,6 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       ) {
         const tc = prevToolCalls[toolResultIdx];
         toolResultIdx += 1;
-        toolCount += 1;
         const cat = classifyTool(tc?.name, tc?.args);
         const estTok = Math.ceil(contentLen / 3.2);
         est[cat] += estTok;
@@ -3322,7 +3342,6 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
         lastOutput: output,
         totalOutput: (prevEntry?.totalOutput || 0) + output,
         turnCount: (prevEntry?.turnCount || 0) + 1,
-        lastTurnAt: step.created_at || null,
         lastTurnMs: turnMs,
         compacted: false,
       });
@@ -3354,7 +3373,6 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       outputTokens: output,
       deltaTokens: delta,
       cacheRate: ctx > 0 ? cacheRead / ctx : 0,
-      toolCount,
       compacted,
       cacheEvent,
       ...(missUnattributed ? { missUnattributed } : {}),
@@ -3410,7 +3428,6 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       outputTokens: pendingCheckpoint.summaryTokens,
       deltaTokens: compactedCtx - pendingCheckpoint.preCompactCtx,
       cacheRate: 0,
-      toolCount: 0,
       compacted: true,
       isCheckpoint: true,
       cacheEvent: 'compacted',
@@ -3565,8 +3582,6 @@ export function analyzeTranscriptSteps(steps, fileSizeBytes = 0, fallbackMtimeMs
       busts: { ...busts, causes: breakCauses },
       ttl: activeTtl,
       survival: activeSurvival,
-      transcriptBytes: fileSizeBytes,
-      lastTurnAt,
       lastTurnMs,
       compacted: compactedPending,
       models: cacheModels,
@@ -3986,7 +4001,6 @@ export function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {
           outputTokens: snap.cache.totalOutput || 0,
           peakContext: snap.cache.peakContext || 0,
           startContext: real[0]?.contextTokens || 0,
-          lastTurnAt: snap.cache.lastTurnAt || null,
           compactions: snap.compactionCount || 0,
         };
       } catch {
@@ -4014,7 +4028,6 @@ export function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {
       startContext: sm.startContext || 0,
       heavyStart: (sm.startContext || 0) >= HEAVY_SUBAGENT_START,
       longRun: sm.turnCount >= LONG_SUBAGENT_TURNS,
-      lastTurnAt: sm.lastTurnAt,
       compactions: sm.compactions,
       cost: cost.total,
       costEstimated: cost.estimated,
@@ -4167,4 +4180,48 @@ export function readContextSnapshot(
     cost: costWithQuota,
     subagents,
   };
+}
+
+/**
+ * Analyze a transcript file directly by path, applying pricing overrides and
+ * linked subagent rollups. Returns null if the path does not exist or is not a file.
+ */
+export function readDirectTranscriptSnapshot(
+  filePath,
+  { appDataDirs = [], env = process.env, home = homedir(), etag = '', stripInternal = false } = {},
+) {
+  const resolved = resolve(filePath);
+  let stat;
+  try {
+    stat = statSync(resolved);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+  const directEtag = `direct:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  if (etag && etag === directEtag) {
+    return { unchanged: true, etag: directEtag };
+  }
+  const steps = readTranscriptSteps(resolved, stat);
+  const snap = analyzeTranscriptSteps(steps, stat.size, stat.mtimeMs);
+  const prices = loadPricingOverrides({ env, home });
+  const cost = Object.keys(prices).length
+    ? computeCostSummary(snap.turns, {
+        overrides: prices,
+        plannerModelName: snap.plannerModelName,
+        usedPlanExecute: Boolean(snap.executorModelName),
+      })
+    : snap.cost;
+  const inferredDir = appDataDirFromTranscriptPath(resolved);
+  const subDirs = inferredDir ? [inferredDir, ...appDataDirs.filter((d) => d !== inferredDir)] : appDataDirs;
+  const subagents = summarizeSubagents(snap.subagentLinks || findSubagentLinks(steps), {
+    appDataDirs: subDirs,
+    pricing: prices,
+  });
+  let outSnap = snap;
+  if (stripInternal) {
+    const { compactionLearning, ttlObservations, survivalEvents, compactionCount, subagentLinks, liveReads, ...publicSnap } = snap;
+    outSnap = publicSnap;
+  }
+  return { ...outSnap, etag: directEtag, cost, subagents };
 }

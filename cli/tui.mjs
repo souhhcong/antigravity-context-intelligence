@@ -1,27 +1,22 @@
 #!/usr/bin/env node
-import { realpathSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 import {
   CACHE_DROP_EVENTS,
   ID_RE,
-  analyzeTranscriptSteps,
-  computeCostSummary,
+  appDataDirFromTranscriptPath,
   extractConversationTitle,
-  findSubagentLinks,
   findTranscriptFile,
   getCachedAccountUsage,
   listRecentConversations,
   loadBetaConfig,
-  loadPricingOverrides,
   quotaBalanceForModel,
   quotaGroupForModel,
   readContextSnapshot,
-  readTranscriptSteps,
+  readDirectTranscriptSnapshot,
   refreshAccountUsage,
   saveBetaConfig,
-  summarizeSubagents,
 } from '../sidecars/context_monitor/parser.mjs';
 import {
   ANSI,
@@ -43,8 +38,10 @@ import {
   fmtRelTime,
   fmtTok,
   fmtUsd,
+  forEachCliFlag,
   formatPresetLabel,
   friendlyAppLabel,
+  isDirectEntrypoint,
   loadCliConfig,
   matchesAppFilter,
   padVisible,
@@ -76,18 +73,7 @@ export function parseArgs(argv = [], { env = process.env } = {}) {
     help: false,
   };
 
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    const eq = arg.indexOf('=');
-    const flag = eq > 0 && arg.startsWith('--') ? arg.slice(0, eq) : arg;
-    const inlineVal = eq > 0 && arg.startsWith('--') ? arg.slice(eq + 1) : null;
-    const takeValue = () => {
-      if (inlineVal !== null) return inlineVal;
-      if (i + 1 >= argv.length) throw new Error(`Missing value for ${flag}`);
-      i += 1;
-      return argv[i];
-    };
-
+  forEachCliFlag(argv, (flag, takeValue, arg) => {
     if (flag === '--help' || flag === '-h') {
       opts.help = true;
     } else if (flag === '--once') {
@@ -125,7 +111,7 @@ export function parseArgs(argv = [], { env = process.env } = {}) {
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
-  }
+  });
   return opts;
 }
 
@@ -192,53 +178,6 @@ export function refreshSessionList(state, { appDataDirs = [], app = 'all', env =
     }),
   );
   return state.sessions;
-}
-
-function appDataDirFromTranscriptPath(transcriptPath) {
-  const logsDir = dirname(transcriptPath);
-  const sysGenDir = dirname(logsDir);
-  const convDir = dirname(sysGenDir);
-  const brainDir = dirname(convDir);
-  if (brainDir.endsWith('/brain') || brainDir.endsWith('\\brain') || brainDir === 'brain') {
-    return dirname(brainDir);
-  }
-  return '';
-}
-
-function analyzeDirectTranscript(filePath, dirs, { env, home, etag = '' }) {
-  let stat;
-  try {
-    stat = statSync(filePath);
-  } catch {
-    return null;
-  }
-  if (!stat.isFile()) return null;
-  const directEtag = `direct:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
-  if (etag && etag === directEtag) {
-    return { unchanged: true, etag: directEtag };
-  }
-  const steps = readTranscriptSteps(filePath, stat);
-  const snap = analyzeTranscriptSteps(steps, stat.size, stat.mtimeMs);
-  const prices = loadPricingOverrides({ env, home });
-  const cost = Object.keys(prices).length
-    ? computeCostSummary(snap.turns, {
-        overrides: prices,
-        plannerModelName: snap.plannerModelName,
-        usedPlanExecute: Boolean(snap.executorModelName),
-      })
-    : snap.cost;
-  const inferredDir = appDataDirFromTranscriptPath(filePath);
-  const subDirs = inferredDir && !dirs.includes(inferredDir) ? [inferredDir, ...dirs] : dirs;
-  const subagents = summarizeSubagents(snap.subagentLinks || findSubagentLinks(steps), {
-    appDataDirs: subDirs,
-    pricing: prices,
-  });
-  return {
-    ...snap,
-    etag: directEtag,
-    cost,
-    subagents,
-  };
 }
 
 export function pollSnapshot(
@@ -327,7 +266,7 @@ export function pollSnapshot(
   const remaining = Math.max(0, SIBLING_BUDGET_MS - (performance.now() - startMs));
 
   const snap = directPath
-    ? analyzeDirectTranscript(directPath, dirs, { env, home, etag: rawEtag })
+    ? readDirectTranscriptSnapshot(directPath, { appDataDirs: dirs, env, home, etag: rawEtag })
     : readContextSnapshot(resolvedId, {
         etag: rawEtag,
         appDataDirs: dirs,
@@ -1316,16 +1255,7 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
   return [header1, header2, divider, ...paddedBody, divider, footer];
 }
 
-function isDirectRun() {
-  if (!process.argv[1]) return false;
-  try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
-  } catch {
-    return false;
-  }
-}
-
-if (isDirectRun()) {
+if (isDirectEntrypoint(import.meta.url)) {
   let opts;
   try {
     opts = parseArgs(process.argv.slice(2));
