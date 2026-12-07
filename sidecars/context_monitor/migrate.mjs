@@ -37,9 +37,11 @@ export const RETRY_MS = 10 * 60_000;
 const LOCK_STALE_MS = 5 * 60_000;
 const AGY_TIMEOUT_MS = 60_000;
 const DEFAULT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-// A path into the old install, with either separator and any case (Windows
-// paths are case-insensitive): .gemini/config/plugins/context-monitor/
-const LEGACY_PATH_RE = new RegExp(`(\\.gemini[\\\\/]+config[\\\\/]+plugins[\\\\/]+)${LEGACY_PLUGIN_NAME}(?=[\\\\/])`, 'gi');
+// A path to or into the old install, with either separator and any case
+// (Windows paths are case-insensitive): .gemini/config/plugins/context-monitor
+// followed by a separator, a quote, whitespace or the end, so a sibling such
+// as context-monitor-bench never matches.
+const LEGACY_PATH_RE = new RegExp(`(\\.gemini[\\\\/]+config[\\\\/]+plugins[\\\\/]+)${LEGACY_PLUGIN_NAME}(?=[\\\\/"'\\s]|$)`, 'gi');
 
 export function legacyPath({ home = homedir() } = {}) {
   return join(home, '.gemini', 'config', 'plugins', LEGACY_PLUGIN_NAME);
@@ -249,8 +251,9 @@ export function copyPluginData({ home = homedir() } = {}) {
       try {
         return statSync(join(gemini, name)).isDirectory();
       } catch (err) {
-        // A dangling link is nothing to copy; an unreadable folder may hold data.
-        if (err?.code !== 'ENOENT') failed.push(join(gemini, name));
+        // A dangling link is nothing to copy; an unreadable app folder may
+        // hold data. Other entries (GEMINI.md, dotfile links) never do.
+        if (err?.code !== 'ENOENT' && /^antigravity/i.test(name)) failed.push(join(gemini, name));
         return false;
       }
     });

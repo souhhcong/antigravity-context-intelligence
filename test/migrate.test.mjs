@@ -106,7 +106,7 @@ test('rewriteLegacyPaths repoints only paths into the old install folder', () =>
     '~/.gemini/context-monitor-beta.json',
     '~/.gemini/config/plugins/context-monitor-bench/cli/statusline.mjs',
     '/opt/plugins/context-monitor/cli/statusline.mjs',
-    'node ~/.gemini/config/plugins/context-monitor',
+    'node ~/.gemini/config/plugins/context-monitorx/cli.mjs',
   ]) {
     assert.equal(rewriteLegacyPaths(keep), keep);
     assert.equal(referencesLegacy(keep), false, keep);
@@ -417,4 +417,23 @@ test('an app folder that cannot be read holds the move back instead of being ski
     chmodSync(vault, 0o755);
   }
   assert.deepEqual(res.failed, [join(home, '.gemini', 'antigravity-cli')], 'a dangling link is not a failure');
+});
+
+test('a path that ends at the old install folder is repointed too', () => {
+  for (const [before, after] of [
+    ['wrap --root ~/.gemini/config/plugins/context-monitor', 'wrap --root ~/.gemini/config/plugins/context-intelligence'],
+    ['wrap --root ~/.gemini/config/plugins/context-monitor --lines 2', 'wrap --root ~/.gemini/config/plugins/context-intelligence --lines 2'],
+    ['wrap "/Users/u/.gemini/config/plugins/context-monitor"', 'wrap "/Users/u/.gemini/config/plugins/context-intelligence"'],
+    ["wrap '/Users/u/.gemini/config/plugins/context-monitor'", "wrap '/Users/u/.gemini/config/plugins/context-intelligence'"],
+  ]) {
+    assert.equal(referencesLegacy(before), true, before);
+    assert.equal(rewriteLegacyPaths(before), after);
+  }
+});
+
+test('an unreadable entry that is not an app folder does not hold the move back', { skip: process.platform === 'win32' }, (t) => {
+  const { home } = setup(t);
+  const loop = join(home, '.gemini', 'GEMINI.md');
+  symlinkSync(loop, loop);
+  assert.deepEqual(copyPluginData({ home }).failed, []);
 });

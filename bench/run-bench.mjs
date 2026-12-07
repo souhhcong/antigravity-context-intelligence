@@ -2289,8 +2289,10 @@ export function runBenchmark(opts) {
             // A copy already in the workspace (committed, or left in a plain
             // folder) would load in the control arm too: start every arm clean.
             // rmSync removes a symlink itself rather than what it points to.
-            rmSync(pluginStageDir(workDir, opts.pluginName), { recursive: true, force: true });
-            rmSync(pluginStageDir(workDir, stageName), { recursive: true, force: true });
+            // Copies staged under the pre-rename id count too.
+            for (const name of new Set([opts.pluginName, stageName, 'context-monitor', 'context-monitor-bench'])) {
+              rmSync(pluginStageDir(workDir, name), { recursive: true, force: true });
+            }
             if (enabled) stagePlugin(opts.pluginSource, workDir, stageName);
             if (Array.isArray(scenario.setupFixtures) && scenario.setupFixtures.length) {
               materializeSetupFixtures(workDir, scenario.setupFixtures);
