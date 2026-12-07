@@ -20,7 +20,7 @@
 // is logged and retried later (at most every RETRY_MS).
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -236,6 +236,26 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync } = 
 }
 
 /**
+ * Copies the files under `from` that `to` lacks, never overwriting. Not
+ * cpSync: in Node 22 and 24 it aborts the whole process (an uncaught C++
+ * exception) on a folder it can't read, where this throws a normal error.
+ * Links and other special files are skipped (plugin_data holds plain files).
+ */
+function copyMissing(from, to) {
+  const st = lstatSync(from);
+  if (st.isDirectory()) {
+    mkdirSync(to, { recursive: true });
+    for (const name of readdirSync(from)) copyMissing(join(from, name), join(to, name));
+  } else if (st.isFile()) {
+    try {
+      copyFileSync(from, to, constants.COPYFILE_EXCL);
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+    }
+  }
+}
+
+/**
  * Copies each app's plugin_data/context-monitor into plugin_data/<current id>,
  * never overwriting. Returns { copied: [paths], failed: [paths] }; a failed
  * copy keeps the old install so the next attempt can finish it.
@@ -270,7 +290,7 @@ export function copyPluginData({ home = homedir() } = {}) {
       continue;
     }
     try {
-      cpSync(from, to, { recursive: true, force: false, errorOnExist: false });
+      copyMissing(from, to);
       copied.push(to);
     } catch {
       failed.push(from);
