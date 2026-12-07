@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
@@ -437,12 +438,30 @@ export function evaluateCacheWarmth(snap, nowMs = Date.now()) {
 
 export function evaluateCompaction(snap, limit, compactSetting = 'auto', nowMs = Date.now()) {
   if (!snap || !snap.hasData) {
-    return { status: 'unknown', label: '', target: null, plan: null, turnsLeft: null, reasons: [], urgent: false };
+    return {
+      status: 'unknown',
+      label: '',
+      target: null,
+      countdownKind: null,
+      plan: null,
+      turnsLeft: null,
+      reasons: [],
+      urgent: false,
+    };
   }
   const s = String(compactSetting || 'auto');
   if (s === 'off') {
     const turnsLeft = snap.compactedPending ? null : estimateTurnsToTarget(snap.growth, limit);
-    return { status: 'off', label: 'Off', target: null, plan: null, turnsLeft, reasons: [], urgent: false };
+    return {
+      status: 'off',
+      label: 'Off',
+      target: null,
+      countdownKind: turnsLeft ? 'full' : null,
+      plan: null,
+      turnsLeft,
+      reasons: [],
+      urgent: false,
+    };
   }
 
   const plan = s === 'auto' ? clampCompactionPlan(snap.compactionPlan, limit) : null;
@@ -465,6 +484,7 @@ export function evaluateCompaction(snap, limit, compactSetting = 'auto', nowMs =
 
   const countdownTarget = belowFloor ? null : target;
   const turnsLeft = snap.compactedPending ? null : estimateTurnsToTarget(snap.growth, countdownTarget || limit);
+  const countdownKind = turnsLeft ? (countdownTarget ? 'compact' : 'full') : null;
 
   let status = 'below_band';
   let label = target != null ? `Target ${fmtLimit(target)}` : '';
@@ -483,7 +503,7 @@ export function evaluateCompaction(snap, limit, compactSetting = 'auto', nowMs =
   }
 
   const urgent = status === 'compact_ready' || status === 'good_window' || (turnsLeft != null && turnsLeft.turns <= 3);
-  return { status, label, target, plan, turnsLeft, reasons, urgent };
+  return { status, label, target, countdownKind, plan, turnsLeft, reasons, urgent };
 }
 
 export function describeTtl(ttl) {
@@ -598,7 +618,8 @@ export function loadCliConfig({ env = process.env, home = homedir() } = {}) {
 function atomicWriteJson(filePath, data) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const rand = Math.random().toString(36).slice(2, 8);
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${rand}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
   renameSync(tmp, filePath);
 }
@@ -641,25 +662,54 @@ function normalizeCwdKey(cwd) {
   return resolve(s).replace(/[/\\]+$/, '');
 }
 
+function beaconEntriesDir(file) {
+  return `${file}.d`;
+}
+
+function hashBeaconKey(key) {
+  return createHash('sha256').update(String(key)).digest('hex').slice(0, 24);
+}
+
+function readJsonFile(filePath) {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function pruneBeaconEntries(dir, prefix, maxEntries = MAX_BEACON_CWDS) {
+  try {
+    const names = readdirSync(dir).filter((n) => n.startsWith(prefix) && n.endsWith('.json'));
+    if (names.length <= maxEntries) return;
+    const entries = names.map((name) => {
+      const p = join(dir, name);
+      const data = readJsonFile(p);
+      return { path: p, updatedAtMs: Number(data?.updatedAtMs) || 0 };
+    });
+    entries
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+      .slice(maxEntries)
+      .forEach((it) => {
+        try {
+          unlinkSync(it.path);
+        } catch {
+          // Ignore concurrent unlink races.
+        }
+      });
+  } catch {
+    // Ignore directory read errors.
+  }
+}
+
 export function writeSessionBeacon(
   { conversationId = '', transcriptPath = '', cwd = '', terminalKey, nowMs = Date.now() } = {},
   { env = process.env, home = homedir() } = {},
 ) {
   if (!conversationId && !transcriptPath) return null;
   const file = beaconPath({ env, home });
-  let existing = { latest: null, byCwd: {}, byTerminal: {} };
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'));
-    if (parsed && typeof parsed === 'object') {
-      existing = {
-        latest: parsed.latest || null,
-        byCwd: parsed.byCwd && typeof parsed.byCwd === 'object' ? { ...parsed.byCwd } : {},
-        byTerminal: parsed.byTerminal && typeof parsed.byTerminal === 'object' ? { ...parsed.byTerminal } : {},
-      };
-    }
-  } catch {
-    // Start fresh.
-  }
+  const entriesDir = beaconEntriesDir(file);
 
   const normCwd = normalizeCwdKey(cwd);
   const termKey = terminalKey !== undefined ? String(terminalKey || '') : detectTerminalKey(env);
@@ -671,31 +721,33 @@ export function writeSessionBeacon(
     updatedAtMs: Number(nowMs) || Date.now(),
   };
 
+  // Write per-pane and per-cwd entries as independent atomic files so
+  // concurrent statusline refreshes never lose each other's updates.
+  try {
+    if (termKey) {
+      atomicWriteJson(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`), entry);
+      pruneBeaconEntries(entriesDir, 't-', MAX_BEACON_CWDS);
+    }
+    if (normCwd) {
+      atomicWriteJson(join(entriesDir, `c-${hashBeaconKey(normCwd)}.json`), entry);
+      pruneBeaconEntries(entriesDir, 'c-', MAX_BEACON_CWDS);
+    }
+  } catch {
+    // Never fail statusline if beacon path is read-only.
+  }
+
+  let existing = { latest: null, byCwd: {}, byTerminal: {} };
+  const parsed = readJsonFile(file);
+  if (parsed) {
+    existing = {
+      latest: parsed.latest || null,
+      byCwd: parsed.byCwd && typeof parsed.byCwd === 'object' ? { ...parsed.byCwd } : {},
+      byTerminal: parsed.byTerminal && typeof parsed.byTerminal === 'object' ? { ...parsed.byTerminal } : {},
+    };
+  }
   existing.latest = entry;
-  if (termKey) {
-    existing.byTerminal[termKey] = entry;
-    const tKeys = Object.keys(existing.byTerminal);
-    if (tKeys.length > MAX_BEACON_CWDS) {
-      tKeys
-        .sort((a, b) => (existing.byTerminal[b]?.updatedAtMs || 0) - (existing.byTerminal[a]?.updatedAtMs || 0))
-        .slice(MAX_BEACON_CWDS)
-        .forEach((k) => {
-          delete existing.byTerminal[k];
-        });
-    }
-  }
-  if (normCwd) {
-    existing.byCwd[normCwd] = entry;
-    const keys = Object.keys(existing.byCwd);
-    if (keys.length > MAX_BEACON_CWDS) {
-      keys
-        .sort((a, b) => (existing.byCwd[b]?.updatedAtMs || 0) - (existing.byCwd[a]?.updatedAtMs || 0))
-        .slice(MAX_BEACON_CWDS)
-        .forEach((k) => {
-          delete existing.byCwd[k];
-        });
-    }
-  }
+  if (termKey) existing.byTerminal[termKey] = entry;
+  if (normCwd) existing.byCwd[normCwd] = entry;
 
   try {
     atomicWriteJson(file, existing);
@@ -705,41 +757,64 @@ export function writeSessionBeacon(
   return entry;
 }
 
+function pickFresher(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return (Number(b.updatedAtMs) || 0) > (Number(a.updatedAtMs) || 0) ? b : a;
+}
+
 export function readSessionBeacon(
   { cwd = process.cwd(), terminalKey, nowMs = Date.now(), maxCwdAgeMs = 30 * 60_000, maxGlobalAgeMs = 10 * 60_000 } = {},
   { env = process.env, home = homedir() } = {},
 ) {
   const file = beaconPath({ env, home });
-  let parsed;
-  try {
-    parsed = JSON.parse(readFileSync(file, 'utf8'));
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== 'object') return null;
+  const entriesDir = beaconEntriesDir(file);
+  const parsed = readJsonFile(file);
 
   const termKey = terminalKey !== undefined ? String(terminalKey || '') : detectTerminalKey(env);
-  const byTerminal = parsed.byTerminal && typeof parsed.byTerminal === 'object' ? parsed.byTerminal : {};
   if (termKey) {
-    const exactTerm = byTerminal[termKey];
+    const fileTerm = readJsonFile(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`));
+    const legacyTerm = parsed?.byTerminal && typeof parsed.byTerminal === 'object' ? parsed.byTerminal[termKey] : null;
+    const exactTerm = pickFresher(fileTerm, legacyTerm);
     if (exactTerm && nowMs - (exactTerm.updatedAtMs || 0) <= maxCwdAgeMs) {
       return { ...exactTerm, match: 'terminal' };
     }
   }
 
   const normCwd = normalizeCwdKey(cwd);
-  const byCwd = parsed.byCwd && typeof parsed.byCwd === 'object' ? parsed.byCwd : {};
-
   if (normCwd) {
-    const exact = byCwd[normCwd];
+    const fileCwd = readJsonFile(join(entriesDir, `c-${hashBeaconKey(normCwd)}.json`));
+    const legacyCwd = parsed?.byCwd && typeof parsed.byCwd === 'object' ? parsed.byCwd[normCwd] : null;
+    const exact = pickFresher(fileCwd, legacyCwd);
     if (exact && nowMs - (exact.updatedAtMs || 0) <= maxCwdAgeMs) {
       return { ...exact, match: 'cwd' };
     }
+
+    const cwdCandidates = [];
+    try {
+      for (const name of readdirSync(entriesDir)) {
+        if (!name.startsWith('c-') || !name.endsWith('.json')) continue;
+        const v = readJsonFile(join(entriesDir, name));
+        if (v?.cwd) cwdCandidates.push([v.cwd, v]);
+      }
+    } catch {
+      // Directory may not exist yet.
+    }
+    if (parsed?.byCwd && typeof parsed.byCwd === 'object') {
+      for (const [k, v] of Object.entries(parsed.byCwd)) {
+        if (v) cwdCandidates.push([k, v]);
+      }
+    }
+
     let bestAncestor = null;
-    for (const [k, v] of Object.entries(byCwd)) {
+    for (const [k, v] of cwdCandidates) {
       if (!v || nowMs - (v.updatedAtMs || 0) > maxCwdAgeMs) continue;
       if (normCwd.startsWith(`${k}/`) || normCwd.startsWith(`${k}\\`)) {
-        if (!bestAncestor || k.length > bestAncestor.key.length) {
+        if (
+          !bestAncestor ||
+          k.length > bestAncestor.key.length ||
+          (k.length === bestAncestor.key.length && (v.updatedAtMs || 0) > (bestAncestor.entry.updatedAtMs || 0))
+        ) {
           bestAncestor = { key: k, entry: v };
         }
       }
@@ -747,7 +822,16 @@ export function readSessionBeacon(
     if (bestAncestor) return { ...bestAncestor.entry, match: 'cwd' };
   }
 
-  const latest = parsed.latest;
+  let latest = parsed?.latest || null;
+  try {
+    for (const name of readdirSync(entriesDir)) {
+      if (!name.endsWith('.json')) continue;
+      const v = readJsonFile(join(entriesDir, name));
+      if (v) latest = pickFresher(latest, v);
+    }
+  } catch {
+    // Directory may not exist yet.
+  }
   if (latest && nowMs - (latest.updatedAtMs || 0) <= maxGlobalAgeMs) {
     return { ...latest, match: 'recent' };
   }

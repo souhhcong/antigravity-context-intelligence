@@ -267,8 +267,10 @@ export function loadStatuslineSnapshot({
   home = homedir(),
   nowMs = Date.now(),
 } = {}) {
-  const convId = opts.conversation || payload.conversationId || '';
-  const transcriptPath = opts.transcript || payload.transcriptPath || '';
+  const explicitMode = Boolean(opts.conversation || opts.transcript);
+  const convId = explicitMode ? opts.conversation || '' : payload.conversationId || '';
+  const transcriptPath = explicitMode ? opts.transcript || '' : payload.transcriptPath || '';
+  const modelHint = explicitMode ? '' : payload.modelName;
   const cwd = payload.cwd || '';
 
   if (opts.beacon !== false && (convId || transcriptPath)) {
@@ -291,7 +293,7 @@ export function loadStatuslineSnapshot({
           ...(accountUsage !== undefined ? { accountUsage } : {}),
         }),
         accountUsage,
-        payload.modelName,
+        modelHint,
         nowMs,
       );
     }
@@ -299,12 +301,12 @@ export function loadStatuslineSnapshot({
 
   if (transcriptPath) {
     const direct = analyzeTranscriptDirect(transcriptPath, dirs, { env, home });
-    if (direct) return attachQuota(direct, accountUsage, payload.modelName, nowMs);
+    if (direct) return attachQuota(direct, accountUsage, modelHint, nowMs);
   }
 
   // When agy piped a session payload or an explicit -c/-t was passed, never
   // fall back to an unrelated session on disk.
-  if (opts.conversation || opts.transcript || payload.hasPayload) {
+  if (explicitMode || payload.hasPayload) {
     return null;
   }
 
@@ -339,7 +341,8 @@ function collectAlerts(snap, comp, { nowMs = Date.now(), accountUsage } = {}) {
     const why = comp.reasons.length ? ` (${comp.reasons.join(', ')})` : '';
     alerts.push(`Cheap to compact${why}`);
   } else if (comp.status !== 'off' && comp.turnsLeft && comp.turnsLeft.turns <= 3) {
-    alerts.push(`~${comp.turnsLeft.turns}t to compact`);
+    const dest = comp.countdownKind === 'compact' ? 'compact' : 'full';
+    alerts.push(`~${comp.turnsLeft.turns}t to ${dest}`);
   }
 
   const dw = snap.deadWeight || {};
@@ -513,9 +516,16 @@ function readStdinBounded(maxBytes = 131_072, timeoutMs = 150) {
       process.stdin.removeAllListeners('data');
       process.stdin.removeAllListeners('end');
       process.stdin.removeAllListeners('error');
+      process.stdin.pause();
+      if (typeof process.stdin.unref === 'function') {
+        process.stdin.unref();
+      } else {
+        process.stdin.destroy?.();
+      }
       resolvePromise(Buffer.concat(chunks).toString('utf8'));
     };
     const timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
     process.stdin.on('data', (chunk) => {
       total += chunk.length;
       if (total <= maxBytes) chunks.push(chunk);

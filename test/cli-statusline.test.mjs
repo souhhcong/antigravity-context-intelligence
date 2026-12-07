@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import {
   usageText,
 } from '../cli/statusline.mjs';
 import {
+  evaluateCompaction,
   readSessionBeacon,
   stripAnsi,
   visibleLen,
@@ -429,4 +430,146 @@ test('Codex round 2 regressions: workspace payload dir, terminal_width layout, a
     accountUsage: lowGeminiUsage,
   });
   assert.ok(activeAlert.includes('Quota 5h 15%'), activeAlert);
+});
+
+test('Codex round 3 regressions: explicit args precedence, open-stdin exit, concurrent beacons, turns-to-full label', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sl-r3-'));
+  const cliDir = join(root, 'antigravity-cli');
+  const beaconFile = join(root, 'beacon.json');
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile, AGY_CTX_DISABLE_USAGE: '1' };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const makeFile = (id, inputTokens) => {
+    const dir = join(cliDir, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const p = join(dir, 'transcript_full.jsonl');
+    writeFileSync(
+      p,
+      [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `session ${id}` },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(now - 2_000).toISOString(),
+          model: 'gemini-4-hydrogen-high',
+          input_tokens: inputTokens,
+          cache_read_tokens: 0,
+          output_tokens: 100,
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+    );
+    return p;
+  };
+  const pathA = makeFile(CONV_A, 10_000);
+  const pathB = makeFile(CONV_B, 70_000);
+  const CONV_MISSING = 'cccccccc-1111-2222-3333-444444444444';
+
+  // 1a. --transcript B with piped session A renders B (not A) and does not mix A's UUID into beacon
+  const snapB = loadStatuslineSnapshot({
+    opts: { transcript: pathB, appDataDirs: [cliDir] },
+    payload: { hasPayload: true, conversationId: CONV_A, transcriptPath: pathA, cwd: '/tmp/r3-a' },
+    env: { ...env, TMUX_PANE: '%71' },
+    home: root,
+    nowMs: now,
+  });
+  assert.equal(snapB?.currentContext, 70_000);
+  const beaconB = readSessionBeacon({ cwd: '/tmp/r3-a', nowMs: now + 100 }, { env: { ...env, TMUX_PANE: '%71' }, home: root });
+  assert.equal(beaconB?.conversationId, '');
+  assert.equal(beaconB?.transcriptPath, pathB);
+
+  // 1b. --conversation <missing> with piped transcript A renders null (not A)
+  const snapMissing = loadStatuslineSnapshot({
+    opts: { conversation: CONV_MISSING, appDataDirs: [cliDir] },
+    payload: { hasPayload: true, conversationId: CONV_A, transcriptPath: pathA, cwd: '/tmp/r3-a' },
+    env: { ...env, TMUX_PANE: '%72' },
+    home: root,
+    nowMs: now,
+  });
+  assert.equal(snapMissing, null);
+
+  // 2. Open stdin pipe after JSON write exits promptly instead of hanging
+  await new Promise((resolveDone, rejectDone) => {
+    const child = spawn(
+      process.execPath,
+      [join(repoDir, 'cli', 'statusline.mjs'), '--no-color', '-d', cliDir],
+      { stdio: ['pipe', 'pipe', 'pipe'], env },
+    );
+    let stdout = '';
+    child.stdout.on('data', (d) => {
+      stdout += d.toString('utf8');
+    });
+    const killTimer = setTimeout(() => {
+      child.kill('SIGKILL');
+      rejectDone(new Error('statusline.mjs hung with open stdin pipe'));
+    }, 3000);
+    child.on('exit', (code) => {
+      clearTimeout(killTimer);
+      try {
+        assert.equal(code, 0);
+        assert.ok(stdout.includes('10K'), stdout);
+        resolveDone();
+      } catch (err) {
+        rejectDone(err);
+      }
+    });
+    // Write JSON but intentionally keep child.stdin open (no .end()).
+    child.stdin.write(JSON.stringify({ conversationId: CONV_A, transcriptPath: pathA, cwd: '/tmp/open-stdin' }));
+  });
+
+  // 3. 12 concurrent statusline processes preserve all 12 pane entries in beacon
+  const concBeacon = join(root, 'concurrent-beacon.json');
+  await Promise.all(
+    Array.from({ length: 12 }, (_, idx) => {
+      const pane = `%${idx + 1}`;
+      const convId = `dddddddd-1111-2222-3333-${String(idx + 1).padStart(12, '0')}`;
+      return new Promise((resolveProc, rejectProc) => {
+        const child = spawn(
+          process.execPath,
+          [join(repoDir, 'cli', 'statusline.mjs'), '--no-color', '-d', cliDir],
+          {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: { ...env, AGY_CTX_CLI_BEACON: concBeacon, TMUX_PANE: pane },
+          },
+        );
+        child.on('exit', (code) => (code === 0 ? resolveProc() : rejectProc(new Error(`exit ${code}`))));
+        child.stdin.end(JSON.stringify({ conversationId: convId, cwd: `/tmp/conc-${idx}` }));
+      });
+    }),
+  );
+  for (let idx = 0; idx < 12; idx += 1) {
+    const pane = `%${idx + 1}`;
+    const expectedId = `dddddddd-1111-2222-3333-${String(idx + 1).padStart(12, '0')}`;
+    const entry = readSessionBeacon(
+      { cwd: `/tmp/conc-${idx}`, nowMs: Date.now() },
+      { env: { ...env, AGY_CTX_CLI_BEACON: concBeacon, TMUX_PANE: pane }, home: root },
+    );
+    assert.equal(entry?.conversationId, expectedId, `missing concurrent entry for ${pane}`);
+    assert.equal(entry?.match, 'terminal');
+  }
+
+  // 4. Safety cap below compaction floor labels countdown "to full" (not "to compact")
+  const floorSnap = makeSnap({
+    currentContext: 100_000,
+    autoCompactLimit: 128_000,
+    modelContextLimit: 128_000,
+    compactionPlan: {
+      target: 220_000,
+      lo: 180_000,
+      hi: 250_000,
+      floor: 160_000,
+      source: 'learned',
+    },
+    growth: {
+      turnsSinceCompact: 5,
+      models: [{ modelName: 'Gemini 4 Hydrogen', contextTokens: 100_000, perTurn: 14_000, sampleTurns: 4 }],
+    },
+  });
+  const comp = evaluateCompaction(floorSnap, 128_000, 'auto', now);
+  assert.equal(comp.countdownKind, 'full');
+  const slOut = renderStatusline(floorSnap, { lines: 'auto', width: 100, color: false, nowMs: now });
+  assert.ok(slOut.includes('to full'), slOut);
+  assert.ok(!slOut.includes('to compact'), slOut);
 });

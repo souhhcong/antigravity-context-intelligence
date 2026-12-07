@@ -618,3 +618,52 @@ test('Codex round 2 regressions: beacon transcript fallback, Overview scrolling,
   assert.equal(spawnedArgs[1], '-c');
   assert.equal(spawnedArgs[2], '/dev/ttys007');
 });
+
+test('Codex round 3 regressions: Cache tab scrolling on short panes and Window < floor turns-to-full label', () => {
+  // 1. Cache tab at 80x16 scrolls down to reveal Forensics and Learned TTL
+  const cacheState = createInitialState({ color: false, tab: 'cache' });
+  const rich = makeRichSnap();
+  cacheState.rawSnapshot = rich;
+  cacheState.snapshot = rich;
+
+  const topCache = renderFrame(cacheState, 80, 16).join('\n');
+  assert.ok(topCache.includes('Cache survival'), topCache);
+  assert.ok(topCache.includes('more'), topCache);
+  assert.ok(!topCache.includes('Forensics'), topCache);
+
+  handleKey(cacheState, 'pagedown');
+  handleKey(cacheState, 'pagedown');
+  const bottomCache = renderFrame(cacheState, 80, 16).join('\n');
+  assert.ok(bottomCache.includes('Forensics'), bottomCache);
+  assert.ok(bottomCache.includes('Learned TTL'), bottomCache);
+  assert.ok(bottomCache.includes('above'), bottomCache);
+
+  handleKey(cacheState, 'pageup');
+  handleKey(cacheState, 'pageup');
+  assert.equal(cacheState.cacheScroll, 0);
+
+  // 2. Overview labels countdown "to full" (not "to compact") when Window < floor
+  const floorState = createInitialState({ color: false, tab: 'overview' });
+  const floorSnap = {
+    ...rich,
+    currentContext: 100_000,
+    autoCompactLimit: 128_000,
+    modelContextLimit: 128_000,
+    compactionPlan: {
+      target: 220_000,
+      lo: 180_000,
+      hi: 250_000,
+      floor: 160_000,
+      source: 'learned',
+    },
+    growth: {
+      turnsSinceCompact: 5,
+      models: [{ modelName: 'Orchestrator', contextTokens: 100_000, perTurn: 14_000, sampleTurns: 4 }],
+    },
+  };
+  floorState.rawSnapshot = floorSnap;
+  floorState.snapshot = floorSnap;
+  const overview = renderFrame(floorState, 100, 24).join('\n');
+  assert.ok(overview.includes('to full'), overview);
+  assert.ok(!overview.includes('to compact'), overview);
+});

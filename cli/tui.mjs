@@ -161,6 +161,7 @@ export function createInitialState(opts = {}, { cliConfig = null, betaConfig = n
     wasteExpanded: false,
     subagentsExpanded: false,
     overviewScroll: 0,
+    cacheScroll: 0,
     selectedTurnIdx: null,
     historyModelFilter: null,
     selectedBinIdx: 0,
@@ -336,6 +337,7 @@ export function pollSnapshot(
     state.historyModelFilter = null;
     state.cacheModelIdx = 0;
     state.overviewScroll = 0;
+    state.cacheScroll = 0;
   }
   state.sessionTitle = sessionTitle;
 
@@ -575,6 +577,27 @@ export function handleKey(
     const models = cacheModelList(state);
     if (key === 'm' && models.length > 1) {
       state.cacheModelIdx = (state.cacheModelIdx + 1) % models.length;
+      state.cacheScroll = 0;
+      res.needsRender = true;
+      return res;
+    }
+    if (key === 'down' || key === 'j') {
+      state.cacheScroll = (state.cacheScroll || 0) + 1;
+      res.needsRender = true;
+      return res;
+    }
+    if (key === 'up' || key === 'k') {
+      state.cacheScroll = Math.max(0, (state.cacheScroll || 0) - 1);
+      res.needsRender = true;
+      return res;
+    }
+    if (key === 'pagedown') {
+      state.cacheScroll = (state.cacheScroll || 0) + 5;
+      res.needsRender = true;
+      return res;
+    }
+    if (key === 'pageup') {
+      state.cacheScroll = Math.max(0, (state.cacheScroll || 0) - 5);
       res.needsRender = true;
       return res;
     }
@@ -686,7 +709,7 @@ function renderOverviewLeft(state, width, nowMs) {
   const burnParts = [];
   const activeGrowth = snap.growth?.models?.[0];
   if (activeGrowth?.perTurn > 0) burnParts.push(`+${fmtTok(activeGrowth.perTurn)}/t`);
-  if (comp.turnsLeft) burnParts.push(`~${comp.turnsLeft.turns}t to ${comp.target ? 'compact' : 'full'}`);
+  if (comp.turnsLeft) burnParts.push(`~${comp.turnsLeft.turns}t to ${comp.countdownKind === 'compact' ? 'compact' : 'full'}`);
   if (comp.label) {
     const cCol = comp.status === 'compact_ready' ? ANSI.red : comp.urgent ? ANSI.yellow : ANSI.dim;
     burnParts.push(paint(comp.label, cCol, c));
@@ -726,7 +749,7 @@ function renderOverviewLeft(state, width, nowMs) {
   const barW = width >= 44 ? 10 : 6;
   for (const cat of sorted) {
     const share = ctx > 0 ? cat.tokens / ctx : 0;
-    const filled = Math.max(share > 0 ? 1 : 0, Math.round(share * barW));
+    const filled = Math.min(barW, Math.max(share > 0 ? 1 : 0, Math.round(share * barW)));
     const miniBar = paint('█'.repeat(filled), ANSI.fg256(cat.color256), c) + paint('░'.repeat(barW - filled), ANSI.gray, c);
     const left = `${paint('●', ANSI.fg256(cat.color256), c)} ${padVisible(cat.label, 13)} ${miniBar}`;
     const right = `${fmtTok(cat.tokens)} ${fmtPct(share)}`;
@@ -815,6 +838,25 @@ function renderOverviewRight(state, width, nowMs) {
   return lines;
 }
 
+function sliceScrollableRows(rows, scrollKey, state, width, height) {
+  if (rows.length <= height) {
+    state[scrollKey] = 0;
+    return rows;
+  }
+  const viewH = height >= 2 ? height - 1 : height;
+  const maxScroll = Math.max(0, rows.length - viewH);
+  const scroll = Math.max(0, Math.min(state[scrollKey] || 0, maxScroll));
+  state[scrollKey] = scroll;
+  const slice = rows.slice(scroll, scroll + viewH);
+  if (height >= 2) {
+    const above = scroll > 0 ? `↑ ${scroll} above` : '';
+    const below = scroll < maxScroll ? `↓ ${maxScroll - scroll} more` : '';
+    const hint = [above, below, 'j/k or ↑↓ scroll'].filter(Boolean).join(' · ');
+    slice.push(paint(truncateVisible(hint, width), ANSI.dim, state.color));
+  }
+  return slice;
+}
+
 function renderOverviewTab(state, width, height, nowMs) {
   let allRows;
   if (width >= 96) {
@@ -835,24 +877,7 @@ function renderOverviewTab(state, width, height, nowMs) {
     const right = renderOverviewRight(state, width, nowMs);
     allRows = [...left, '', ...right];
   }
-
-  if (allRows.length <= height) {
-    state.overviewScroll = 0;
-    return allRows;
-  }
-
-  const viewH = height >= 2 ? height - 1 : height;
-  const maxScroll = Math.max(0, allRows.length - viewH);
-  const scroll = Math.max(0, Math.min(state.overviewScroll || 0, maxScroll));
-  state.overviewScroll = scroll;
-  const slice = allRows.slice(scroll, scroll + viewH);
-  if (height >= 2) {
-    const above = scroll > 0 ? `↑ ${scroll} above` : '';
-    const below = scroll < maxScroll ? `↓ ${maxScroll - scroll} more` : '';
-    const hint = [above, below, 'j/k or ↑↓ scroll'].filter(Boolean).join(' · ');
-    slice.push(paint(truncateVisible(hint, width), ANSI.dim, state.color));
-  }
-  return slice;
+  return sliceScrollableRows(allRows, 'overviewScroll', state, width, height);
 }
 
 function renderHistoryTab(state, width, height) {
@@ -971,7 +996,7 @@ function renderHistoryTab(state, width, height) {
     lines.push(truncateVisible(`${badge} ${tok}  ${sanitizeTerminalText(h.label)}`, width));
   }
 
-  return lines.slice(0, height);
+  return sliceScrollableRows(lines, 'cacheScroll', state, width, height);
 }
 
 function renderCacheTab(state, width, height) {
@@ -1051,7 +1076,7 @@ function renderCacheTab(state, width, height) {
     lines.push(kvRow('Top bust causes', causes.map(([k, v]) => `${k} (${v})`).join(', '), width, c));
   }
 
-  return lines.slice(0, height);
+  return sliceScrollableRows(lines, 'cacheScroll', state, width, height);
 }
 
 function renderSettingsTab(state, width, height) {
@@ -1177,7 +1202,7 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
   } else if (state.overlay === 'help') {
     const helpItems = [
       '1-4 / Tab       Switch tabs (Overview, History, Cache, Settings)',
-      'Up/Down/j/k     Scroll Overview / navigate Settings & Sessions',
+      'Up/Down/j/k     Scroll Overview & Cache / navigate Settings & Sessions',
       'Left/Right/h/l  Scrub turns (History) or bins (Cache) / cycle settings',
       'Home / End      Jump to first / last turn, bin, or Overview edge',
       'w / u           Expand waste / subagents on Overview',
@@ -1218,7 +1243,7 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
       : state.tab === 'history'
         ? '←→ scrub · m model'
         : state.tab === 'cache'
-          ? '←→ bin · m model'
+          ? '←→ bin · ↑↓ scroll · m model'
           : '↑↓ select · Space toggle';
   const cleanFlash = sanitizeTerminalText(state.statusFlash || '');
   const flash = cleanFlash ? `${paint(cleanFlash, ANSI.green, c)} · ` : '';
