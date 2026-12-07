@@ -2395,7 +2395,7 @@
     const svg = $('curve-chart');
     if (!svg) return;
     const ctx = resolveCurveContext(snap);
-    const { survival, ttlProfile, manualMs, effectiveTtlMs, effectiveK } = ctx;
+    const { survival, ttlProfile, manualMs } = ctx;
 
     const callsEl = $('curve-stat-calls');
     if (callsEl) {

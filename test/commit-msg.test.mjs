@@ -218,7 +218,7 @@ test('.githooks/commit-msg enforces commits in a real git repo and --range/--com
   assert.equal(badSingle.failures.length, 1);
 });
 
-test('.githooks/commit-msg uses LF line endings and is executable on POSIX', (t) => {
+test('.githooks/commit-msg uses LF line endings and is executable on POSIX', () => {
   const raw = readFileSync(join(HOOKS_DIR, 'commit-msg'), 'utf8');
   assert.doesNotMatch(raw, /\r/, '.githooks/commit-msg must use LF line endings');
   if (process.platform === 'win32') {

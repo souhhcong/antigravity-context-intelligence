@@ -92,7 +92,9 @@ const APP_ALIASES = {
   ide: 'antigravity-ide',
 };
 
+// eslint-disable-next-line no-control-regex -- matches terminal escape sequences on purpose
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+// eslint-disable-next-line no-control-regex -- strips control characters on purpose
 const CTRL_RE = /[\x00-\x1f\x7f-\x9f]/g;
 
 export function sanitizeTerminalText(str) {

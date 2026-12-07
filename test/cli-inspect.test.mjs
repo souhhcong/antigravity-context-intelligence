@@ -257,7 +257,9 @@ test('the active transcript stays found when its brain folder is readable but no
   t.after(() => {
     try {
       chmodSync(join(root, 'active', 'brain'), 0o755);
-    } catch {}
+    } catch {
+      // Already gone.
+    }
     rmSync(root, { recursive: true, force: true });
   });
   const convId = 'abababab-1111-2222-3333-444444444444';
