@@ -101,6 +101,7 @@ jobs:
         shell: wsl-bash {0}
         run: |
           set -euo pipefail
+          export PATH="/opt/node/bin:$PATH"
           cd "$(wslpath '${{ github.workspace }}')"
           echo "WSL_DISTRO_NAME=${WSL_DISTRO_NAME:-unset}; $(cat /proc/version)"
           AGY_WSL_E2E_ID='${{ env.SESSION_ID }}' /opt/node/bin/node --test --test-reporter=spec

@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
 import {
   extractSubject,
@@ -166,11 +166,15 @@ test('.githooks/commit-msg enforces commits in a real git repo and --range/--com
   const dir = mkdtempSync(join(tmpdir(), 'commit-msg-git-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
+  const env = {
+    ...process.env,
+    PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH || ''}`,
+  };
   const git = (args) =>
     spawnSync(
       'git',
       ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args],
-      { cwd: dir, encoding: 'utf8' },
+      { cwd: dir, encoding: 'utf8', env },
     );
 
   assert.equal(git(['init', '-b', 'main']).status, 0);
@@ -214,9 +218,10 @@ test('.githooks/commit-msg enforces commits in a real git repo and --range/--com
   assert.equal(badSingle.failures.length, 1);
 });
 
-test('.githooks/commit-msg is executable on POSIX', (t) => {
+test('.githooks/commit-msg uses LF line endings and is executable on POSIX', (t) => {
+  const raw = readFileSync(join(HOOKS_DIR, 'commit-msg'), 'utf8');
+  assert.doesNotMatch(raw, /\r/, '.githooks/commit-msg must use LF line endings');
   if (process.platform === 'win32') {
-    t.skip('POSIX execute bits do not apply on Windows');
     return;
   }
   const mode = statSync(join(HOOKS_DIR, 'commit-msg')).mode;
