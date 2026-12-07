@@ -75,7 +75,7 @@ test('installKind checks the path agy installs to: managed copy, symlinked check
   assert.equal(installKind({ root: checkout, home }), 'unmanaged');
   assert.equal(installKind({ root: plugin, home: join(home, 'nowhere') }), 'unmanaged');
 
-  // A checkout still linked under the pre-2.0 id is a dev setup too, not "unmanaged".
+  // A checkout still linked under the old id is a dev setup too, not "unmanaged".
   const oldLinkHome = pluginHome(t);
   rmSync(oldLinkHome.plugin, { recursive: true });
   const oldCheckout = join(oldLinkHome.home, 'checkout');

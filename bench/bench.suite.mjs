@@ -1265,7 +1265,7 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
     withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-intelligence-bench', enabled: true, path: '/home/u/.gemini/config/plugins/context-intelligence-bench' }]) }, () => {
       assert.throws(() => runBenchmark(runArgs()), /installed and enabled in your profile .*agy plugin disable context-intelligence-bench/);
     });
-    // A copy still installed under the pre-2.0 id loads just the same.
+    // A copy still installed under the old id loads just the same.
     withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-monitor', enabled: true, path: '/home/u/.gemini/config/plugins/context-monitor' }]) }, () => {
       assert.throws(() => runBenchmark(runArgs()), /installed and enabled in your profile .*agy plugin disable context-monitor/);
     });

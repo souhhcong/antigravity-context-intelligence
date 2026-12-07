@@ -445,7 +445,7 @@ function eventFlags(event) {
 /** What to print when the hook has nothing to say for this event. */
 const TUI_TABS = new Set(['overview', 'history', 'cache', 'settings']);
 
-/** Parse `/context-intelligence:tui`, the pre-2.0 `/context-monitor:tui`, or `/tui` (with optional `--split` / `--tab <name>`). */
+/** Parse `/context-intelligence:tui`, the old `/context-monitor:tui`, or `/tui` (with optional `--split` / `--tab <name>`). */
 export function parseTuiSlashCommand(lastUserInput) {
   const raw = String(lastUserInput || '').trim();
   const envelopeMatch =
@@ -605,7 +605,7 @@ export async function main(argv = process.argv.slice(2), { env = process.env } =
       // Probe only.
     }
   }
-  // Moves a copy installed under the pre-2.0 id, in the background (no-op once done).
+  // Moves a copy installed under the old id, in the background (no-op once done).
   startMigration({ env });
   let out;
   try {

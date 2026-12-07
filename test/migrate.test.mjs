@@ -1,4 +1,4 @@
-// Moving an install made under the pre-2.0 id (context-monitor) to the
+// Moving an install made under the old id (context-monitor) to the
 // current one: which old copies it may touch, the settings rewrite, the
 // plugin_data copy, and the agy disable -> uninstall sequence.
 import test from 'node:test';

@@ -95,5 +95,5 @@ app.api('/api/update', (data) => runUpdate({ requested: typeof data?.expected ==
 
 app.run();
 
-// Moves a copy installed under the pre-2.0 id, in the background (no-op once done).
+// Moves a copy installed under the old id, in the background (no-op once done).
 startMigration();

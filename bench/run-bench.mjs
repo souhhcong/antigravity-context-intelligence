@@ -1962,7 +1962,7 @@ export function assertPluginNotInstalled(opts) {
   } catch {
     throw new Error(`Could not read installed plugins with \`${opts.agyBin} plugin list --json\`: ${(res.stderr || res.stdout || '').trim()}`);
   }
-  // A copy still installed under the pre-2.0 id loads just the same.
+  // A copy still installed under the old id loads just the same.
   const names = new Set([opts.pluginName, resolvedStageName(opts), 'context-monitor']);
   const hit = (Array.isArray(list) ? list : []).find((p) => names.has(p?.name) && p?.enabled !== false);
   if (hit) {
