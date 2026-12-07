@@ -20,7 +20,9 @@ import {
   NUDGE_PREFIX,
   QUOTA_PRESSURE_REMAINING,
   RUNAWAY_OUTPUT_TOKENS,
+  parseTuiSlashCommand,
 } from '../hooks/context-hooks.mjs';
+import { PLUGIN_NAME, REPO_URL } from '../sidecars/context_monitor/updates.mjs';
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(repo, p), 'utf8');
@@ -105,6 +107,30 @@ test('release versions agree across manifests', () => {
     'sidecars/context_monitor/package.json': json('sidecars/context_monitor/package.json').version,
   };
   assert.equal(new Set(Object.values(versions)).size, 1, `versions drifted: ${JSON.stringify(versions)}`);
+});
+
+test('install paths and slash commands in docs use the plugin id agy installs under', () => {
+  // agy installs to plugins/<plugin.json name> and namespaces skills as /<name>:<skill>,
+  // whatever the repository is called, so docs and the updater must agree with it.
+  const id = json('plugin.json').name;
+  assert.equal(PLUGIN_NAME, id, 'updates.mjs PLUGIN_NAME drifted from plugin.json name');
+  assert.equal(json('plugin.json').repository, REPO_URL);
+  assert.ok(readme.includes(`agy plugin install ${REPO_URL}`), 'README install URL drifted from REPO_URL');
+  let paths = 0;
+  let commands = 0;
+  for (const file of DOCS) {
+    const text = read(file);
+    for (const [, dir] of text.matchAll(/~\/\.gemini\/config\/plugins\/([\w.-]+)\//g)) {
+      paths++;
+      assert.equal(dir, id, `${file} names install folder ${dir}`);
+    }
+    for (const [, ns] of text.matchAll(/(?<![\w/])\/([\w.-]+):tui\b/g)) {
+      commands++;
+      assert.equal(ns, id, `${file} names slash command /${ns}:tui`);
+    }
+  }
+  assert.ok(paths > 0 && commands > 0, 'found no install paths or /<id>:tui commands; did the extraction break?');
+  assert.equal(parseTuiSlashCommand(`/${id}:tui`).matched, true, 'PreInvocation hook does not intercept /<id>:tui');
 });
 
 test('"zero npm dependencies": no manifest declares any, and code imports only node: builtins or host APIs', () => {
