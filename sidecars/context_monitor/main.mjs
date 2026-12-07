@@ -1,11 +1,50 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
-import * as parserMod from './parser.mjs';
+import * as initialParserMod from './parser.mjs';
 import { checkForUpdate, runUpdate } from './updates.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const PARSER_PATH = join(__dirname, 'parser.mjs');
+const PARSER_URL = pathToFileURL(PARSER_PATH).href;
+
+let parserMod = initialParserMod;
+let parserMtimeMs = 0;
+try {
+  parserMtimeMs = statSync(PARSER_PATH).mtimeMs;
+} catch {
+  // Keep initial static import if stat fails.
+}
+let reloadPromise = null;
+
+function maybeReloadParser() {
+  let mtimeMs = parserMtimeMs;
+  try {
+    mtimeMs = statSync(PARSER_PATH).mtimeMs;
+  } catch {
+    return null;
+  }
+  if (mtimeMs === parserMtimeMs) return null;
+  if (!reloadPromise) {
+    reloadPromise = import(`${PARSER_URL}?t=${mtimeMs}`)
+      .then((mod) => {
+        parserMod = mod;
+        parserMtimeMs = mtimeMs;
+        return parserMod;
+      })
+      .catch(() => parserMod)
+      .finally(() => {
+        reloadPromise = null;
+      });
+  }
+  return reloadPromise;
+}
+
+function withParser(fn) {
+  const pending = maybeReloadParser();
+  return pending ? pending.then(fn) : fn(parserMod);
+}
 
 const STATIC = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
@@ -30,23 +69,24 @@ for (const [route, [file, contentType]] of Object.entries(STATIC)) {
 
 app.api(
   '/api/context',
-  (data) => {
-    const conv = data?.conversationId || app.config?.conversationId || '';
-    if (!conv || !parserMod.ID_RE.test(conv)) {
-      return { conversationId: null, hasData: false, etag: 'none' };
-    }
-    const etag = typeof data?.etag === 'string' ? data.etag : '';
-    parserMod.refreshAccountUsage?.({ force: etag === '' });
-    return parserMod.readContextSnapshot(conv, {
-      etag,
-    });
-  },
+  (data) =>
+    withParser((parser) => {
+      const conv = data?.conversationId || app.config?.conversationId || '';
+      if (!conv || !parser.ID_RE.test(conv)) {
+        return { conversationId: null, hasData: false, etag: 'none' };
+      }
+      const etag = typeof data?.etag === 'string' ? data.etag : '';
+      parser.refreshAccountUsage?.({ force: etag === '' });
+      return parser.readContextSnapshot(conv, {
+        etag,
+      });
+    }),
   'GET',
 );
 
 // Opt-in Beta features: the same file the plugin's hooks and the VS Code extension read.
-app.api('/api/beta-config', () => parserMod.loadBetaConfig(), 'GET');
-app.api('/api/beta-config', (data) => parserMod.saveBetaConfig(data), 'POST');
+app.api('/api/beta-config', () => withParser((parser) => parser.loadBetaConfig()), 'GET');
+app.api('/api/beta-config', (data) => withParser((parser) => parser.saveBetaConfig(data)), 'POST');
 
 // Update check (on by default; the pane stops calling it once "Check for updates" is off).
 app.api('/api/update-status', (data) => checkForUpdate({ force: data?.force === '1' || data?.force === true, local: data?.local === '1' || data?.local === true }), 'GET');

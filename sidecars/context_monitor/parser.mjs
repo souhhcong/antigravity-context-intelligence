@@ -4211,7 +4211,7 @@ export function readDirectTranscriptSnapshot(
       })
     : snap.cost;
   const inferredDir = appDataDirFromTranscriptPath(resolved);
-  const subDirs = inferredDir && !appDataDirs.includes(inferredDir) ? [inferredDir, ...appDataDirs] : appDataDirs;
+  const subDirs = inferredDir ? [inferredDir, ...appDataDirs.filter((d) => d !== inferredDir)] : appDataDirs;
   const subagents = summarizeSubagents(snap.subagentLinks || findSubagentLinks(steps), {
     appDataDirs: subDirs,
     pricing: prices,

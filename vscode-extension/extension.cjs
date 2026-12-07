@@ -10,15 +10,15 @@ const { pathToFileURL } = require('node:url');
 const DEFAULT_POLL_MS = 1500;
 
 function resolveParserPath(extPath = __dirname) {
-  const bundled = path.join(extPath, 'shared', 'parser.mjs');
-  if (fs.existsSync(bundled)) return bundled;
-  return path.join(extPath, '..', 'sidecars', 'context_monitor', 'parser.mjs');
+  const canonical = path.join(extPath, '..', 'sidecars', 'context_monitor', 'parser.mjs');
+  if (fs.existsSync(canonical)) return canonical;
+  return path.join(extPath, 'shared', 'parser.mjs');
 }
 
 function resolveMediaDir(extPath = __dirname) {
-  const bundled = path.join(extPath, 'media');
-  if (fs.existsSync(path.join(bundled, 'index.html'))) return bundled;
-  return path.join(extPath, '..', 'sidecars', 'context_monitor');
+  const canonical = path.join(extPath, '..', 'sidecars', 'context_monitor');
+  if (fs.existsSync(path.join(canonical, 'index.html'))) return canonical;
+  return path.join(extPath, 'media');
 }
 
 let loadedParser = null;

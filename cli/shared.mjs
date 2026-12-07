@@ -724,6 +724,7 @@ export function writeSessionBeacon(
 
   // Write per-pane and per-cwd entries as independent atomic files so
   // concurrent statusline refreshes never lose each other's updates.
+  let entriesWriteFailed = false;
   try {
     if (termKey) {
       atomicWriteJson(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`), entry);
@@ -734,11 +735,20 @@ export function writeSessionBeacon(
       pruneBeaconEntries(entriesDir, 'c-', MAX_BEACON_CWDS);
     }
   } catch {
-    // Never fail statusline if beacon path is read-only.
+    entriesWriteFailed = true;
   }
 
   try {
-    atomicWriteJson(file, { latest: entry });
+    if (entriesWriteFailed) {
+      const existing = readJsonFile(file) || {};
+      const byTerminal = existing.byTerminal && typeof existing.byTerminal === 'object' ? { ...existing.byTerminal } : {};
+      const byCwd = existing.byCwd && typeof existing.byCwd === 'object' ? { ...existing.byCwd } : {};
+      if (termKey) byTerminal[termKey] = entry;
+      if (normCwd) byCwd[normCwd] = entry;
+      atomicWriteJson(file, { latest: entry, byTerminal, byCwd });
+    } else {
+      atomicWriteJson(file, { latest: entry });
+    }
   } catch {
     // Never fail statusline if beacon path is read-only.
   }
@@ -761,7 +771,10 @@ export function readSessionBeacon(
 
   const termKey = terminalKey !== undefined ? String(terminalKey || '') : detectTerminalKey(env);
   if (termKey) {
-    const exactTerm = readJsonFile(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`));
+    const exactTerm = pickFresher(
+      readJsonFile(join(entriesDir, `t-${hashBeaconKey(termKey)}.json`)),
+      parsed?.byTerminal?.[termKey] || null,
+    );
     if (exactTerm && nowMs - (exactTerm.updatedAtMs || 0) <= maxCwdAgeMs) {
       return { ...exactTerm, match: 'terminal' };
     }
@@ -769,7 +782,10 @@ export function readSessionBeacon(
 
   const normCwd = normalizeCwdKey(cwd);
   if (normCwd) {
-    const exact = readJsonFile(join(entriesDir, `c-${hashBeaconKey(normCwd)}.json`));
+    const exact = pickFresher(
+      readJsonFile(join(entriesDir, `c-${hashBeaconKey(normCwd)}.json`)),
+      parsed?.byCwd?.[normCwd] || null,
+    );
     if (exact && nowMs - (exact.updatedAtMs || 0) <= maxCwdAgeMs) {
       return { ...exact, match: 'cwd' };
     }
@@ -783,6 +799,11 @@ export function readSessionBeacon(
       }
     } catch {
       // Directory may not exist yet.
+    }
+    if (parsed?.byCwd && typeof parsed.byCwd === 'object') {
+      for (const [k, v] of Object.entries(parsed.byCwd)) {
+        if (v) cwdCandidates.push([k, v]);
+      }
     }
 
     let bestAncestor = null;
