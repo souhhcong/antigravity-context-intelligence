@@ -136,6 +136,24 @@ test('migrateSettings rewrites the statusline once, keeps a backup and every oth
   assert.equal(readFileSync(file, 'utf8'), jsonc);
 });
 
+test('migrateSettings never writes over a save agy made after it read the file', (t) => {
+  const { home } = setup(t);
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+  writeFileSync(file, JSON.stringify({ statusLine: { command: USER_STATUSLINE } }));
+  // agy saves the file between the read and the write.
+  let reads = 0;
+  const readFile = (path, enc) => {
+    if (path === file && ++reads === 2) writeFileSync(file, JSON.stringify({ statusLine: { command: USER_STATUSLINE }, theme: 'dark' }));
+    return readFileSync(path, enc);
+  };
+  const res = migrateSettings({ home, readFile });
+  assert.deepEqual(res.rewritten, []);
+  assert.deepEqual(res.stillReferenced, [file]);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).theme, 'dark', "agy's save survives");
+});
+
 test('copyPluginData copies each app\'s old plugin_data without overwriting', (t) => {
   const { home } = setup(t);
   for (const app of ['antigravity', 'antigravity-cli']) {
@@ -223,7 +241,10 @@ test('startMigration spawns a detached run only when one is needed', (t) => {
   assert.match(spawned[0].args[0], /migrate\.mjs$/);
   assert.equal(spawned[0].args[1], '--run');
   assert.equal(spawned[0].opts.detached, true);
+  assert.equal(startMigration({ ...s, env: {}, spawnImpl }), false, 'the attempt is claimed before the run records anything');
+  assert.equal(JSON.parse(readFileSync(statePath({ home: s.home }), 'utf8')).status, 'started');
   assert.equal(startMigration({ ...setup(t, { legacy: 'linked' }), env: {}, spawnImpl }), false);
-  assert.equal(startMigration({ ...s, env: { AGY_CTX_NO_MIGRATE: '1' }, spawnImpl }), false);
+  const fresh = setup(t);
+  assert.equal(startMigration({ ...fresh, env: { AGY_CTX_NO_MIGRATE: '1' }, spawnImpl }), false);
   assert.equal(spawned.length, 1);
 });

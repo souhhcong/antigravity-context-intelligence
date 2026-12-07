@@ -140,13 +140,13 @@ function rewriteStrings(value) {
  * old install if its text does). The first rewrite keeps a .bak copy.
  * Returns { rewritten: [paths], stillReferenced: [paths] }.
  */
-export function migrateSettings({ home = homedir() } = {}) {
+export function migrateSettings({ home = homedir(), readFile = readFileSync } = {}) {
   const rewritten = [];
   const stillReferenced = [];
   for (const path of settingsPaths({ home })) {
     let text;
     try {
-      text = readFileSync(path, 'utf-8');
+      text = readFile(path, 'utf-8');
     } catch {
       continue;
     }
@@ -163,6 +163,8 @@ export function migrateSettings({ home = homedir() } = {}) {
     try {
       const backup = `${path}.${LEGACY_PLUGIN_NAME}.bak`;
       if (!existsSync(backup)) writeFileSync(backup, text);
+      // agy may have saved the file since it was read: never write over that.
+      if (readFile(path, 'utf-8') !== text) throw new Error('settings changed while migrating');
       writeAtomic(path, out);
       rewritten.push(path);
     } catch {
@@ -293,6 +295,11 @@ export async function runMigration({
 export function startMigration({ root = DEFAULT_ROOT, home = homedir(), env = process.env, nowMs = Date.now(), spawnImpl = spawn } = {}) {
   try {
     if (!needsMigration({ root, home, nowMs, env })) return false;
+    // Claim the attempt before spawning, so the prompts and sidecar starts of
+    // the next few seconds (before the run records its result) don't each
+    // start another one.
+    const prev = readJson(statePath({ home })) || {};
+    writeAtomic(statePath({ home }), `${JSON.stringify({ ...prev, status: prev.status || 'started', lastAttemptMs: nowMs }, null, 2)}\n`);
     const child = spawnImpl(process.execPath, [fileURLToPath(import.meta.url), '--run'], {
       detached: true,
       stdio: 'ignore',
