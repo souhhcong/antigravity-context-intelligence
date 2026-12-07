@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { extname } from 'node:path';
-import { buildVsix, readZip } from './helpers/zip.mjs';
+import { extname, join } from 'node:path';
+import { buildVsix, readZip, repoDir } from './helpers/zip.mjs';
 
 // Builds the real .vsix and checks the things Open VSX and the VS Code
 // Marketplace have rejected before: zip extra fields, hidden files, and
@@ -56,4 +56,17 @@ test('packaged .vsix meets Open VSX and VS Code Marketplace requirements', () =>
   // Identity matches package.json.
   assert.match(xml, new RegExp(`Id="${pkg.name}" Version="${pkg.version.replace(/\./g, '\\.')}" Publisher="${pkg.publisher}"`));
   assert.ok(byName.has(`extension/${pkg.main.replace(/^\.\//, '')}`), 'main entry point missing');
+
+  // Synced sidecar/asset copies inside the .vsix match their source files byte-for-byte.
+  for (const [src, entryName] of [
+    ['sidecars/context_monitor/parser.mjs', 'extension/shared/parser.mjs'],
+    ['sidecars/context_monitor/index.html', 'extension/media/index.html'],
+    ['sidecars/context_monitor/styles.css', 'extension/media/styles.css'],
+    ['sidecars/context_monitor/app.js', 'extension/media/app.js'],
+    ['assets/logo.svg', 'extension/media/logo.svg'],
+  ]) {
+    const entry = byName.get(entryName);
+    assert.ok(entry, `${entryName} missing from .vsix`);
+    assert.ok(entry.data().equals(readFileSync(join(repoDir, src))), `${entryName} in .vsix drifted from ${src}`);
+  }
 });

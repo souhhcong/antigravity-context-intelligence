@@ -9,7 +9,7 @@ import { repoDir } from './helpers/zip.mjs';
 
 const read = (p) => readFileSync(join(repoDir, p), 'utf8');
 
-// Same pairs vscode-extension/scripts/sync-shared.mjs copies (CI also checks this).
+// Same pairs vscode-extension/scripts/sync-shared.mjs generates at package time.
 const SYNCED = [
   ['sidecars/context_monitor/parser.mjs', 'vscode-extension/shared/parser.mjs'],
   ['sidecars/context_monitor/index.html', 'vscode-extension/media/index.html'],
@@ -18,13 +18,18 @@ const SYNCED = [
   ['assets/logo.svg', 'vscode-extension/media/logo.svg'],
 ];
 
-test('vscode-extension copies match the sidecar sources (run vscode-extension/scripts/sync-shared.mjs)', () => {
+test('vscode-extension synced copies are generated at build time, not tracked in git', (t) => {
   const script = read('vscode-extension/scripts/sync-shared.mjs');
-  for (const [src, dst] of SYNCED) {
+  for (const [src] of SYNCED) {
     const name = src.split('/').pop();
     assert.ok(script.includes(name), `sync-shared.mjs no longer copies ${name}; update this list`);
-    assert.equal(read(dst), read(src), `${dst} is out of sync with ${src}`);
   }
+  const probe = spawnSync('git', ['ls-files', '--', ...SYNCED.map(([, dst]) => dst)], { cwd: repoDir, encoding: 'utf8' });
+  if (probe.error || probe.status !== 0) {
+    t.skip('git unavailable');
+    return;
+  }
+  assert.equal(probe.stdout.trim(), '', `generated extension copies should not be tracked in git:\n${probe.stdout}`);
 });
 
 test('numeric lists keep a space after each comma', () => {

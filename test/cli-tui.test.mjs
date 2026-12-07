@@ -120,7 +120,7 @@ function makeRichSnap() {
     },
     turns: [
       { turn: 1, modelName: 'Orchestrator', contextTokens: 40_000, cacheReadTokens: 0, newInputTokens: 40_000, outputTokens: 500, cacheRate: 0, deltaTokens: 40_000, cacheEvent: null, compacted: false },
-      { turn: 2, modelName: 'Gemini 4 Hydrogen', contextTokens: 120_000, cacheReadTokens: 90_000, newInputTokens: 30_000, outputTokens: 800, cacheRate: 0.75, deltaTokens: 80_000, cacheEvent: 'prefix_mutated', bustCause: 'SKILL.md loaded', missedCacheTokens: 30_000, compacted: false },
+      { turn: 2, modelName: 'Gemini 4 Hydrogen', contextTokens: 120_000, cacheReadTokens: 90_000, newInputTokens: 30_000, outputTokens: 800, cacheRate: 0.75, deltaTokens: 80_000, cacheEvent: 'prefix_mutated', cacheBreak: { label: 'SKILL.md loaded' }, missedCacheTokens: 30_000, compacted: false },
       { turn: 3, modelName: 'Gemini 4 Hydrogen', contextTokens: 200_000, cacheReadTokens: 170_000, newInputTokens: 30_000, outputTokens: 600, cacheRate: 0.85, deltaTokens: 80_000, cacheEvent: null, compacted: true, compactionRoi: { before: 412_000, after: 18_000, dropPct: 96, rereadCount: 3, rereadTokens: 19_000 } },
       { turn: 4, modelName: 'Orchestrator', contextTokens: 260_000, cacheReadTokens: 210_000, newInputTokens: 50_000, outputTokens: 900, cacheRate: 0.81, deltaTokens: 60_000, cacheEvent: null, compacted: false },
     ],
@@ -415,7 +415,7 @@ test('Codex review regressions: CJK cell width, control-char sanitization, scrol
   const state = createInitialState({ color: false });
   const rich = makeRichSnap();
   rich.turns[1].cacheEvent = 'model_switch';
-  delete rich.turns[1].bustCause;
+  delete rich.turns[1].cacheBreak;
   rich.turns[1].deltaTokens = -28_000;
   rich.turns[2].compaction = { beforeTokens: 412_000, afterTokens: 18_000, reReadFiles: 3, reReadTokens: 19_000 };
   delete rich.turns[2].compactionRoi;

@@ -25,7 +25,6 @@ function turn(n, ctx, extra = {}) {
     outputTokens: 400,
     deltaTokens: 0,
     cacheRate: 0.8,
-    toolCount: 0,
     compacted: false,
     cacheEvent: null,
     gapMs: null,

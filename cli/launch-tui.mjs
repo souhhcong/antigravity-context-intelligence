@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ID_RE } from '../sidecars/context_monitor/parser.mjs';
+import { forEachCliFlag, isDirectEntrypoint } from './shared.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_TUI_PATH = join(__dirname, 'tui.mjs');
@@ -236,37 +236,18 @@ export function launchTui({
 
 function parseArgs(argv = []) {
   const opts = { conversationId: '', appDataDir: '', tab: '', split: false, help: false };
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    const eq = arg.indexOf('=');
-    const flag = eq > 0 && arg.startsWith('--') ? arg.slice(0, eq) : arg;
-    const inlineVal = eq > 0 && arg.startsWith('--') ? arg.slice(eq + 1) : null;
-    const takeValue = () => {
-      if (inlineVal !== null) return inlineVal;
-      if (i + 1 >= argv.length) throw new Error(`Missing value for ${flag}`);
-      i += 1;
-      return argv[i];
-    };
+  forEachCliFlag(argv, (flag, takeValue, arg) => {
     if (flag === '-h' || flag === '--help') opts.help = true;
     else if (flag === '--split') opts.split = true;
     else if (flag === '-c' || flag === '--conversation') opts.conversationId = takeValue().trim();
     else if (flag === '-d' || flag === '--app-data-dir') opts.appDataDir = takeValue().trim();
     else if (flag === '--tab') opts.tab = takeValue().trim().toLowerCase();
     else throw new Error(`Unknown argument: ${arg}`);
-  }
+  });
   return opts;
 }
 
-function isDirectRun() {
-  if (!process.argv[1]) return false;
-  try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
-  } catch {
-    return false;
-  }
-}
-
-if (isDirectRun()) {
+if (isDirectEntrypoint(import.meta.url)) {
   let opts;
   try {
     opts = parseArgs(process.argv.slice(2));

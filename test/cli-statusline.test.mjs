@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -631,7 +631,7 @@ test('Codex round 4 regressions: agy incoming quota payload alerts and bounded b
   const expiredOut = renderStatusline(expiredSnap, { lines: 'auto', width: 100, color: false, nowMs: now });
   assert.ok(!expiredOut.includes('Quota 5h 10%'), expiredOut);
 
-  // 2. Main beacon.json index stays bounded to MAX_BEACON_CWDS (16) after 25 distinct panes/cwds
+  // 2. Per-entry beacon directory stays bounded to MAX_BEACON_CWDS (16) after 25 distinct panes/cwds
   const boundedBeacon = join(root, 'bounded-beacon.json');
   for (let i = 0; i < 25; i += 1) {
     writeSessionBeacon(
@@ -640,6 +640,10 @@ test('Codex round 4 regressions: agy incoming quota payload alerts and bounded b
     );
   }
   const indexJson = JSON.parse(readFileSync(boundedBeacon, 'utf8'));
-  assert.ok(Object.keys(indexJson.byTerminal).length <= 16);
-  assert.ok(Object.keys(indexJson.byCwd).length <= 16);
+  assert.equal(indexJson.latest.conversationId, CONV_A);
+  assert.equal(indexJson.byTerminal, undefined);
+  assert.equal(indexJson.byCwd, undefined);
+  const entries = readdirSync(`${boundedBeacon}.d`);
+  assert.ok(entries.filter((n) => n.startsWith('t-')).length <= 16);
+  assert.ok(entries.filter((n) => n.startsWith('c-')).length <= 16);
 });

@@ -337,22 +337,6 @@ test('status bar follows the panel\'s window limit and compact alert', () => {
   assert.match(view(snap({ growth: multi }), {}, { uiSettings: { 'agy-ctx-compact-at': '400000' } }).tooltip, /~160 turns to compact at \+1\.0K\/turn \(Orchestrator\)/);
 });
 
-test('the extension\'s turnsToTarget matches the parser\'s estimateTurnsToTarget', async () => {
-  const { estimateTurnsToTarget } = await import('../sidecars/context_monitor/parser.mjs');
-  const m = (contextTokens, perTurn, sampleTurns = 4, modelName = 'A') => ({ modelName, contextTokens, perTurn, sampleTurns });
-  for (const [g, target] of [
-    [{ turnsSinceCompact: 5, models: [m(100_000, 10_000)] }, 150_000],
-    [{ turnsSinceCompact: 5, models: [m(100_000, 10_000), m(50_000, 30_000, 3, 'B')] }, 150_000],
-    [{ turnsSinceCompact: 2, models: [m(100_000, 10_000)] }, 150_000],
-    [{ turnsSinceCompact: 5, models: [m(160_000, 10_000)] }, 150_000],
-    [{ turnsSinceCompact: 5, models: [m(100_000, 100)] }, 150_000],
-  ]) {
-    const want = estimateTurnsToTarget(g, target);
-    const got = ext.turnsToTarget(g, target);
-    assert.deepEqual(got && { turns: got.turns, perTurn: got.perTurn, modelName: got.modelName, multiModel: got.multiModel }, want && { turns: want.turns, perTurn: want.perTurn, modelName: want.modelName, multiModel: want.multiModel });
-  }
-});
-
 test('the webview bridge mirrors only the limit, compact alert and TTL override to the extension', () => {
   const src = ext.buildBridgeScript();
   assert.match(src, /const MIRRORED = \["agy-ctx-limit","agy-ctx-compact-at","agy-ctx-ttl"\];/);
@@ -533,24 +517,6 @@ test('status bar never says a below-floor window is ready to compact', () => {
   assert.equal(near.warning, false);
 });
 
-test('the extension\'s clampCompactionPlan matches the parser\'s', async () => {
-  const { clampCompactionPlan: parserClamp, planCompaction } = await import('../sidecars/context_monitor/parser.mjs');
-  const { clampCompactionPlan } = ext;
-  const plan = planCompaction({ S: 30_000, D: 2_000, SUMM: 3_000, P: 58 });
-  for (const limit of [0, 128_000, 150_000, 200_000, 360_000, 1_000_000]) {
-    assert.deepEqual(clampCompactionPlan(plan, limit), parserClamp(plan, limit), String(limit));
-  }
-  const priced = planCompaction({ S: 30_000, D: 2_000, SUMM: 3_000, P: 58 }, { pricing: { input: 4, cachedInput: 0.4, output: 20 } });
-  for (const limit of [128_000, 200_000, 360_000, 420_000, 1_000_000]) {
-    assert.deepEqual(clampCompactionPlan(priced, limit), parserClamp(priced, limit), `priced ${limit}`);
-  }
-  const edge = planCompaction({ S: 30_000, D: 1_496, SUMM: 3_000, P: 55 });
-  const bare = { target: 243_000, lo: 184_000, hi: 351_000, floor: 113_000 };
-  for (const [p, limit] of [[edge, 132_000], [bare, 200_000]]) {
-    assert.deepEqual(clampCompactionPlan(p, limit), parserClamp(p, limit));
-  }
-});
-
 test('panel, status bar, hooks and CLI resolve the same Auto limit', async () => {
   const { hooks } = await bootApp();
   const cases = [
@@ -567,8 +533,7 @@ test('panel, status bar, hooks and CLI resolve the same Auto limit', async () =>
   const expected = [512_000, 512_000, 512_000, 1_000_000, 1_000_000, 200_000, 256_000, 2_000_000, 200_000];
   cases.forEach((snap, i) => {
     const label = JSON.stringify(snap);
-    assert.equal(effectiveContextLimit(snap), expected[i], `parser (hooks, CLI): ${label}`);
+    assert.equal(effectiveContextLimit(snap), expected[i], `parser (status bar, hooks, CLI): ${label}`);
     assert.equal(hooks.resolveAutoLimit(snap), expected[i], `panel: ${label}`);
-    assert.equal(ext.resolveAutoLimit(snap), expected[i], `status bar: ${label}`);
   });
 });

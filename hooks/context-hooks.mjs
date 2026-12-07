@@ -4,14 +4,15 @@
 // With none of an event's features on, the hook answers `{}` before reading
 // any transcript, so the plugin costs no injected tokens and next to no time.
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   BETA_HOOK_FLAGS,
   ID_RE,
   analyzeTranscriptSteps,
+  appDataDirFromTranscriptPath,
   effectiveContextLimit,
   findAppDataDirs,
   findTranscriptFile,
@@ -24,7 +25,8 @@ import {
   readTranscriptSteps,
   refreshAccountUsage,
 } from '../sidecars/context_monitor/parser.mjs';
-import { evaluateCompactionStatus, fmtPct, fmtTok } from '../skills/context-intelligence/scripts/inspect.mjs';
+import { atomicWriteJson, fmtPct, fmtTok, isDirectEntrypoint } from '../cli/shared.mjs';
+import { evaluateCompactionStatus } from '../skills/context-intelligence/scripts/inspect.mjs';
 import { launchTui } from '../cli/launch-tui.mjs';
 
 /** Every injected message starts with this, so the parser can name it as our own. */
@@ -67,13 +69,6 @@ function stateFile(conversationId, opts) {
   return join(hookStateDir(opts), `${conversationId}.json`);
 }
 
-function writeJsonAtomic(path, data) {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data));
-  renameSync(tmp, path);
-}
-
 function emptyState() {
   return { cycle: 0, fired: {}, retries: {} };
 }
@@ -90,7 +85,7 @@ export function loadHookState(conversationId, opts = {}) {
 
 export function saveHookState(conversationId, state, opts = {}) {
   try {
-    writeJsonAtomic(stateFile(conversationId, opts), state);
+    atomicWriteJson(stateFile(conversationId, opts), state, { pretty: false });
   } catch {
     // State is best effort: a lost write at worst repeats one advisory.
   }
@@ -128,12 +123,7 @@ export function resolveTranscript(payload, { env = process.env, home = homedir()
     path = findTranscriptFile(conv, dirs)?.path || '';
   }
   if (!path) return null;
-  // <appData>/brain/<id>/.system_generated/logs/<file>
-  const logs = dirname(path);
-  const convDir = dirname(dirname(logs));
-  const brain = dirname(convDir);
-  const appDataDir = basename(logs) === 'logs' && basename(brain) === 'brain' ? dirname(brain) : '';
-  return { path, appDataDir };
+  return { path, appDataDir: appDataDirFromTranscriptPath(path) };
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +149,7 @@ function maybeRefreshUsage(cached, { env = process.env, nowMs = Date.now() } = {
   if (fresh || tried) return;
   const path = usageCachePath({ env });
   try {
-    writeJsonAtomic(path, { ...(cached || {}), attemptMs: nowMs });
+    atomicWriteJson(path, { ...(cached || {}), attemptMs: nowMs }, { pretty: false });
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--refresh-usage', path], {
       detached: true,
       stdio: 'ignore',
@@ -175,7 +165,7 @@ function maybeRefreshUsage(cached, { env = process.env, nowMs = Date.now() } = {
 async function refreshUsageInto(path) {
   const data = await refreshAccountUsage({ force: true });
   if (!data) return;
-  writeJsonAtomic(path, { data, attemptMs: Date.now() });
+  atomicWriteJson(path, { data, attemptMs: Date.now() }, { pretty: false });
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +346,6 @@ export function evaluatePreToolUse({ cfg, toolCall, snapshot, state, nowMs = Dat
     if (nowMs - (Number(at) || 0) < RETRY_WINDOW_MS) retries[k] = at;
   }
   next.retries = retries;
-  delete next.blocked;
   const pass = { output: PASS_THROUGH, state: next };
   if (!cfg.duplicateReadGuard || !READ_TOOLS.has(toolCall?.name)) return pass;
   const args = toolCall.args || {};
@@ -566,15 +555,6 @@ export async function main(argv = process.argv.slice(2), { env = process.env } =
   process.stdout.write(`${JSON.stringify(out)}\n`);
 }
 
-function isDirectEntrypoint() {
-  if (!process.argv[1]) return false;
-  try {
-    return import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href;
-  } catch {
-    return import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
-  }
-}
-
-if (isDirectEntrypoint()) {
+if (isDirectEntrypoint(import.meta.url)) {
   await main();
 }

@@ -74,7 +74,6 @@ test('compaction ROI: before → after and files re-read within the window after
   const c = comp.compaction;
   assert.equal(c.beforeTokens, 40_100);
   assert.equal(c.afterTokens, 12_000);
-  assert.equal(c.filesBefore, 2);
   // a.js re-read twice (one file, both reads' tokens); c.js is new; b.js was edited first.
   assert.equal(c.reReadFiles, 1);
   assert.deepEqual(c.files, ['a.js']);

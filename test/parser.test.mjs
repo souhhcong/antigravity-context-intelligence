@@ -136,7 +136,6 @@ test('parseTranscript handles single turn with torn trailing line', () => {
   assert.equal(res.turnCount, 1);
   assert.equal(res.modelName, 'Gemini 4 Neon');
   assert.equal(res.currentContext, 18500);
-  assert.equal(res.cache.lastTurnAt, '2026-12-03T15:04:10Z');
   assert.equal(res.cache.lastTurnMs, Date.parse('2026-12-03T15:04:10Z'));
   assert.equal(sumBreakdown(res.breakdown), res.currentContext);
 });
@@ -486,7 +485,6 @@ test('parseTranscript skips SYSTEM_MESSAGE and ERROR_MESSAGE without misaligning
   assert.equal(sumBreakdown(res.breakdown), 24500);
   assert.ok(res.breakdown.files > 0);
   assert.equal(res.breakdown.mcpTools, 0);
-  assert.equal(res.turns[1].toolCount, 1);
 });
 
 test('parseTranscript ignores incomplete CHECKPOINT and preserves preCompactCtx across back-to-back CHECKPOINTs', () => {

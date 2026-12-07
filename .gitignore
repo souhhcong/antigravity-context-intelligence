@@ -5,3 +5,8 @@ node_modules/
 .claude/worktrees/
 .claude/launch.json
 .claude/preview-server.mjs
+vscode-extension/shared/
+vscode-extension/media/index.html
+vscode-extension/media/styles.css
+vscode-extension/media/app.js
+vscode-extension/media/logo.svg

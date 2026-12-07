@@ -1,38 +1,11 @@
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
-import * as initialParser from './parser.mjs';
+import * as parserMod from './parser.mjs';
 import { checkForUpdate, runUpdate } from './updates.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const parserPath = join(__dirname, 'parser.mjs');
-const parserUrl = pathToFileURL(parserPath).href;
-
-let parserMod = initialParser;
-let lastParserMtime = 0;
-try {
-  lastParserMtime = statSync(parserPath).mtimeMs;
-} catch {
-  lastParserMtime = 0;
-}
-
-let reloadInFlight = false;
-setInterval(async () => {
-  if (reloadInFlight) return;
-  try {
-    const mtime = statSync(parserPath).mtimeMs;
-    if (mtime === lastParserMtime) return;
-    reloadInFlight = true;
-    const nextMod = await import(`${parserUrl}?t=${mtime}`);
-    parserMod = nextMod;
-    lastParserMtime = mtime;
-  } catch {
-    // Keep existing parser module if file is mid-write or invalid.
-  } finally {
-    reloadInFlight = false;
-  }
-}, 2000).unref();
 
 const STATIC = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
