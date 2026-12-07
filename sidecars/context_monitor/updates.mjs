@@ -3,15 +3,21 @@
 // This is the only module that touches the network, and only when the pane
 // asks: the side pane calls /api/update-status after the user turns on
 // "Check for updates", which reads the latest GitHub release. Updating
-// re-runs `agy plugin install <repo>`, which replaces the installed copy.
-import { execFile } from 'node:child_process';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+// re-runs `agy plugin install <repo>`, which replaces the installed copy (or,
+// for a release under the new id, installs beside it and hands over to it).
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findAgyBinary } from './parser.mjs';
 
 export const PLUGIN_NAME = 'context-monitor';
+// The id later releases install under. agy puts a release in
+// plugins/<its plugin.json name>, so updating to one of those lands beside this
+// copy; that copy then moves the old install itself (its migrate.mjs).
+export const RENAMED_PLUGIN_NAME = 'context-intelligence';
+const OUR_REPOS = ['https://github.com/souhhcong/antigravity-context-intelligence', 'https://github.com/souhhcong/antigravity-context-monitor'];
 export const REPO_URL = 'https://github.com/souhhcong/antigravity-context-intelligence';
 export const LATEST_RELEASE_API = 'https://api.github.com/repos/souhhcong/antigravity-context-intelligence/releases/latest';
 export const CHECK_TTL_MS = 6 * 3_600_000;
@@ -65,6 +71,45 @@ export function installPath({ home = homedir() } = {}) {
 }
 
 /**
+ * The version agy installed under RENAMED_PLUGIN_NAME, if that install is this
+ * project's (its plugin.json names this repository), else ''.
+ */
+export function renamedVersion({ home = homedir() } = {}) {
+  try {
+    const m = JSON.parse(readFileSync(join(home, '.gemini', 'config', 'plugins', RENAMED_PLUGIN_NAME, 'plugin.json'), 'utf-8'));
+    const repo = String(m?.repository || '').replace(/\.git$/, '').replace(/\/+$/, '');
+    return m?.name === RENAMED_PLUGIN_NAME && OUR_REPOS.includes(repo) ? String(m.version || '') : '';
+  } catch {
+    return '';
+  }
+}
+
+/** The newer of this copy and a renamed install of it, so a finished move reads as up to date. */
+function effectiveVersion({ root, home }) {
+  const own = installedVersion(root);
+  const moved = renamedVersion({ home });
+  return moved && compareVersions(moved, own) > 0 ? moved : own;
+}
+
+/**
+ * Starts the renamed install's own migration (disable this copy, carry its
+ * data and /statusline path over, uninstall it), detached so this reply
+ * goes out first. Older renamed releases without migrate.mjs move it on
+ * their first run instead.
+ */
+export function startRenameCleanup({ home = homedir(), env = process.env, spawnImpl = spawn } = {}) {
+  const script = join(home, '.gemini', 'config', 'plugins', RENAMED_PLUGIN_NAME, 'sidecars', 'context_monitor', 'migrate.mjs');
+  if (!existsSync(script)) return false;
+  try {
+    const child = spawnImpl(process.execPath, [script, '--run'], { detached: true, stdio: 'ignore', env: { ...env, HOME: home }, windowsHide: true });
+    child.unref?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 'managed' when this copy is the one `agy plugin install` manages (so
  * reinstalling updates it); 'linked' when the install is a symlink to a
  * checkout (a developer setup that reinstalling would clobber); otherwise
@@ -101,7 +146,7 @@ export function resetUpdateState() {
 }
 
 function statusFrom({ root, home }) {
-  const current = installedVersion(root);
+  const current = effectiveVersion({ root, home });
   const kind = installKind({ root, home });
   const updateAvailable = Boolean(state.latest && current && compareVersions(state.latest, current) > 0);
   return {
@@ -204,6 +249,7 @@ export function runUpdate({
   home = homedir(),
   agyBin,
   execFileImpl = execFile,
+  spawnImpl = spawn,
   requested,
 } = {}) {
   // A second click for the release being installed joins that install; any
@@ -216,7 +262,7 @@ export function runUpdate({
   if (kind !== 'managed') {
     return Promise.resolve({ ...statusFrom({ root, home }), ok: false, error: NOT_UPDATABLE[kind] });
   }
-  const before = installedVersion(root);
+  const before = effectiveVersion({ root, home });
   const expected = state.latest;
   if (!expected || !before || compareVersions(expected, before) <= 0) {
     return Promise.resolve({ ...statusFrom({ root, home }), ok: false, error: 'No newer release to install. Check for updates first.' });
@@ -237,14 +283,17 @@ export function runUpdate({
       { timeout: INSTALL_TIMEOUT_MS, maxBuffer: 1024 * 1024, env: { ...env, HOME: home } },
       (err, stdout, stderr) => {
         const output = `${stdout || ''}${stderr || ''}`.trim();
-        const after = installedVersion(root);
+        // A release under the new id lands in its own folder, not over this copy.
+        const after = effectiveVersion({ root, home });
+        const moved = !err && sameVersion(renamedVersion({ home }), expected) && !sameVersion(installedVersion(root), expected);
         let outcome;
         if (err) outcome = { ok: false, error: installErrorText(err, output) };
         else if (!after || compareVersions(after, before) <= 0) {
           outcome = { ok: false, error: `agy finished, but the installed version is still v${after || before}. Try again.` };
         } else if (!sameVersion(after, expected)) {
           outcome = { ok: false, error: `agy installed v${after} instead of v${expected}. Check for updates, then try again.` };
-        } else outcome = { ok: true, error: null };
+        } else outcome = { ok: true, error: null, ...(moved ? { movedTo: RENAMED_PLUGIN_NAME } : {}) };
+        if (outcome.ok && moved) startRenameCleanup({ home, env, spawnImpl });
         lastUpdate = { ...outcome, current: after || before };
         resolve({ ...outcome, previous: before, expected, current: after || before });
       },

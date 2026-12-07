@@ -11,12 +11,14 @@ import {
   CHECK_TTL_MS,
   LATEST_RELEASE_API,
   REPO_URL,
+  RENAMED_PLUGIN_NAME,
   checkErrorText,
   checkForUpdate,
   installErrorText,
   compareVersions,
   installKind,
   parseVersion,
+  renamedVersion,
   resetUpdateState,
   runUpdate,
 } from '../sidecars/context_monitor/updates.mjs';
@@ -132,6 +134,64 @@ test('runUpdate runs agy with the HOME it checked, and succeeds only once a newe
   assert.equal(r.expected, '1.4.0');
   assert.deepEqual(r.lastUpdate, { ok: true, error: null, current: '1.4.0' });
   assert.equal(r.updating, false);
+});
+
+// A release under the new id: agy installs it in its own folder beside this copy.
+function renamedAgy(home, { version, repository = REPO_URL, migrate = true } = {}) {
+  const runs = [];
+  const dir = join(home, '.gemini', 'config', 'plugins', RENAMED_PLUGIN_NAME);
+  const execFileImpl = (bin, args, opts, cb) => {
+    runs.push(args.join(' '));
+    mkdirSync(join(dir, 'sidecars', 'context_monitor'), { recursive: true });
+    writeFileSync(join(dir, 'plugin.json'), JSON.stringify({ name: RENAMED_PLUGIN_NAME, version, repository }));
+    if (migrate) writeFileSync(join(dir, 'sidecars', 'context_monitor', 'migrate.mjs'), '');
+    cb(null, `Installed to ${dir}\n`, '');
+  };
+  return { runs, execFileImpl, dir };
+}
+const recordSpawn = () => {
+  const spawned = [];
+  return { spawned, spawnImpl: (cmd, args, opts) => (spawned.push({ cmd, args, opts }), { unref() {} }) };
+};
+
+test('runUpdate follows a release that installs under the new id, and starts its migration', async (t) => {
+  resetUpdateState();
+  const { home, plugin } = pluginHome(t, '1.4.2');
+  await checkForUpdate({ root: plugin, home, fetchImpl: release('v2.0.0'), nowMs: 1_000 });
+  const agy = renamedAgy(home, { version: '2.0.0' });
+  const sp = recordSpawn();
+  const r = await runUpdate({ root: plugin, home, env: { X: '1' }, agyBin: 'agy', execFileImpl: agy.execFileImpl, spawnImpl: sp.spawnImpl, requested: '2.0.0' });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.previous, '1.4.2');
+  assert.equal(r.current, '2.0.0');
+  assert.equal(r.movedTo, RENAMED_PLUGIN_NAME);
+  assert.equal(r.updateAvailable, false, 'the old pane stops offering the release it just installed');
+  assert.equal(sp.spawned.length, 1);
+  assert.deepEqual(sp.spawned[0].args, [join(agy.dir, 'sidecars', 'context_monitor', 'migrate.mjs'), '--run']);
+  assert.equal(sp.spawned[0].opts.detached, true);
+  assert.equal(sp.spawned[0].opts.env.HOME, home);
+  assert.equal(renamedVersion({ home }), '2.0.0');
+  // A restarted old sidecar reads the move from disk: up to date, nothing to offer.
+  resetUpdateState();
+  const after = await checkForUpdate({ root: plugin, home, fetchImpl: release('v2.0.0'), nowMs: 2_000 });
+  assert.equal(after.current, '2.0.0');
+  assert.equal(after.updateAvailable, false);
+});
+
+test('runUpdate: a renamed install that is not this project, the wrong version, or has no migrate.mjs', async (t) => {
+  for (const [label, opts, ok, spawns] of [
+    ['someone else\'s plugin under the new id', { version: '2.0.0', repository: 'https://github.com/other/x' }, false, 0],
+    ['an older release under the new id', { version: '1.9.0' }, false, 0],
+    ['a release without migrate.mjs', { version: '2.0.0', migrate: false }, true, 0],
+  ]) {
+    resetUpdateState();
+    const { home, plugin } = pluginHome(t, '1.4.2');
+    await checkForUpdate({ root: plugin, home, fetchImpl: release('v2.0.0'), nowMs: 1_000 });
+    const sp = recordSpawn();
+    const r = await runUpdate({ root: plugin, home, agyBin: 'agy', execFileImpl: renamedAgy(home, opts).execFileImpl, spawnImpl: sp.spawnImpl, requested: '2.0.0' });
+    assert.equal(r.ok, ok, `${label}: ${r.error}`);
+    assert.equal(sp.spawned.length, spawns, label);
+  }
 });
 
 test('runUpdate: a zero-exit agy that leaves the old version is a failure, not "Updated"', async (t) => {
