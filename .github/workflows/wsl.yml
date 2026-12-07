@@ -1,13 +1,13 @@
 name: WSL
 
 # Real WSL reading a session written on the Windows side, running the whole
-# suite inside it. It costs ~1 min on a Windows runner, so it runs on main only
-# when WSL/platform/hook files change, weekly and on demand. On a PR it runs
-# only when the PR has the `wsl` label (evaluated at zero runner cost via job `if`).
+# suite inside it. Runs on all non-draft PRs, relevant main pushes, weekly, and
+# on demand.
 on:
   push:
     branches: [main]
     paths:
+      - 'cli/**'
       - 'sidecars/context_monitor/parser.mjs'
       - 'sidecars/context_monitor/main.mjs'
       - 'vscode-extension/extension.cjs'
@@ -16,12 +16,13 @@ on:
       - 'scripts/**'
       - '.githooks/**'
       - '.gitattributes'
+      - 'test/cli-*.test.mjs'
       - 'test/platform.test.mjs'
       - 'test/extension.test.mjs'
       - 'test/commit-msg.test.mjs'
       - '.github/workflows/wsl.yml'
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: '17 6 * * 1' # Mondays 06:17 UTC
   workflow_dispatch:
@@ -37,10 +38,7 @@ defaults:
 jobs:
   wsl:
     name: WSL (Ubuntu 24.04) reading a Windows-side session
-    if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'wsl')) ||
-      (github.event.action == 'labeled' && github.event.label.name == 'wsl')
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: windows-latest
     env:
       SESSION_ID: dddddddd-1111-2222-3333-444444444444

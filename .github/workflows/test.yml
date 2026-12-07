@@ -13,12 +13,7 @@ on:
       - '.github/workflows/publish-extension.yml'
       - '.github/workflows/commit-lint.yml'
   pull_request:
-    paths-ignore:
-      - 'assets/*.png'
-      - '.gitignore'
-      - '.github/workflows/wsl.yml'
-      - '.github/workflows/publish-extension.yml'
-      - '.github/workflows/commit-lint.yml'
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: '23 6 * * 1' # Mondays 06:23 UTC (full Linux + Windows + macOS run)
   workflow_dispatch:
@@ -82,10 +77,10 @@ jobs:
           agy plugin validate --strict .
           agy plugin validate --json . | node -e "const r=JSON.parse(require('fs').readFileSync(0,'utf8')); const c=r.components; if (c.hooks!==1||c.skills!==2||c.sidecars!==1) { console.error(JSON.stringify(c)); process.exit(1); }"
 
-  # Runs on main pushes, weekly schedule and manual runs (skipped on PRs).
+  # Runs on non-draft PRs, main pushes, weekly schedule, and manual runs.
   windows:
     name: Windows / Node 24
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -95,14 +90,10 @@ jobs:
       - name: Run unit tests
         run: node --test
 
-  # macOS runners cost 10x Ubuntu; run on weekly schedule, manual dispatch, and
-  # release pushes (commits modifying plugin.json).
+  # Runs on non-draft PRs, main pushes, weekly schedule, and manual runs.
   macos:
     name: macOS / Node 24
-    if: >-
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && contains(toJSON(github.event.commits.*.modified), '"plugin.json"'))
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
