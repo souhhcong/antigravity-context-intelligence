@@ -9,8 +9,11 @@ import {
   computeCostSummary,
   findSubagentLinks,
   findTranscriptFile,
+  getCachedAccountUsage,
   listRecentConversations,
   loadPricingOverrides,
+  quotaBalanceForModel,
+  quotaGroupForModel,
   readContextSnapshot,
   readTranscriptSteps,
   summarizeSubagents,
@@ -49,6 +52,7 @@ export function parseArgs(argv = [], { env = process.env, columns = process.stdo
   const opts = {
     lines: 'auto',
     width: Math.max(20, Math.floor(defaultWidth)),
+    widthExplicit: false,
     conversation: '',
     transcript: '',
     appDataDirs: [],
@@ -91,6 +95,7 @@ export function parseArgs(argv = [], { env = process.env, columns = process.stdo
         throw new Error(`Invalid --width "${raw}" (expected integer >= 20)`);
       }
       opts.width = Number(raw);
+      opts.widthExplicit = true;
     } else if (flag === '--conversation' || flag === '-c') {
       const id = takeValue().trim();
       if (id && !ID_RE.test(id)) throw new Error(`Invalid --conversation UUID "${id}"`);
@@ -157,13 +162,21 @@ export function parseStdinPayload(rawText) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { hasPayload: false };
     const conversationId = String(obj.conversationId || obj.session_id || '').trim();
     const transcriptPath = String(obj.transcriptPath || obj.transcript_path || '').trim();
-    const cwd = String(obj.cwd || obj.workspacePaths?.current_dir || obj.workspacePaths?.project_dir || '').trim();
+    const wsDir =
+      typeof obj.workspace === 'string'
+        ? obj.workspace
+        : obj.workspace?.current_dir || obj.workspace?.project_dir || '';
+    const cwd = String(
+      obj.cwd || wsDir || obj.workspacePaths?.current_dir || obj.workspacePaths?.project_dir || obj.project_dir || '',
+    ).trim();
     const modelName =
       typeof obj.modelName === 'string'
         ? obj.modelName.trim()
         : String(obj.model?.display_name || obj.model?.id || '').trim();
     const title = String(obj.title || '').trim();
-    return { hasPayload: true, conversationId, transcriptPath, cwd, modelName, title };
+    const rawWidth = Number(obj.terminal_width ?? obj.terminalWidth);
+    const terminalWidth = Number.isFinite(rawWidth) && rawWidth >= 20 ? Math.floor(rawWidth) : null;
+    return { hasPayload: true, conversationId, transcriptPath, cwd, modelName, title, terminalWidth };
   } catch {
     return { hasPayload: false };
   }
@@ -218,7 +231,11 @@ function loadPersistedAccountUsage(env = process.env) {
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8'));
       const data = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
-      if (data && typeof data === 'object' && (Array.isArray(data.models) || data.fetchedAtMs)) {
+      if (
+        data &&
+        typeof data === 'object' &&
+        ((data.groups && typeof data.groups === 'object') || Array.isArray(data.models) || data.fetchedAtMs)
+      ) {
         return data;
       }
     } catch {
@@ -226,6 +243,21 @@ function loadPersistedAccountUsage(env = process.env) {
     }
   }
   return undefined;
+}
+
+function attachQuota(snap, accountUsage, payloadModelName, nowMs) {
+  if (!snap || accountUsage === undefined) return snap;
+  const activeModel = snap.rawModel || payloadModelName || snap.modelName || '';
+  const activeQuota = accountUsage ? quotaBalanceForModel(accountUsage, activeModel, nowMs) : null;
+  return { ...snap, accountUsage, activeQuota };
+}
+
+export function resolveStatuslineWidth(opts = {}, payload = {}) {
+  if (opts.widthExplicit) return opts.width;
+  if (payload?.terminalWidth != null && Number.isFinite(payload.terminalWidth) && payload.terminalWidth >= 20) {
+    return Math.floor(payload.terminalWidth);
+  }
+  return opts.width;
 }
 
 export function loadStatuslineSnapshot({
@@ -250,19 +282,24 @@ export function loadStatuslineSnapshot({
     const inferredDir = transcriptPath ? appDataDirFromTranscriptPath(resolve(transcriptPath)) : '';
     const searchDirs = inferredDir && !dirs.includes(inferredDir) ? [inferredDir, ...dirs] : dirs;
     if (findTranscriptFile(convId, searchDirs)) {
-      return readContextSnapshot(convId, {
-        etag: '',
-        appDataDirs: searchDirs,
-        siblingBudgetMs: SIBLING_BUDGET_MS,
+      return attachQuota(
+        readContextSnapshot(convId, {
+          etag: '',
+          appDataDirs: searchDirs,
+          siblingBudgetMs: SIBLING_BUDGET_MS,
+          nowMs,
+          ...(accountUsage !== undefined ? { accountUsage } : {}),
+        }),
+        accountUsage,
+        payload.modelName,
         nowMs,
-        ...(accountUsage !== undefined ? { accountUsage } : {}),
-      });
+      );
     }
   }
 
   if (transcriptPath) {
     const direct = analyzeTranscriptDirect(transcriptPath, dirs, { env, home });
-    if (direct) return direct;
+    if (direct) return attachQuota(direct, accountUsage, payload.modelName, nowMs);
   }
 
   // When agy piped a session payload or an explicit -c/-t was passed, never
@@ -278,16 +315,21 @@ export function loadStatuslineSnapshot({
     budgetMs: SIBLING_BUDGET_MS,
   })[0];
   if (!latest) return null;
-  return readContextSnapshot(latest.id, {
-    etag: '',
-    appDataDirs: dirs,
-    siblingBudgetMs: SIBLING_BUDGET_MS,
+  return attachQuota(
+    readContextSnapshot(latest.id, {
+      etag: '',
+      appDataDirs: dirs,
+      siblingBudgetMs: SIBLING_BUDGET_MS,
+      nowMs,
+      ...(accountUsage !== undefined ? { accountUsage } : {}),
+    }),
+    accountUsage,
+    payload.modelName,
     nowMs,
-    ...(accountUsage !== undefined ? { accountUsage } : {}),
-  });
+  );
 }
 
-function collectAlerts(snap, comp) {
+function collectAlerts(snap, comp, { nowMs = Date.now(), accountUsage } = {}) {
   const alerts = [];
   const ctx = Number(snap.currentContext) || 0;
 
@@ -326,13 +368,33 @@ function collectAlerts(snap, comp) {
     alerts.push(`${bustsTotal} bust${bustsTotal === 1 ? '' : 's'}${detail.length ? ` (${detail.join(', ')})` : ''}`);
   }
 
-  const quota = snap.cost?.quota || null;
+  const activeModel = snap.rawModel || snap.modelName || '';
+  let quota = null;
+  if (accountUsage !== undefined) {
+    quota = accountUsage ? quotaBalanceForModel(accountUsage, activeModel, nowMs) : null;
+  } else if (snap.accountUsage !== undefined) {
+    quota = snap.accountUsage ? quotaBalanceForModel(snap.accountUsage, activeModel, nowMs) : null;
+  } else if ('activeQuota' in snap) {
+    quota = snap.activeQuota;
+  } else if (activeModel && getCachedAccountUsage()) {
+    quota = quotaBalanceForModel(getCachedAccountUsage(), activeModel, nowMs);
+  } else if (snap.cost?.quota) {
+    const cq = snap.cost.quota;
+    if (!activeModel || !cq.group || cq.group === quotaGroupForModel(activeModel)) {
+      quota = cq;
+    }
+  }
   if (quota) {
+    const unexpired = (win) => {
+      if (!win || typeof win.remainingFraction !== 'number' || !Number.isFinite(win.remainingFraction)) return null;
+      if (Number.isFinite(win.resetTimeMs) && win.resetTimeMs <= nowMs) return null;
+      return win.remainingFraction;
+    };
     const qParts = [];
-    const r5 = quota.fiveHour?.remainingFraction;
-    const rw = quota.weekly?.remainingFraction;
-    if (typeof r5 === 'number' && r5 <= 0.25) qParts.push(`5h ${Math.round(r5 * 100)}%`);
-    if (typeof rw === 'number' && rw <= 0.25) qParts.push(`wk ${Math.round(rw * 100)}%`);
+    const r5 = unexpired(quota.fiveHour);
+    const rw = unexpired(quota.weekly);
+    if (r5 != null && r5 <= 0.25) qParts.push(`5h ${Math.round(r5 * 100)}%`);
+    if (rw != null && rw <= 0.25) qParts.push(`wk ${Math.round(rw * 100)}%`);
     if (qParts.length) alerts.push(`Quota ${qParts.join(' ')}`);
   }
 
@@ -347,7 +409,7 @@ function collectAlerts(snap, comp) {
 
 export function renderStatusline(
   rawSnap,
-  { lines = 'auto', width = 100, color = true, cliConfig = {}, nowMs = Date.now() } = {},
+  { lines = 'auto', width = 100, color = true, cliConfig = {}, nowMs = Date.now(), accountUsage } = {},
 ) {
   const maxW = Math.max(20, Math.floor(Number(width) || 100));
   const snap = applyManualTtl(rawSnap, cliConfig.ttl || 'auto');
@@ -408,7 +470,7 @@ export function renderStatusline(
 
   if (lines === '1') return line1;
 
-  const alerts = collectAlerts(snap, comp);
+  const alerts = collectAlerts(snap, comp, { nowMs, accountUsage });
   if (alerts.length > 0) {
     const alertPrefix = paint('! ', ANSI.yellow, color);
     const line2 = truncateVisible(`${alertPrefix}${alerts.join(' · ')}`, maxW);
@@ -498,7 +560,7 @@ if (isDirectRun()) {
   const snap = loadStatuslineSnapshot({ opts, payload });
   const out = renderStatusline(snap, {
     lines: opts.lines,
-    width: opts.width,
+    width: resolveStatuslineWidth(opts, payload),
     color: opts.color,
     cliConfig,
   });

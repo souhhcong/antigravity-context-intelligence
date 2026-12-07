@@ -489,6 +489,132 @@ test('Codex review regressions: CJK cell width, control-char sanitization, scrol
     nodePath: 'C:\\Program Files\\nodejs\\node.exe',
     tuiPath: 'C:\\Users\\tester\\cli\\tui.mjs',
   }).command;
-  assert.ok(winCmd.startsWith('"C:\\Program Files\\nodejs\\node.exe"'), winCmd);
-  assert.ok(!winCmd.includes("'"), winCmd);
+  assert.ok(winCmd.includes("PowerShell: & 'C:\\Program Files\\nodejs\\node.exe' 'C:\\Users\\tester\\cli\\tui.mjs'"), winCmd);
+  assert.ok(winCmd.includes('cmd.exe:    "C:\\Program Files\\nodejs\\node.exe" C:\\Users\\tester\\cli\\tui.mjs'), winCmd);
+});
+
+test('Codex round 2 regressions: beacon transcript fallback, Overview scrolling, concurrent settings merge, pin sanitization, tmux popup probe', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-tui-r2-'));
+  const beaconFile = join(root, 'beacon.json');
+  const cliCfgFile = join(root, 'cli-config.json');
+  const env = {
+    ...process.env,
+    AGY_CTX_CLI_BEACON: beaconFile,
+    AGY_CTX_CLI_CONFIG: cliCfgFile,
+    AGY_CTX_DISABLE_USAGE: '1',
+  };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 1. Beacon with valid UUID + readable transcriptPath outside discovered appDataDirs falls back to transcriptPath
+  const now = Date.now();
+  const customDir = join(root, 'outside-app-data');
+  const customPath = writeTranscript(
+    customDir,
+    CONV_A,
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Outside transcript' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date(now - 2_000).toISOString(), model: 'gemini-4-hydrogen-high', input_tokens: 22_000, cache_read_tokens: 8_000, output_tokens: 150 },
+    ],
+    now,
+  );
+  writeSessionBeacon({ conversationId: CONV_A, transcriptPath: customPath, cwd: '/tmp/outside-proj', nowMs: now }, { env, home: root });
+  const emptyAppDir = join(root, 'empty-app-data');
+  mkdirSync(emptyAppDir, { recursive: true });
+  const fallbackState = createInitialState({ color: false });
+  pollSnapshot(fallbackState, { appDataDirs: [emptyAppDir], cwd: '/tmp/outside-proj', env, home: root, nowMs: now });
+  assert.equal(fallbackState.resolvedConvId, CONV_A);
+  assert.equal(fallbackState.snapshot?.hasData, true);
+  assert.equal(fallbackState.followSource, 'beacon-cwd');
+
+  // 2. Overview vertical scrolling in narrow split pane (80x16) reaches Cache and Cost & Output
+  const scrollState = createInitialState({ color: false });
+  const rich = makeRichSnap();
+  scrollState.rawSnapshot = rich;
+  scrollState.snapshot = rich;
+  const topFrame = renderFrame(scrollState, 80, 16).join('\n');
+  assert.ok(topFrame.includes('more'), topFrame);
+  assert.ok(!topFrame.includes('Cost & Output'), topFrame);
+
+  handleKey(scrollState, 'end');
+  const bottomFrame = renderFrame(scrollState, 80, 16).join('\n');
+  assert.ok(bottomFrame.includes('Cost & Output'), bottomFrame);
+  assert.ok(bottomFrame.includes('above'), bottomFrame);
+
+  handleKey(scrollState, 'home');
+  assert.equal(scrollState.overviewScroll, 0);
+
+  // 3. Concurrent TUI instances preserve each other's settings changes
+  const instA = createInitialState({ color: false, tab: 'settings' }, { cliConfig: loadCliConfig({ env, home: root }) });
+  const instB = createInitialState({ color: false, tab: 'settings' }, { cliConfig: loadCliConfig({ env, home: root }) });
+  const saveCfg = (patch) => saveCliConfig(patch, { env, home: root });
+
+  instA.settingsCursor = 0; // limit
+  handleKey(instA, 'right', { onSaveCliConfig: saveCfg });
+  assert.equal(loadCliConfig({ env, home: root }).limit, '128000');
+
+  instB.settingsCursor = 1; // compactAt (instB still had limit='auto' in memory)
+  handleKey(instB, 'right', { onSaveCliConfig: saveCfg });
+  const mergedOnDisk = loadCliConfig({ env, home: root });
+  assert.equal(mergedOnDisk.limit, '128000');
+  assert.notEqual(mergedOnDisk.compactAt, 'auto');
+  assert.equal(instB.cliConfig.limit, '128000');
+  assert.equal(instB.cliConfig.compactAt, mergedOnDisk.compactAt);
+
+  // 4. Pinning a session with ANSI/control characters sanitizes statusFlash and footer
+  const pinState = createInitialState({ color: false });
+  pinState.rawSnapshot = rich;
+  pinState.snapshot = rich;
+  pinState.sessions = [
+    { id: CONV_A, title: '\x1b[31mEvil\nTitle\x07', appLabel: 'CLI', mtimeMs: now, size: 1000, isSubagent: false },
+  ];
+  pinState.overlay = 'sessions';
+  pinState.sessionCursor = 1;
+  handleKey(pinState, 'enter');
+  assert.equal(pinState.statusFlash, 'Pinned Evil Title');
+  assert.ok(!pinState.statusFlash.includes('\x1b'));
+  assert.ok(!pinState.statusFlash.includes('\n'));
+  const footerFrame = renderFrame(pinState, 90, 24).join('\n');
+  assert.ok(footerFrame.includes('Pinned Evil Title'), footerFrame);
+  assert.ok(!footerFrame.includes('\x1b'));
+
+  // 5. tmux-popup probes both display-popup support and active target client
+  const oldTmux = launchTui({
+    env: { TMUX: '/tmp/tmux-1000/default,1,0' },
+    platform: 'linux',
+    isTty: false,
+    spawnSyncImpl: (_cmd, args) =>
+      args[0] === 'list-commands' ? { status: 1, stdout: '' } : { status: 0, stdout: '/dev/ttys001\n' },
+  });
+  assert.equal(oldTmux.launched, false);
+
+  const noClientTmux = launchTui({
+    env: { TMUX: '/tmp/tmux-1000/default,1,0' },
+    platform: 'linux',
+    isTty: false,
+    spawnSyncImpl: (_cmd, args) =>
+      args[0] === 'list-commands'
+        ? { status: 0, stdout: 'display-popup (popup) [-BCE] ...\n' }
+        : { status: 0, stdout: '\n' },
+  });
+  assert.equal(noClientTmux.launched, false);
+
+  let spawnedArgs = null;
+  const goodTmux = launchTui({
+    env: { TMUX: '/tmp/tmux-1000/default,1,0' },
+    platform: 'linux',
+    isTty: false,
+    spawnSyncImpl: (_cmd, args) =>
+      args[0] === 'list-commands'
+        ? { status: 0, stdout: 'display-popup (popup) [-BCE] ...\n' }
+        : { status: 0, stdout: '/dev/ttys007\n' },
+    spawnImpl: (_cmd, args) => {
+      spawnedArgs = args;
+      return { on() {}, unref() {} };
+    },
+  });
+  assert.equal(goodTmux.launched, true);
+  assert.equal(goodTmux.method, 'tmux-popup');
+  assert.equal(spawnedArgs[0], 'display-popup');
+  assert.equal(spawnedArgs[1], '-c');
+  assert.equal(spawnedArgs[2], '/dev/ttys007');
 });

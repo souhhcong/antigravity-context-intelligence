@@ -19,9 +19,23 @@ export function winQuote(str) {
   return `"${s.replace(/"/g, '\\"')}"`;
 }
 
+export function psQuote(str) {
+  return `'${String(str ?? '').replace(/'/g, "''")}'`;
+}
+
+export function formatPowerShellCommand(execArgs) {
+  return `& ${execArgs.map(psQuote).join(' ')}`;
+}
+
+export function formatCmdCommand(execArgs) {
+  return execArgs.map(winQuote).join(' ');
+}
+
 export function formatLaunchCommand(execArgs, platform = process.platform) {
-  const q = platform === 'win32' ? winQuote : shellQuote;
-  return execArgs.map(q).join(' ');
+  if (platform === 'win32') {
+    return `PowerShell: ${formatPowerShellCommand(execArgs)}\ncmd.exe:    ${formatCmdCommand(execArgs)}`;
+  }
+  return execArgs.map(shellQuote).join(' ');
 }
 
 export function escapeAppleScript(str) {
@@ -178,19 +192,31 @@ export function launchTui({
     return { launched: true, method: target.method, label: target.label, command };
   }
 
-  // tmux display-popup blocks until dismissed, so preflight tmux reachability
-  // synchronously before spawning detached.
+  // tmux display-popup blocks until dismissed, so preflight both popup support
+  // (tmux >= 3.2) and an attached target client synchronously before spawning.
   if (target.method === 'tmux-popup') {
-    const probe = spawnSyncImpl('tmux', ['display-message', '-p', '#{session_id}'], {
-      stdio: 'ignore',
+    const cmdProbe = spawnSyncImpl('tmux', ['list-commands', 'display-popup'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1500,
       env,
     });
-    if (probe?.error || probe?.status !== 0) {
+    if (cmdProbe?.error || cmdProbe?.status !== 0 || !/display-popup/.test(String(cmdProbe?.stdout || ''))) {
       return { launched: false, method: 'none', label: '', command };
     }
+    const clientProbe = spawnSyncImpl('tmux', ['display-message', '-p', '#{client_tty}'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1500,
+      env,
+    });
+    const clientTty = String(clientProbe?.stdout || '').trim();
+    if (clientProbe?.error || clientProbe?.status !== 0 || !clientTty) {
+      return { launched: false, method: 'none', label: '', command };
+    }
+    const popupArgs = ['display-popup', '-c', clientTty, ...target.args.slice(1)];
     try {
-      const child = spawnImpl(target.cmd, target.args, { detached: true, stdio: 'ignore', env });
+      const child = spawnImpl(target.cmd, popupArgs, { detached: true, stdio: 'ignore', env });
       child.on?.('error', () => {});
       child.unref?.();
       return { launched: true, method: target.method, label: target.label, command };

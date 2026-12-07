@@ -11,9 +11,12 @@ import {
   extractConversationTitle,
   findSubagentLinks,
   findTranscriptFile,
+  getCachedAccountUsage,
   listRecentConversations,
   loadBetaConfig,
   loadPricingOverrides,
+  quotaBalanceForModel,
+  quotaGroupForModel,
   readContextSnapshot,
   readTranscriptSteps,
   refreshAccountUsage,
@@ -157,6 +160,7 @@ export function createInitialState(opts = {}, { cliConfig = null, betaConfig = n
     sessions: [],
     wasteExpanded: false,
     subagentsExpanded: false,
+    overviewScroll: 0,
     selectedTurnIdx: null,
     historyModelFilter: null,
     selectedBinIdx: 0,
@@ -176,7 +180,7 @@ export function refreshSessionList(state, { appDataDirs = [], app = 'all', env =
   state.sessions = listRecentConversations({ appDataDirs: dirs, limit: 20, excludeSubagents: false, budgetMs: 80 }).map(
     (s) => ({
       id: s.id,
-      title: s.title || '',
+      title: sanitizeTerminalText(s.title || ''),
       appName: s.appName,
       appLabel: friendlyAppLabel(s.appName),
       mtimeMs: s.mtimeMs,
@@ -187,7 +191,18 @@ export function refreshSessionList(state, { appDataDirs = [], app = 'all', env =
   return state.sessions;
 }
 
-function analyzeDirectTranscript(filePath, dirs, { env, home }) {
+function appDataDirFromTranscriptPath(transcriptPath) {
+  const logsDir = dirname(transcriptPath);
+  const sysGenDir = dirname(logsDir);
+  const convDir = dirname(sysGenDir);
+  const brainDir = dirname(convDir);
+  if (brainDir.endsWith('/brain') || brainDir.endsWith('\\brain') || brainDir === 'brain') {
+    return dirname(brainDir);
+  }
+  return '';
+}
+
+function analyzeDirectTranscript(filePath, dirs, { env, home, etag = '' }) {
   let stat;
   try {
     stat = statSync(filePath);
@@ -195,6 +210,10 @@ function analyzeDirectTranscript(filePath, dirs, { env, home }) {
     return null;
   }
   if (!stat.isFile()) return null;
+  const directEtag = `direct:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  if (etag && etag === directEtag) {
+    return { unchanged: true, etag: directEtag };
+  }
   const steps = readTranscriptSteps(filePath, stat);
   const snap = analyzeTranscriptSteps(steps, stat.size, stat.mtimeMs);
   const prices = loadPricingOverrides({ env, home });
@@ -205,13 +224,15 @@ function analyzeDirectTranscript(filePath, dirs, { env, home }) {
         usedPlanExecute: Boolean(snap.executorModelName),
       })
     : snap.cost;
+  const inferredDir = appDataDirFromTranscriptPath(filePath);
+  const subDirs = inferredDir && !dirs.includes(inferredDir) ? [inferredDir, ...dirs] : dirs;
   const subagents = summarizeSubagents(snap.subagentLinks || findSubagentLinks(steps), {
-    appDataDirs: dirs,
+    appDataDirs: subDirs,
     pricing: prices,
   });
   return {
     ...snap,
-    etag: `direct:${stat.ino}:${stat.size}:${stat.mtimeMs}`,
+    etag: directEtag,
     cost,
     subagents,
   };
@@ -251,12 +272,14 @@ export function pollSnapshot(
         sessionTitle = sanitizeTerminalText(extractConversationTitle(found.path) || '');
         followSource = beacon.match === 'terminal' || beacon.match === 'cwd' ? 'beacon-cwd' : 'beacon-recent';
       }
-    } else if (beacon?.transcriptPath) {
+    }
+    if (!resolvedId && beacon?.transcriptPath) {
       const candidate = resolve(beacon.transcriptPath);
       try {
         if (statSync(candidate).isFile()) {
           directPath = candidate;
-          resolvedId = `path:${candidate}`;
+          resolvedId =
+            beacon.conversationId && ID_RE.test(beacon.conversationId) ? beacon.conversationId : `path:${candidate}`;
           sessionTitle = sanitizeTerminalText(extractConversationTitle(candidate) || '');
           followSource = beacon.match === 'terminal' || beacon.match === 'cwd' ? 'beacon-cwd' : 'beacon-recent';
         }
@@ -298,7 +321,7 @@ export function pollSnapshot(
   const remaining = Math.max(0, SIBLING_BUDGET_MS - (performance.now() - startMs));
 
   const snap = directPath
-    ? analyzeDirectTranscript(directPath, dirs, { env, home })
+    ? analyzeDirectTranscript(directPath, dirs, { env, home, etag: rawEtag })
     : readContextSnapshot(resolvedId, {
         etag: rawEtag,
         appDataDirs: dirs,
@@ -312,6 +335,7 @@ export function pollSnapshot(
     state.selectedTurnIdx = null;
     state.historyModelFilter = null;
     state.cacheModelIdx = 0;
+    state.overviewScroll = 0;
   }
   state.sessionTitle = sessionTitle;
 
@@ -347,6 +371,8 @@ export function decodeKey(buf) {
   if (s === '\x1b[D' || s === '\x1bOD') return 'left';
   if (s === '\x1b[H' || s === '\x1bOH' || s === '\x1b[1~') return 'home';
   if (s === '\x1b[F' || s === '\x1bOF' || s === '\x1b[4~') return 'end';
+  if (s === '\x1b[5~') return 'pageup';
+  if (s === '\x1b[6~') return 'pagedown';
   return s[0];
 }
 
@@ -421,7 +447,8 @@ export function handleKey(
         const picked = state.sessions[state.sessionCursor - 1];
         if (picked) {
           state.pinnedConvId = picked.id;
-          state.statusFlash = `Pinned ${picked.title || picked.id.slice(0, 8)}`;
+          const label = sanitizeTerminalText(picked.title || '') || picked.id.slice(0, 8);
+          state.statusFlash = `Pinned ${label}`;
         }
       }
       state.etag = '';
@@ -491,6 +518,24 @@ export function handleKey(
       res.needsRender = true;
     } else if (key === 'u') {
       state.subagentsExpanded = !state.subagentsExpanded;
+      res.needsRender = true;
+    } else if (key === 'down' || key === 'j') {
+      state.overviewScroll = (state.overviewScroll || 0) + 1;
+      res.needsRender = true;
+    } else if (key === 'up' || key === 'k') {
+      state.overviewScroll = Math.max(0, (state.overviewScroll || 0) - 1);
+      res.needsRender = true;
+    } else if (key === 'pagedown') {
+      state.overviewScroll = (state.overviewScroll || 0) + 5;
+      res.needsRender = true;
+    } else if (key === 'pageup') {
+      state.overviewScroll = Math.max(0, (state.overviewScroll || 0) - 5);
+      res.needsRender = true;
+    } else if (key === 'home') {
+      state.overviewScroll = 0;
+      res.needsRender = true;
+    } else if (key === 'end') {
+      state.overviewScroll = 9999;
       res.needsRender = true;
     }
     return res;
@@ -566,11 +611,11 @@ export function handleKey(
         const field = state.settingsCursor === 0 ? 'limit' : state.settingsCursor === 1 ? 'compactAt' : 'ttl';
         const presets = state.settingsCursor === 0 ? LIMIT_PRESETS : state.settingsCursor === 1 ? COMPACT_PRESETS : TTL_PRESETS;
         const nextVal = cyclePreset(presets, prev[field], delta);
-        const nextCfg = { ...prev, [field]: nextVal };
+        const patch = { [field]: nextVal };
         try {
-          onSaveCliConfig(nextCfg);
-          state.cliConfig = nextCfg;
-          if (field === 'ttl' && state.rawSnapshot) state.snapshot = applyManualTtl(state.rawSnapshot, nextVal);
+          const saved = onSaveCliConfig(patch);
+          state.cliConfig = saved && typeof saved === 'object' ? { ...prev, ...saved } : { ...prev, ...patch };
+          if (state.rawSnapshot) state.snapshot = applyManualTtl(state.rawSnapshot, state.cliConfig.ttl);
           const label = field === 'limit' ? 'Ceiling' : field === 'compactAt' ? 'Compact alert' : 'Cache TTL';
           const kind = field === 'limit' ? 'limit' : field === 'compactAt' ? 'compact' : 'ttl';
           state.statusFlash = `${label}: ${formatPresetLabel(kind, nextVal)}`;
@@ -583,8 +628,11 @@ export function handleKey(
         if (item) {
           const nextVal = !state.betaConfig[item.flag];
           try {
-            onSaveBetaConfig({ [item.flag]: nextVal });
-            state.betaConfig = { ...state.betaConfig, [item.flag]: nextVal };
+            const saved = onSaveBetaConfig({ [item.flag]: nextVal });
+            state.betaConfig =
+              saved && typeof saved === 'object'
+                ? { ...state.betaConfig, ...saved }
+                : { ...state.betaConfig, [item.flag]: nextVal };
             state.statusFlash = `${item.label}: ${nextVal ? 'ON' : 'OFF'}`;
           } catch (err) {
             state.statusFlash = `Save failed: ${sanitizeTerminalText(err?.message || 'write error')}`;
@@ -723,11 +771,27 @@ function renderOverviewRight(state, width, nowMs) {
   if (cost.delegation?.saved > 0) {
     lines.push(kvRow('Orchestrator saved', fmtUsd(cost.delegation.saved, cost.estimated), width, c, ANSI.green));
   }
-  if (cost.quota) {
-    const q = cost.quota;
+  const activeModel = snap.rawModel || snap.modelName || '';
+  const cachedUsage = getCachedAccountUsage();
+  let q = null;
+  if (cachedUsage && activeModel) {
+    q = quotaBalanceForModel(cachedUsage, activeModel, nowMs);
+  } else if (cost.quota) {
+    if (!activeModel || !cost.quota.group || cost.quota.group === quotaGroupForModel(activeModel)) {
+      q = cost.quota;
+    }
+  }
+  if (q) {
+    const unexpired = (win) => {
+      if (!win || typeof win.remainingFraction !== 'number' || !Number.isFinite(win.remainingFraction)) return null;
+      if (Number.isFinite(win.resetTimeMs) && win.resetTimeMs <= nowMs) return null;
+      return win.remainingFraction;
+    };
     const parts = [];
-    if (typeof q.fiveHour?.remainingFraction === 'number') parts.push(`5h ${Math.round(q.fiveHour.remainingFraction * 100)}%`);
-    if (typeof q.weekly?.remainingFraction === 'number') parts.push(`wk ${Math.round(q.weekly.remainingFraction * 100)}%`);
+    const r5 = unexpired(q.fiveHour);
+    const rw = unexpired(q.weekly);
+    if (r5 != null) parts.push(`5h ${Math.round(r5 * 100)}%`);
+    if (rw != null) parts.push(`wk ${Math.round(rw * 100)}%`);
     if (parts.length) lines.push(kvRow(`Quota (${q.groupName || 'model'})`, parts.join(' · '), width, c));
   }
   lines.push(kvRow('Output (last/total)', `${fmtTok(snap.cache?.lastOutput || 0)} / ${fmtTok(snap.cache?.totalOutput || 0)}`, width, c));
@@ -752,24 +816,43 @@ function renderOverviewRight(state, width, nowMs) {
 }
 
 function renderOverviewTab(state, width, height, nowMs) {
+  let allRows;
   if (width >= 96) {
     const gap = 3;
     const leftW = Math.floor((width - gap) / 2);
     const rightW = width - gap - leftW;
     const left = renderOverviewLeft(state, leftW, nowMs);
     const right = renderOverviewRight(state, rightW, nowMs);
-    const rows = [];
-    const maxLen = Math.min(height, Math.max(left.length, right.length));
-    for (let i = 0; i < maxLen; i += 1) {
+    allRows = [];
+    const totalLen = Math.max(left.length, right.length);
+    for (let i = 0; i < totalLen; i += 1) {
       const l = padVisible(left[i] || '', leftW);
       const r = padVisible(right[i] || '', rightW);
-      rows.push(`${l} ${paint('│', ANSI.gray, state.color)} ${r}`);
+      allRows.push(`${l} ${paint('│', ANSI.gray, state.color)} ${r}`);
     }
-    return rows;
+  } else {
+    const left = renderOverviewLeft(state, width, nowMs);
+    const right = renderOverviewRight(state, width, nowMs);
+    allRows = [...left, '', ...right];
   }
-  const left = renderOverviewLeft(state, width, nowMs);
-  const right = renderOverviewRight(state, width, nowMs);
-  return [...left, '', ...right].slice(0, height);
+
+  if (allRows.length <= height) {
+    state.overviewScroll = 0;
+    return allRows;
+  }
+
+  const viewH = height >= 2 ? height - 1 : height;
+  const maxScroll = Math.max(0, allRows.length - viewH);
+  const scroll = Math.max(0, Math.min(state.overviewScroll || 0, maxScroll));
+  state.overviewScroll = scroll;
+  const slice = allRows.slice(scroll, scroll + viewH);
+  if (height >= 2) {
+    const above = scroll > 0 ? `↑ ${scroll} above` : '';
+    const below = scroll < maxScroll ? `↓ ${maxScroll - scroll} more` : '';
+    const hint = [above, below, 'j/k or ↑↓ scroll'].filter(Boolean).join(' · ');
+    slice.push(paint(truncateVisible(hint, width), ANSI.dim, state.color));
+  }
+  return slice;
 }
 
 function renderHistoryTab(state, width, height) {
@@ -1094,8 +1177,9 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
   } else if (state.overlay === 'help') {
     const helpItems = [
       '1-4 / Tab       Switch tabs (Overview, History, Cache, Settings)',
+      'Up/Down/j/k     Scroll Overview / navigate Settings & Sessions',
       'Left/Right/h/l  Scrub turns (History) or bins (Cache) / cycle settings',
-      'Home / End      Jump to first / last turn or bin',
+      'Home / End      Jump to first / last turn, bin, or Overview edge',
       'w / u           Expand waste / subagents on Overview',
       'm               Cycle model filter on History / Cache',
       's               Open session switcher (Auto or pin any session)',
@@ -1130,13 +1214,14 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
   // Footer
   const tabHint =
     state.tab === 'overview'
-      ? 'w waste · u subagents'
+      ? '↑↓ scroll · w waste · u subagents'
       : state.tab === 'history'
         ? '←→ scrub · m model'
         : state.tab === 'cache'
           ? '←→ bin · m model'
           : '↑↓ select · Space toggle';
-  const flash = state.statusFlash ? `${paint(state.statusFlash, ANSI.green, c)} · ` : '';
+  const cleanFlash = sanitizeTerminalText(state.statusFlash || '');
+  const flash = cleanFlash ? `${paint(cleanFlash, ANSI.green, c)} · ` : '';
   const footer = padVisible(
     `${flash}${paint(`1-4 tabs · ${tabHint} · s sessions · r refresh · ? help · q quit`, ANSI.dim, c)}`,
     w,

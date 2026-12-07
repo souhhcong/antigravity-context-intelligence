@@ -465,6 +465,10 @@ function runHookInner(
       const msg = res.launched
         ? `${NUDGE_PREFIX} Opened Context Intelligence TUI in ${res.label}.`
         : `${NUDGE_PREFIX} Could not detect a terminal multiplexer or window to open the TUI automatically. Run in another pane:\n${res.command}`;
+      // Intentionally omit metadata.user_markdown: agy 1.5.25 panics in Go's
+      // utils.scrubMessage ("type mismatch: cannot convert string to message")
+      // when systemMessage.metadata contains string values, causing the hook to
+      // fail open, burn an LLM turn, and launch the TUI twice.
       return {
         injectSteps: [{ systemMessage: { systemMessage: msg } }],
         terminationBehavior: 'terminate',

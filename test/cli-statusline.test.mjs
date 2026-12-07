@@ -5,9 +5,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  loadStatuslineSnapshot,
   parseArgs,
   parseStdinPayload,
   renderStatusline,
+  resolveStatuslineWidth,
   usageText,
 } from '../cli/statusline.mjs';
 import {
@@ -325,4 +327,106 @@ test('session beacon disambiguates two terminals sharing the same cwd via termin
   assert.equal(pane1?.match, 'terminal');
   assert.equal(pane2?.conversationId, CONV_B);
   assert.equal(pane2?.match, 'terminal');
+});
+
+test('Codex round 2 regressions: workspace payload dir, terminal_width layout, and active-model unexpired quota alert', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sl-r2-'));
+  const beaconFile = join(root, 'beacon.json');
+  const cliDir = join(root, 'antigravity-cli');
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: beaconFile, AGY_CTX_DISABLE_USAGE: '1' };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 1. workspace.current_dir / workspace.project_dir + terminal_width parsing
+  const pA = parseStdinPayload(
+    JSON.stringify({
+      session_id: CONV_A,
+      workspace: { current_dir: '/tmp/proj-a', project_dir: '/tmp/proj-a-root' },
+      terminal_width: 40,
+    }),
+  );
+  assert.equal(pA.cwd, '/tmp/proj-a');
+  assert.equal(pA.terminalWidth, 40);
+
+  const pB = parseStdinPayload(
+    JSON.stringify({
+      session_id: CONV_B,
+      workspace: { project_dir: '/tmp/proj-b' },
+      terminal_width: 52,
+    }),
+  );
+  assert.equal(pB.cwd, '/tmp/proj-b');
+  assert.equal(pB.terminalWidth, 52);
+
+  // resolveStatuslineWidth uses payload.terminalWidth unless --width was explicitly passed
+  const defaultOpts = parseArgs([], { env: {}, columns: undefined });
+  assert.equal(resolveStatuslineWidth(defaultOpts, pA), 40);
+  const explicitOpts = parseArgs(['--width', '88'], { env: {}, columns: undefined });
+  assert.equal(resolveStatuslineWidth(explicitOpts, pA), 88);
+
+  // Two-project beacon isolation via agy's workspace payload shape
+  const now = 1_700_000_000_000;
+  loadStatuslineSnapshot({ opts: { appDataDirs: [cliDir] }, payload: pA, env: { ...env, TMUX_PANE: '%10' }, home: root, nowMs: now });
+  loadStatuslineSnapshot({ opts: { appDataDirs: [cliDir] }, payload: pB, env: { ...env, TMUX_PANE: '%11' }, home: root, nowMs: now + 1000 });
+  const beaconForA = readSessionBeacon({ cwd: '/tmp/proj-a', nowMs: now + 2000 }, { env: { ...env, TMUX_PANE: '%99' }, home: root });
+  assert.equal(beaconForA?.conversationId, CONV_A);
+  assert.equal(beaconForA?.match, 'cwd');
+
+  // 2. Active-model unexpired quota: Claude expired 10% must not alert when active model is Gemini (95%)
+  const accountUsage = {
+    fetchedAtMs: now - 60_000,
+    groups: {
+      claude: {
+        name: 'Claude',
+        fiveHour: { remainingFraction: 0.1, resetTimeMs: now - 10_000 },
+        weekly: { remainingFraction: 0.9, resetTimeMs: now + 86_400_000 },
+      },
+      gemini: {
+        name: 'Gemini',
+        fiveHour: { remainingFraction: 0.95, resetTimeMs: now + 3_600_000 },
+        weekly: { remainingFraction: 0.95, resetTimeMs: now + 86_400_000 },
+      },
+    },
+  };
+  const switchedSnap = makeSnap({
+    rawModel: 'gemini-3-pro',
+    modelName: 'Gemini 3 Pro',
+    cost: {
+      total: 1.25,
+      estimated: false,
+      quota: {
+        group: 'claude',
+        groupName: 'Claude',
+        fiveHour: { remainingFraction: 0.1, resetTimeMs: now - 10_000 },
+      },
+    },
+  });
+  const noStaleAlert = renderStatusline(switchedSnap, {
+    lines: 'auto',
+    width: 100,
+    color: false,
+    nowMs: now,
+    accountUsage,
+  });
+  assert.ok(!noStaleAlert.includes('Quota 5h 10%'), noStaleAlert);
+
+  // When active model (Gemini) has an unexpired low window (15%), alert fires
+  const lowGeminiUsage = {
+    ...accountUsage,
+    groups: {
+      ...accountUsage.groups,
+      gemini: {
+        name: 'Gemini',
+        fiveHour: { remainingFraction: 0.15, resetTimeMs: now + 3_600_000 },
+        weekly: { remainingFraction: 0.8, resetTimeMs: now + 86_400_000 },
+      },
+    },
+  };
+  const activeAlert = renderStatusline(switchedSnap, {
+    lines: 'auto',
+    width: 100,
+    color: false,
+    nowMs: now,
+    accountUsage: lowGeminiUsage,
+  });
+  assert.ok(activeAlert.includes('Quota 5h 15%'), activeAlert);
 });
