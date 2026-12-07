@@ -129,7 +129,6 @@ export async function checkForUpdate({
   nowMs = Date.now(),
   fetchImpl = globalThis.fetch,
   root = DEFAULT_ROOT,
-  env = process.env,
   home = homedir(),
 } = {}) {
   const fresh = state.checkedAtMs && nowMs - state.checkedAtMs < (force ? FORCE_MIN_MS : CHECK_TTL_MS);

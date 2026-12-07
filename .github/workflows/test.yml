@@ -54,6 +54,10 @@ jobs:
           node --check vscode-extension/extension.cjs
           node --check vscode-extension/scripts/package-vsix.mjs
           node --check vscode-extension/scripts/sync-shared.mjs
+      - name: Lint
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run lint
       - name: Extension copies match the sidecar
         run: |
           node vscode-extension/scripts/sync-shared.mjs

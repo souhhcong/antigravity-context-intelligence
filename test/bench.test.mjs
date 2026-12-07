@@ -29,7 +29,6 @@ import {
   resolveTestIsolationFlag,
   runBenchmark,
   scoreTranscript,
-  seedHookQuota,
   summarizeAblations,
   summarizeComparison,
   verifyContextAudit,
