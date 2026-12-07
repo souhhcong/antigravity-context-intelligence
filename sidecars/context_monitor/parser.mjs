@@ -938,12 +938,14 @@ export function applyManualTtl(snap, ttlSetting = 'auto') {
 /**
  * Infer `<appDataDir>` from `<appDataDir>/brain/<id>/.system_generated/logs/<file>`.
  */
-export function appDataDirFromTranscriptPath(transcriptPath) {
+export function appDataDirFromTranscriptPath(transcriptPath, { requireLogs = false } = {}) {
   if (!transcriptPath) return '';
   const logsDir = dirname(transcriptPath);
   const convDir = dirname(dirname(logsDir));
   const brainDir = dirname(convDir);
-  return basename(logsDir) === 'logs' && basename(brainDir) === 'brain' ? dirname(brainDir) : '';
+  if (basename(brainDir) !== 'brain') return '';
+  if (requireLogs && basename(logsDir) !== 'logs') return '';
+  return dirname(brainDir);
 }
 
 /**

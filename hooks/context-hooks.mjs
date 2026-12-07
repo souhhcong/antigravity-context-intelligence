@@ -123,7 +123,7 @@ export function resolveTranscript(payload, { env = process.env, home = homedir()
     path = findTranscriptFile(conv, dirs)?.path || '';
   }
   if (!path) return null;
-  return { path, appDataDir: appDataDirFromTranscriptPath(path) };
+  return { path, appDataDir: appDataDirFromTranscriptPath(path, { requireLogs: true }) };
 }
 
 // ---------------------------------------------------------------------------

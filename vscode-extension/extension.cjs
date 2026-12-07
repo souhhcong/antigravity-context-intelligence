@@ -9,14 +9,22 @@ const { pathToFileURL } = require('node:url');
 
 const DEFAULT_POLL_MS = 1500;
 
+function resolveRealDir(extPath = __dirname) {
+  try {
+    return fs.realpathSync(extPath);
+  } catch {
+    return extPath;
+  }
+}
+
 function resolveParserPath(extPath = __dirname) {
-  const canonical = path.join(extPath, '..', 'sidecars', 'context_monitor', 'parser.mjs');
+  const canonical = path.join(resolveRealDir(extPath), '..', 'sidecars', 'context_monitor', 'parser.mjs');
   if (fs.existsSync(canonical)) return canonical;
   return path.join(extPath, 'shared', 'parser.mjs');
 }
 
 function resolveMediaDir(extPath = __dirname) {
-  const canonical = path.join(extPath, '..', 'sidecars', 'context_monitor');
+  const canonical = path.join(resolveRealDir(extPath), '..', 'sidecars', 'context_monitor');
   if (fs.existsSync(path.join(canonical, 'index.html'))) return canonical;
   return path.join(extPath, 'media');
 }
