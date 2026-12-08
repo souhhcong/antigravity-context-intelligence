@@ -1896,6 +1896,28 @@ test('Est. cost shows inline 5h/weekly quota percentages and rolling window deta
   assert.match(app.$('kv-cost').title, /Weekly window: 68% used \(33% left\) · resets in 5d 2[23]h · \$104 rolling spend · ~\$154 cap/);
 });
 
+test('Est. cost tooltip marks a window that reset since the last reading as unavailable, not its old balance', async () => {
+  const now = Date.now();
+  const app = await bootApp({
+    snapshot: snap({
+      cost: costSummary({
+        total: 9.21,
+        quota: {
+          group: 'gemini',
+          groupName: 'Gemini Models',
+          fetchedAtMs: now - 600_000,
+          fiveHour: { budgetUsd: 42, sessionShare: 0.219, source: 'cached', windowSpend: 0, expired: true, remainingFraction: null, usedFraction: null, resetTimeMs: null },
+          weekly: { budgetUsd: 154, sessionShare: 0.0598, source: 'cached', windowSpend: 103.6, expired: false, remainingFraction: 0.325, usedFraction: 0.675, resetTimeMs: now + 86_400_000 },
+        },
+      }),
+    }),
+  });
+  const tip = app.$('kv-cost').title;
+  assert.match(tip, /5h window: balance unavailable \(reset since the last reading\) · ~\$42\.0 cap/);
+  assert.match(tip, /Weekly window: 68% used \(33% left\) · resets in 1d/);
+  assert.doesNotMatch(tip, /5h window: \d+% used/);
+});
+
 // ---- Follow-ups: TTL estimate on Auto, hog ↔ chart link, export label ----------
 
 test('the multi-model TTL window shows the Auto estimate, one line per model when they differ', async () => {
