@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 20;
+const PARSER_VERSION = 21;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -738,7 +738,7 @@ export function findSubagentLinks(steps = []) {
   for (const s of steps) {
     if (!s || typeof s !== 'object') continue;
     if (s.type === 'PLANNER_RESPONSE') {
-      if (Number.isFinite(s.input_tokens) || Number.isFinite(s.cache_read_tokens)) turns += 1;
+      if (isMeasuredTurn(s)) turns += 1;
       calls = Array.isArray(s.tool_calls) ? s.tool_calls : [];
       resultIdx = 0;
       continue;
@@ -2567,6 +2567,16 @@ function tokenCount(v) {
   return Number.isFinite(v) ? Math.min(MAX_STEP_TOKENS, Math.max(0, v)) : 0;
 }
 
+/**
+ * Whether a step is a model turn that measured its context. A failed request
+ * is logged as a PLANNER_RESPONSE with zero (or no) input and cache-read
+ * tokens: it says nothing about the context, so it is not a turn and must not
+ * replace the last measurement or read as a compaction.
+ */
+export function isMeasuredTurn(step) {
+  return step?.type === 'PLANNER_RESPONSE' && tokenCount(step.input_tokens) + tokenCount(step.cache_read_tokens) > 0;
+}
+
 function allocateProportionally(total, weights, fallbackKey, keys = DYNAMIC_KEYS) {
   const out = {};
   let sumWeights = 0;
@@ -2907,12 +2917,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
       };
       continue;
     }
-    if (
-      step.type !== 'PLANNER_RESPONSE' ||
-      (!Number.isFinite(step.input_tokens) && !Number.isFinite(step.cache_read_tokens))
-    ) {
-      continue;
-    }
+    if (!isMeasuredTurn(step)) continue;
 
     const newInput = tokenCount(step.input_tokens);
     const cacheRead = tokenCount(step.cache_read_tokens);
@@ -3255,8 +3260,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
       idleMs = Math.max(0, turnMs - prevSame.turnEndMs);
     }
 
-    const isIncompleteTurn =
-      ctx === 0 || (typeof step.status === 'string' && step.status !== 'DONE');
+    const isIncompleteTurn = typeof step.status === 'string' && step.status !== 'DONE';
     const hasHarnessMessage = between.some(
       (s) => s.type === 'SYSTEM_MESSAGE' || s.type === 'ERROR_MESSAGE',
     );

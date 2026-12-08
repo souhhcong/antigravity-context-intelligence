@@ -3,7 +3,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rea
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { analyzeTranscriptSteps, BETA_FLAGS, ID_RE, normalizeBetaConfig, normalizeFilePath, readTranscriptSteps, unquoteArg } from '../sidecars/context_monitor/parser.mjs';
+import { analyzeTranscriptSteps, BETA_FLAGS, ID_RE, isMeasuredTurn, normalizeBetaConfig, normalizeFilePath, readTranscriptSteps, unquoteArg } from '../sidecars/context_monitor/parser.mjs';
 import { buildContextReport, fmtPct, fmtTok, fmtUsd, resolveSnapshot } from '../skills/context-intelligence/scripts/inspect.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -810,12 +810,7 @@ function deriveTurnCompaction(turn, baseCompaction, steps, nowMs) {
       const idx = Number.isFinite(st?.step_index) ? st.step_index : i;
       if (idx <= turn.stepIndex) prefixSteps.push(st);
     }
-    const hasTokenPlanner = prefixSteps.some(
-      (st) =>
-        st?.type === 'PLANNER_RESPONSE' &&
-        (Number.isFinite(st.input_tokens) || Number.isFinite(st.cache_read_tokens)),
-    );
-    if (hasTokenPlanner) {
+    if (prefixSteps.some(isMeasuredTurn)) {
       const prefixSnap = analyzeTranscriptSteps(prefixSteps, 0, nowMs);
       const prefixReport = buildContextReport(prefixSnap, { nowMs, section: 'all' });
       if (prefixReport?.compaction) return prefixReport.compaction;
