@@ -3,9 +3,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
 import { bootApp, flush } from './helpers/dom.mjs';
 import {
@@ -424,15 +435,88 @@ test('PreInvocation end to end: a runaway tool output injects one prefixed syste
 // ---------------------------------------------------------------------------
 // Duplicate read guard
 
-function readSnap(path, { range = { start: 1, end: 50 }, turn = 2, createdAt = '2026-12-03T15:00:10Z' } = {}) {
-  return {
-    // Keyed like the parser keys it: on Windows that is lowercased with forward slashes.
-    liveReads: [{ key: normalizeFilePath(path), path, range, label: 'a.js', tokens: 1_962, turn }],
-    turns: [{ turn, createdAt, contextTokens: 12_000 }],
-  };
+/** A live read of `range` of `path` as the parser reports it, its result text at `resultStep`. */
+function liveRead(path, { range = { start: 1, end: 50 }, turn = 2, resultStep = 0 } = {}) {
+  // Keyed like the parser keys it: on Windows that is lowercased with forward slashes.
+  return { key: normalizeFilePath(path), path, range, label: 'a.js', tokens: 1_962, turn, resultStep };
+}
+
+function readSnap(path, opts) {
+  return { liveReads: [liveRead(path, opts)], turns: [{ turn: 2, createdAt: '2026-12-03T15:00:10Z', contextTokens: 12_000 }] };
 }
 
 const view = (path, args = {}) => ({ name: 'view_file', args: { AbsolutePath: path, ...args } });
+const lines50 = { StartLine: 1, EndLine: 50 };
+const setMtime = (file, ms) => utimesSync(file, ms / 1000, ms / 1000);
+
+/**
+ * The result text the host logs for a read of lines `start`-`end` of a file
+ * holding `text`: its stamps, a header, the numbered lines, and a marker when
+ * the last line shown ends the file without a newline. A read stops after
+ * `limit` lines.
+ */
+function readResult(text, { start = 1, end = null, limit = 800 } = {}) {
+  const lines = text.split('\n');
+  const finalNewline = lines.at(-1) === '';
+  if (finalNewline) lines.pop();
+  const last = Math.min(end ?? lines.length, lines.length, start + limit - 1);
+  const shown = lines.slice(start - 1, last).map((line, i) => `${start + i}: ${line}`);
+  if (last === lines.length && !finalNewline) shown.push('(no newline at end of file)');
+  return [
+    'Created At: 2026-12-03T16:00:00+01:00',
+    'Completed At: 2026-12-03T16:00:01+01:00',
+    `Showing lines ${start}-${last} of ${lines.length}`,
+    ...shown,
+  ].join('\n');
+}
+
+// Creating a symlink needs Developer Mode or admin rights on Windows.
+const NO_SYMLINKS = (() => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-link-probe-'));
+  try {
+    symlinkSync('missing', join(dir, 'probe'));
+    return false;
+  } catch {
+    return 'this user may not create symlinks';
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
+/** Atomically point the symlink `link` at `target` (ln -s target link.next && mv link.next link). */
+function repoint(link, target) {
+  symlinkSync(target, `${link}.next`);
+  renameSync(`${link}.next`, link);
+}
+
+/**
+ * A transcript where turn 1 reads lines 1-50 of each of `reads` (`{ path,
+ * result }`) in one batch and, once `answered`, turn 2 holds their results.
+ */
+function readTranscript(root, reads, { answered = true } = {}) {
+  return writeTranscript(join(root, 'appdata'), CONV, [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' },
+    planner(1, '2026-12-03T15:00:00Z', 10_000, 0, reads.map((r) => view(r.path, lines50))),
+    ...(answered
+      ? [
+          ...reads.map((r, k) => ({ step_index: 2 + k, type: 'GENERIC', status: 'DONE', content: r.result })),
+          planner(2 + reads.length, '2026-12-03T15:00:10Z', 2_000, 10_000, []),
+        ]
+      : []),
+  ]);
+}
+
+/** What the real hook CLI answers to a view_file of `lines` of `readPath`. */
+function preToolUse(root, transcriptPath, readPath, lines = { StartLine: 5, EndLine: 20 }) {
+  const input = JSON.stringify({ conversationId: CONV, transcriptPath, hookEventName: 'PreToolUse', toolCall: { id: 't1', ...view(readPath, lines) } });
+  return JSON.parse(execFileSync(process.execPath, [HOOK_SCRIPT, 'PreToolUse'], { input, env: envFor(root, { duplicateReadGuard: true }), encoding: 'utf8', timeout: 10_000 }));
+}
+
+/** A 30-line source file whose every line names `tag`. */
+const source = (tag) => Array.from({ length: 30 }, (_, i) => `const v${i + 1} = '${tag}';`).join('\n') + '\n';
+
+const analyzeFile = (path) => analyzeTranscriptSteps(readFileSync(path, 'utf8').trim().split('\n').map((l) => JSON.parse(l)));
+const retriesLeft = (root) => Object.keys(loadHookState(CONV, { env: envFor(root) }).retries || {});
 
 test('duplicate read guard blocks a covered live read once, then lets the retry through', () => {
   const cfg = only('duplicateReadGuard');
@@ -452,11 +536,10 @@ test('duplicate read guard blocks a covered live read once, then lets the retry 
   assert.equal(stale.output.decision, 'deny');
 });
 
-test('duplicate read guard allows reads that are not already live and unchanged', (t) => {
+test('duplicate read guard allows reads that are not already live', () => {
   const cfg = only('duplicateReadGuard');
   const snapshot = readSnap('/r/a.js');
-  const allow = (toolCall, opts = {}) =>
-    evaluatePreToolUse({ cfg, toolCall, snapshot: opts.snapshot || snapshot, state: {}, nowMs: NOW, checkDisk: opts.checkDisk ?? false }).output;
+  const allow = (toolCall, opts = {}) => evaluatePreToolUse({ cfg, toolCall, snapshot: opts.snapshot || snapshot, state: {}, nowMs: NOW, checkDisk: false }).output;
 
   assert.deepEqual(allow(view('/r/a.js')), PASS_THROUGH, 'whole file is wider than the live range');
   assert.deepEqual(allow(view('/r/a.js', { StartLine: 40, EndLine: 80 })), PASS_THROUGH, 'range runs past the live one');
@@ -468,48 +551,298 @@ test('duplicate read guard allows reads that are not already live and unchanged'
     PASS_THROUGH,
     'flag off',
   );
+});
 
-  // On disk: a file modified after the read turn goes through; an untouched one is blocked.
+test('duplicate read guard blocks only while the file shows exactly the copy in context', (t) => {
+  const cfg = only('duplicateReadGuard');
+  const file = join(tempRoot(t), 'a.js');
+  const text = Array.from({ length: 60 }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
+  writeFileSync(file, text);
+  const held = readResult(text, { start: 1, end: 50 });
+  const reRead = ({ copy = held, resultStep = 0 } = {}) =>
+    evaluatePreToolUse({
+      cfg,
+      toolCall: view(file, { StartLine: 10, EndLine: 40 }),
+      snapshot: readSnap(file, { resultStep }),
+      steps: [{ type: 'GENERIC', content: copy }],
+      state: {},
+      nowMs: NOW,
+    }).output;
+
+  assert.equal(reRead().decision, 'deny', 'unchanged since the read');
+  setMtime(file, Date.now() + 3_600_000);
+  assert.equal(reRead().decision, 'deny', 'touched, same text: a fresh read would show the same lines');
+
+  // Any change to what the copy shows lets the read through, whatever the file's times say.
+  const edits = [
+    [text.replace('line 20\n', 'line twenty\n'), 'a requested line changed'],
+    [text.replace('line 45\n', 'line forty-five\n'), 'a line the copy shows outside the requested range changed'],
+    [text.replace('line 20\n', 'line 20 \n'), 'trailing whitespace'],
+    [text.replace('line 20\n', 'line 20\r\n'), 'a line ending'],
+    [`${text}line 61\n`, 'the line count changed'],
+    [text.replace('line 30\n', ''), 'a line removed'],
+  ];
+  for (const [next, why] of edits) {
+    writeFileSync(file, next);
+    setMtime(file, Date.now() - 3_600_000);
+    assert.deepEqual(reRead(), PASS_THROUGH, why);
+  }
+  writeFileSync(file, text.replace('line 55\n', 'line fifty-five\n'));
+  assert.equal(reRead().decision, 'deny', 'only a line the copy does not show changed');
+  writeFileSync(file, text);
+  assert.equal(reRead().decision, 'deny', 'changed and changed back: the copy is current again');
+
+  // Only a complete text result the guard can line up with the file counts.
+  const stamps = 'Created At: 2026-12-03T16:00:00+01:00\nCompleted At: 2026-12-03T16:00:01+01:00\n';
+  assert.deepEqual(reRead({ resultStep: null }), PASS_THROUGH, 'result step unknown');
+  assert.deepEqual(reRead({ resultStep: 5 }), PASS_THROUGH, 'result step missing');
+  for (const [copy, why] of [
+    [`${stamps}Encountered error in step execution: file does not exist`, 'an error'],
+    [`${stamps}Showing binary file of type image/png`, 'a binary file'],
+    [`${stamps}Partial read (lines 1-50 of 60). Showing bytes 0-99 of 341 in this line range, truncated at the 100-byte limit.\n1: line 1`, 'cut at the byte limit'],
+    [held.slice(0, -3), 'cut short'],
+    [held.replace('of 60', 'of 61'), 'another line count'],
+    [`note\n${held}`, 'not the result format'],
+  ]) {
+    assert.deepEqual(reRead({ copy }), PASS_THROUGH, why);
+  }
+  rmSync(file);
+  assert.deepEqual(reRead(), PASS_THROUGH, 'the file is gone');
+});
+
+test('duplicate read guard: a copy cut at the line limit covers only the lines it shows', (t) => {
+  const cfg = only('duplicateReadGuard');
   const root = tempRoot(t);
-  const file = join(root, 'a.js');
-  writeFileSync(file, 'x');
-  const onDisk = readSnap(file);
-  const readAt = Date.parse('2026-12-03T15:00:10Z') / 1000;
-  utimesSync(file, readAt + 60, readAt + 60);
-  assert.deepEqual(allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: onDisk, checkDisk: true }), PASS_THROUGH);
-  utimesSync(file, readAt - 60, readAt - 60);
-  assert.equal(allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: onDisk, checkDisk: true }).decision, 'deny');
+  const file = join(root, 'long.js');
+  const text = Array.from({ length: 1000 }, (_, i) => `line ${i + 1}`).join('\n');
+  writeFileSync(file, text);
+  const held = readResult(text);
+  assert.match(held, /\nShowing lines 1-800 of 1000\n/);
+  const decide = (args, copy = held, path = file) =>
+    evaluatePreToolUse({ cfg, toolCall: view(path, args), snapshot: readSnap(path, { range: null }), steps: [{ content: copy }], state: {}, nowMs: NOW }).output.decision;
+
+  assert.equal(decide({}), 'deny', 'the same whole-file read shows the same 800 lines');
+  assert.equal(decide({ StartLine: 100, EndLine: 200 }), 'deny', 'lines the copy shows');
+  assert.equal(decide({ StartLine: 790, EndLine: 810 }), 'allow', 'runs past the lines the copy shows');
+  assert.equal(decide({ StartLine: 900 }), 'allow', 'lines the copy never showed');
+
+  // The marker for a missing final newline is part of the copy.
+  const short = join(root, 'short.js');
+  writeFileSync(short, 'a\nb');
+  const whole = readResult('a\nb');
+  assert.match(whole, /\n2: b\n\(no newline at end of file\)$/);
+  assert.equal(decide({}, whole, short), 'deny');
+  writeFileSync(short, 'a\nb\n');
+  assert.equal(decide({}, whole, short), 'allow', 'a final newline added');
+});
+
+test('path keys: a POSIX path keeps backslashes and surrounding whitespace, a Windows path folds', () => {
+  assert.equal(normalizeFilePath('/r/d\\a.js'), '/r/d\\a.js');
+  assert.notEqual(normalizeFilePath('/r/d\\a.js'), normalizeFilePath('/r/d/a.js'));
+  assert.equal(normalizeFilePath('/r/space.js '), '/r/space.js ');
+  assert.equal(normalizeFilePath('file:///r//d/./a.js/'), '/r/d/a.js');
+  assert.equal(normalizeFilePath('"/r/d/a.js"'), '/r/d/a.js', 'JSON-quoted argument');
+  for (const win of ['C:\\R\\a.js', 'c:/r/a.js', ' C:\\R\\a.js ', 'file:///C:/R/a.js', '/C:\\R\\a.js']) {
+    assert.equal(normalizeFilePath(win), 'c:/r/a.js', win);
+  }
+  assert.equal(normalizeFilePath('src\\a.js'), 'src/a.js', 'a relative path folds as before');
+});
+
+test('duplicate read guard matches reads by the same path key, and lets edge-whitespace paths through', () => {
+  const cfg = only('duplicateReadGuard');
+  const decide = (readPath, livePath) =>
+    evaluatePreToolUse({ cfg, toolCall: view(readPath, { StartLine: 1, EndLine: 10 }), snapshot: readSnap(livePath), state: {}, nowMs: NOW, checkDisk: false }).output.decision;
+  assert.equal(decide('/r/d\\a.js', '/r/d/a.js'), 'allow', 'the copy came from d/a.js');
+  assert.equal(decide('/r/d/a.js', '/r/d\\a.js'), 'allow', 'the copy came from d\\a.js');
+  assert.equal(decide('/r/d\\a.js', '/r/d\\a.js'), 'deny');
+  assert.equal(decide('file:///r//d/a.js', '/r/d/a.js'), 'deny', 'spellings of one POSIX path still match');
+  assert.equal(decide('C:\\r\\a.js', 'c:/r/a.js'), 'deny', 'both spellings of a Windows path name one file');
+  assert.equal(decide('/r/space.js', '/r/space.js '), 'allow', 'the copy came from space.js with a trailing space');
+  // The host may trim the argument or open it as given, so either file could be read.
+  assert.equal(decide('/r/space.js ', '/r/space.js '), 'allow', 'trailing space');
+  assert.equal(decide(' /r/a.js', ' /r/a.js'), 'allow', 'leading space');
+});
+
+test('the parser keeps live reads of d\\a.js and d/a.js apart, and an edit of one leaves the other', () => {
+  const user = { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' };
+  const result = (i) => ({ step_index: i, type: 'GENERIC', status: 'DONE', content: readResult(source('A'), { end: 50 }) });
+  const liveKeys = (steps) => analyzeTranscriptSteps(steps).liveReads.map((r) => r.key);
+  const batch = (a, b) => [user, planner(1, '2026-12-03T15:00:00Z', 10_000, 0, [view(a, lines50), view(b, lines50)]), result(2), result(3), planner(4, '2026-12-03T15:00:10Z', 2_000, 10_000)];
+
+  const posix = batch('/r/d\\a.js', '/r/d/a.js');
+  assert.deepEqual(liveKeys(posix), ['/r/d\\a.js', '/r/d/a.js'], 'two files: neither read supersedes the other');
+  assert.deepEqual(liveKeys(batch('C:\\r\\a.js', 'c:/R/a.js')), ['c:/r/a.js'], 'one Windows file: the later read supersedes');
+
+  posix[4] = planner(4, '2026-12-03T15:00:10Z', 2_000, 10_000, [{ name: 'replace_file_content', args: { TargetFile: '/r/d/a.js' } }]);
+  posix.push({ step_index: 5, type: 'GENERIC', status: 'DONE', content: 'ok' }, planner(6, '2026-12-03T15:00:20Z', 2_500, 12_000));
+  assert.deepEqual(liveKeys(posix), ['/r/d\\a.js'], 'the edit of d/a.js leaves the copy of d\\a.js live');
 });
 
 test('PreToolUse end to end: re-reading a live range is denied once, the retry passes', (t) => {
   const root = tempRoot(t);
-  const appData = join(root, 'appdata');
   const file = join(root, 'src', 'a.js');
-  mkdirSync(join(root, 'src'), { recursive: true });
-  writeFileSync(file, 'const a = 1;\n');
-  const readAt = Date.parse('2026-12-03T15:00:00Z') / 1000;
-  utimesSync(file, readAt - 3600, readAt - 3600);
-  const path = writeTranscript(appData, CONV, [
-    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' },
-    planner(1, '2026-12-03T15:00:00Z', 10_000, 0, [{ name: 'view_file', args: { AbsolutePath: file, StartLine: 1, EndLine: 50 } }]),
-    { step_index: 2, type: 'VIEW_FILE', content: 'x'.repeat(4000) },
-    planner(3, '2026-12-03T15:00:10Z', 2_000, 10_000, []),
-  ]);
-  const env = envFor(root, { duplicateReadGuard: true });
-  const payload = {
-    conversationId: CONV,
-    transcriptPath: path,
-    hookEventName: 'PreToolUse',
-    toolCall: { id: 't1', name: 'view_file', args: { AbsolutePath: file, StartLine: 5, EndLine: 20 } },
-  };
-  const run = () => JSON.parse(execFileSync(process.execPath, [HOOK_SCRIPT, 'PreToolUse'], { input: JSON.stringify(payload), env, encoding: 'utf8' }));
-  const first = run();
+  mkdirSync(dirname(file));
+  writeFileSync(file, source('A'));
+  const path = readTranscript(root, [{ path: file, result: readResult(readFileSync(file, 'utf8'), { end: 50 }) }]);
+  const [live] = analyzeFile(path).liveReads;
+  assert.equal(live.turn, 2, 'turn 2 first held the result');
+  assert.equal(live.resultStep, 2, 'the step holding the result text');
+
+  const first = preToolUse(root, path, file);
   assert.equal(first.decision, 'deny');
   assert.match(first.reason, /a\.js lines 5-20 is already in your context from turn 2/);
-  assert.deepEqual(run(), PASS_THROUGH, 'retry goes through');
+  assert.deepEqual(preToolUse(root, path, file), PASS_THROUGH, 'retry goes through');
 
   // Other read tools and other events are untouched.
-  assert.deepEqual(runHook({ ...payload, toolCall: { name: 'list_dir', args: {} } }, { env }), PASS_THROUGH);
+  const env = envFor(root, { duplicateReadGuard: true });
+  assert.deepEqual(runHook({ conversationId: CONV, transcriptPath: path, hookEventName: 'PreToolUse', toolCall: { name: 'list_dir', args: {} } }, { env }), PASS_THROUGH);
+});
+
+test('PreToolUse end to end: a file changed after the read but before the next turn reads fresh', (t) => {
+  const root = tempRoot(t);
+  const file = join(root, 'a.js');
+  writeFileSync(file, source('A'));
+  const before = statSync(file);
+  const path = readTranscript(root, [{ path: file, result: readResult(readFileSync(file, 'utf8'), { end: 50 }) }]);
+  // Replaced right after the read, keeping the old timestamps (cp -p): only the text tells.
+  writeFileSync(file, source('B'));
+  utimesSync(file, before.atime, before.mtime);
+  assert.deepEqual(preToolUse(root, path, file), PASS_THROUGH);
+  assert.deepEqual(retriesLeft(root), [], 'no retry allowance spent on a fresh read');
+});
+
+test('PreToolUse end to end: identical reads in one batch that reach different files', { skip: NO_SYMLINKS }, (t) => {
+  const root = tempRoot(t);
+  writeFileSync(join(root, 'a.js'), source('A'));
+  writeFileSync(join(root, 'b.js'), source('B'));
+  const link = join(root, 'current.js');
+  // The batch reads current.js lines 1-50 twice: the first read opens A, then
+  // the link moves and the second opens B. The link is back at A afterwards.
+  repoint(link, 'a.js');
+  const first = readResult(readFileSync(link, 'utf8'), { end: 50 });
+  repoint(link, 'b.js');
+  const second = readResult(readFileSync(link, 'utf8'), { end: 50 });
+  repoint(link, 'a.js');
+  const path = readTranscript(root, [
+    { path: link, result: first },
+    { path: link, result: second },
+  ]);
+  assert.deepEqual(analyzeFile(path).liveReads.map((r) => r.resultStep), [3], 'the later copy (B) is the live one');
+
+  assert.deepEqual(preToolUse(root, path, link), PASS_THROUGH, 'the link reaches A; the live copy shows B');
+  assert.deepEqual(retriesLeft(root), []);
+  repoint(link, 'b.js');
+  assert.equal(preToolUse(root, path, link).decision, 'deny', 'the link reaches B, which the live copy shows');
+});
+
+test('PreToolUse end to end: on POSIX a filename with a backslash is its own file', { skip: process.platform === 'win32' && 'a Windows path cannot hold a backslash' }, (t) => {
+  const root = tempRoot(t);
+  mkdirSync(join(root, 'd'));
+  const slashed = join(root, 'd', 'a.js');
+  const backslashed = `${root}/d\\a.js`;
+  for (const p of [slashed, backslashed]) writeFileSync(p, source('A'));
+  assert.notEqual(statSync(slashed).ino, statSync(backslashed).ino, 'two files');
+  const path = readTranscript(root, [{ path: backslashed, result: readResult(readFileSync(backslashed, 'utf8'), { end: 50 }) }]);
+
+  assert.deepEqual(preToolUse(root, path, slashed), PASS_THROUGH, 'd/a.js holds the same text, but the copy came from d\\a.js');
+  assert.deepEqual(retriesLeft(root), []);
+  const blocked = preToolUse(root, path, backslashed);
+  assert.equal(blocked.decision, 'deny', 'd\\a.js is unchanged since the read');
+  assert.match(blocked.reason, /\] d\\a\.js lines 5-20 is already/);
+
+  // Edit the file with the backslash; d/a.js stays as it was.
+  writeFileSync(backslashed, source('B'));
+  assert.deepEqual(preToolUse(root, path, backslashed, { StartLine: 6, EndLine: 21 }), PASS_THROUGH);
+  assert.equal(readFileSync(slashed, 'utf8'), source('A'));
+});
+
+test('PreToolUse end to end: one batch reads d\\a.js and d/a.js; each is blocked once, then retried', { skip: process.platform === 'win32' && 'a Windows path cannot hold a backslash' }, (t) => {
+  const root = tempRoot(t);
+  mkdirSync(join(root, 'd'));
+  const slashed = join(root, 'd', 'a.js');
+  const backslashed = `${root}/d\\a.js`;
+  writeFileSync(slashed, source('A'));
+  writeFileSync(backslashed, source('B'));
+  const path = readTranscript(root, [
+    { path: backslashed, result: readResult(readFileSync(backslashed, 'utf8'), { end: 50 }) },
+    { path: slashed, result: readResult(readFileSync(slashed, 'utf8'), { end: 50 }) },
+  ]);
+  assert.equal(analyzeFile(path).liveReads.length, 2, 'both reads stay live');
+
+  assert.equal(preToolUse(root, path, backslashed).decision, 'deny');
+  assert.equal(preToolUse(root, path, slashed).decision, 'deny');
+  assert.deepEqual(preToolUse(root, path, backslashed), PASS_THROUGH, 'd\\a.js retried');
+  assert.deepEqual(preToolUse(root, path, slashed), PASS_THROUGH, 'd/a.js retried');
+  assert.deepEqual(retriesLeft(root), []);
+});
+
+test('PreToolUse end to end: a filename ending in a space is not its trimmed sibling', { skip: process.platform === 'win32' && 'Windows drops trailing spaces from filenames' }, (t) => {
+  const root = tempRoot(t);
+  const spaced = join(root, 'space.js ');
+  const plain = join(root, 'space.js');
+  for (const p of [spaced, plain]) writeFileSync(p, source('A'));
+  assert.notEqual(statSync(spaced).ino, statSync(plain).ino, 'two files');
+  const path = readTranscript(root, [{ path: spaced, result: readResult(readFileSync(spaced, 'utf8'), { end: 50 }) }]);
+  assert.equal(analyzeFile(path).liveReads[0].key, normalizeFilePath(spaced));
+  assert.ok(normalizeFilePath(spaced).endsWith('space.js '), 'the key keeps the space');
+
+  // Edit `space.js `; `space.js` keeps the text the copy shows.
+  writeFileSync(spaced, source('B'));
+  assert.deepEqual(preToolUse(root, path, spaced), PASS_THROUGH, 'the file the copy came from changed');
+  assert.deepEqual(preToolUse(root, path, plain), PASS_THROUGH, 'space.js holds that text, but the copy came from `space.js `');
+  // Even unedited: the host may trim the argument or not, so the guard cannot tell which file a fresh read opens.
+  writeFileSync(spaced, source('A'));
+  assert.deepEqual(preToolUse(root, path, spaced), PASS_THROUGH);
+  assert.deepEqual(retriesLeft(root), [], 'no retry allowance spent');
+});
+
+test('PreToolUse end to end: the copy is what the read opened, though the link moved around the open', { skip: NO_SYMLINKS }, (t) => {
+  const root = tempRoot(t);
+  writeFileSync(join(root, 'a.js'), source('A'));
+  writeFileSync(join(root, 'b.js'), source('B'));
+  const link = join(root, 'current.js');
+  repoint(link, 'a.js');
+
+  // PreToolUse for the original read sees the link at A and lets the read through.
+  const issued = readTranscript(root, [{ path: link }], { answered: false });
+  assert.deepEqual(preToolUse(root, issued, link, lines50), PASS_THROUGH);
+  // Between the hook and the open, the link moves to B; the read opens B; the link returns to A.
+  repoint(link, 'b.js');
+  const result = readResult(readFileSync(link, 'utf8'), { end: 50 });
+  repoint(link, 'a.js');
+  const path = readTranscript(root, [{ path: link, result }]);
+
+  assert.deepEqual(preToolUse(root, path, link), PASS_THROUGH, 'the link reaches A; the read returned B');
+  repoint(link, 'b.js');
+  assert.equal(preToolUse(root, path, link).decision, 'deny', 'the link reaches B, the file the read opened');
+});
+
+test('PreToolUse end to end: a parent directory swapped for another copy reads fresh', (t) => {
+  const root = tempRoot(t);
+  for (const [dir, text] of [['src', source('A')], ['src.next', source('B')]]) {
+    mkdirSync(join(root, dir));
+    writeFileSync(join(root, dir, 'a.js'), text);
+  }
+  const file = join(root, 'src', 'a.js');
+  const path = readTranscript(root, [{ path: file, result: readResult(readFileSync(file, 'utf8'), { end: 50 }) }]);
+  const swap = (from, to) => {
+    renameSync(join(root, 'src'), join(root, to));
+    renameSync(join(root, from), join(root, 'src'));
+  };
+  swap('src.next', 'src.old');
+  assert.deepEqual(preToolUse(root, path, file), PASS_THROUGH, 'another file sits at the path');
+  swap('src.old', 'src.next');
+  assert.equal(preToolUse(root, path, file).decision, 'deny', 'the original is back');
+});
+
+test('PreToolUse end to end: a FIFO at the path is not waited on', { skip: process.platform === 'win32' && 'no mkfifo on Windows' }, (t) => {
+  const root = tempRoot(t);
+  const file = join(root, 'a.js');
+  writeFileSync(file, source('A'));
+  const path = readTranscript(root, [{ path: file, result: readResult(readFileSync(file, 'utf8'), { end: 50 }) }]);
+  rmSync(file);
+  execFileSync('mkfifo', [file]);
+  assert.deepEqual(preToolUse(root, path, file), PASS_THROUGH);
 });
 
 test('duplicate read guard keeps a retry allowance per file range', () => {

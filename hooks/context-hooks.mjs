@@ -4,7 +4,7 @@
 // With none of an event's features on, the hook answers `{}` before reading
 // any transcript, so the plugin costs no injected tokens and next to no time.
 import { spawn } from 'node:child_process';
-import { appendFileSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +24,7 @@ import {
   readLineRange,
   readTranscriptSteps,
   refreshAccountUsage,
+  unquoteArg,
 } from '../sidecars/context_monitor/parser.mjs';
 import { atomicWriteJson, fmtPct, fmtTok, isDirectEntrypoint } from '../cli/shared.mjs';
 import { evaluateCompactionStatus } from '../skills/context-intelligence/scripts/inspect.mjs';
@@ -41,6 +42,8 @@ export const HEAVY_GROWTH_PER_TURN = 5_000;
 export const QUOTA_PRESSURE_REMAINING = 0.2;
 /** A blocked duplicate read retried within this window goes through. */
 export const RETRY_WINDOW_MS = 10 * 60_000;
+/** The guard compares files up to this size with the copy in context; larger ones are read again. */
+const COMPARE_MAX_BYTES = 16 * 1024 * 1024;
 
 const READ_TOOLS = new Set(['read_file', 'view_file']);
 /**
@@ -316,29 +319,77 @@ function rangeText(range) {
   return range.end != null ? ` lines ${range.start}-${range.end}` : ` from line ${range.start}`;
 }
 
-/** Wall-clock ms of a turn's request, or NaN. */
-function turnMs(snapshot, turnNumber) {
-  const t = (snapshot?.turns || []).find((x) => x.turn === turnNumber && !x.isCheckpoint);
-  return t?.createdAt ? Date.parse(t.createdAt) : NaN;
+/** The file a read call opens: its path argument as given, whitespace and all, or the path a file:// URL names. */
+function nativeReadPath(raw) {
+  const p = unquoteArg(raw);
+  if (!/^file:\/\//i.test(p)) return p;
+  try {
+    return fileURLToPath(p);
+  } catch {
+    return p.replace(/^file:\/\//i, '');
+  }
 }
 
-/** True when the file changed on disk after the turn that first held the read. */
-function changedOnDisk(path, sinceMs) {
-  if (!Number.isFinite(sinceMs)) return true;
+/** The file's text now, or null when `path` is not a regular file the guard can read in full. */
+function currentText(path) {
+  let fd;
   try {
-    // Transcript timestamps have one-second resolution.
-    return statSync(path).mtimeMs > sinceMs + 1000;
+    // Non-blocking, so a FIFO at the path cannot hold the hook waiting for a writer.
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > COMPARE_MAX_BYTES) return null;
+    return readFileSync(fd, 'utf-8');
   } catch {
-    return true;
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
+}
+
+// A text read's result: the host's Created At / Completed At stamps, then
+// `Showing lines S-E of N` and lines S to E as `<n>: <text>`, then a marker
+// when line E is the last and has no newline. An error, a binary or empty
+// file, or a read cut at the byte limit says something else.
+const SHOWN_RE = /^(?:(?:Created|Completed) At: [^\n]*\n)*Showing lines (\d+)-(\d+) of (\d+)\n/;
+const NO_FINAL_NEWLINE = '\n(no newline at end of file)';
+
+/**
+ * True when `copy`, the result text of a read the agent holds, is exactly what
+ * reading `range` of the file would show now that its contents are `text`.
+ * `sameRange`: the copy came from a read of this very range, which shows the
+ * same lines while the line count holds (a read is cut at a line limit, so a
+ * whole-file copy of a long file shows only its head, and so would this read).
+ * Otherwise the copy must show every line `range` asks for.
+ */
+function copyIsCurrent(copy, text, range, sameRange) {
+  const m = typeof copy === 'string' && text ? SHOWN_RE.exec(copy) : null;
+  if (!m) return false;
+  const [start, end, total] = [m[1], m[2], m[3]].map(Number);
+  const lines = text.split('\n');
+  const finalNewline = lines.at(-1) === '';
+  if (finalNewline) lines.pop();
+  if (lines.length !== total || start < 1 || start > end || end > total) return false;
+  if (!sameRange) {
+    const from = range?.start ?? 1;
+    if (from < start || from > total || Math.min(range?.end ?? total, total) > end) return false;
+  }
+  let shown = lines
+    .slice(start - 1, end)
+    .map((line, i) => `${start + i}: ${line}`)
+    .join('\n');
+  if (end === total && !finalNewline) shown += NO_FINAL_NEWLINE;
+  return copy.slice(m[0].length) === shown;
 }
 
 /**
  * Duplicate-read guard. Blocks a read whose exact range is already live (not
  * edited or re-read since) once; the same read retried goes through, so the
- * agent can never get stuck. Returns `{ output, state }`.
+ * agent can never get stuck. With `checkDisk`, it blocks only when the live
+ * read's result text in `steps` is exactly what this read would show of the
+ * file now: a change after that read, or a path that reached another file for
+ * it, lets the read through. Returns `{ output, state }`.
  */
-export function evaluatePreToolUse({ cfg, toolCall, snapshot, state, nowMs = Date.now(), checkDisk = true }) {
+export function evaluatePreToolUse({ cfg, toolCall, snapshot, steps = [], state, nowMs = Date.now(), checkDisk = true }) {
   const next = { ...emptyState(), ...state };
   // One retry allowance per file range, so blocking A then B never cancels A's.
   const retries = {};
@@ -350,8 +401,13 @@ export function evaluatePreToolUse({ cfg, toolCall, snapshot, state, nowMs = Dat
   if (!cfg.duplicateReadGuard || !READ_TOOLS.has(toolCall?.name)) return pass;
   const args = toolCall.args || {};
   const rawPath = readPathArg(args);
+  // Keyed as the parser keys live reads: on POSIX `d\a.js` and `d/a.js`, or
+  // `a.js ` and `a.js`, are two files with their own copies and retry allowances.
   const key = normalizeFilePath(rawPath);
-  if (!key) return pass;
+  // Whether the host trims a path's surrounding whitespace is unknown, so for
+  // such a path the guard cannot tell which file a fresh read would open.
+  const given = unquoteArg(rawPath);
+  if (!key || given !== given.trim()) return pass;
   const range = readLineRange(args);
   const sig = readSignature(key, range);
 
@@ -364,7 +420,11 @@ export function evaluatePreToolUse({ cfg, toolCall, snapshot, state, nowMs = Dat
   const live = (snapshot?.liveReads || []).filter((r) => r.key === key && rangeCovers(r.range, range));
   const hit = live[live.length - 1];
   if (!hit) return pass;
-  if (checkDisk && changedOnDisk(hit.path || key, turnMs(snapshot, hit.turn))) return pass;
+  if (checkDisk) {
+    const copy = Number.isInteger(hit.resultStep) ? steps[hit.resultStep]?.content : null;
+    const sameRange = readSignature(key, hit.range) === sig;
+    if (!copyIsCurrent(copy, currentText(nativeReadPath(rawPath)), range, sameRange)) return pass;
+  }
 
   next.retries = { ...retries, [sig]: nowMs };
   const reason =
@@ -480,8 +540,9 @@ function runHookInner(
 
   if (name === 'PreToolUse') {
     const st = statSync(found.path);
-    const snap = analyzeTranscriptSteps(readTranscriptSteps(found.path, st), st.size, st.mtimeMs);
-    const { output, state: next } = evaluatePreToolUse({ cfg, toolCall: payload.toolCall, snapshot: snap, state, nowMs });
+    const steps = readTranscriptSteps(found.path, st);
+    const snap = analyzeTranscriptSteps(steps, st.size, st.mtimeMs);
+    const { output, state: next } = evaluatePreToolUse({ cfg, toolCall: payload.toolCall, snapshot: snap, steps, state, nowMs });
     if (JSON.stringify(next) !== JSON.stringify(state)) saveHookState(conv, next, stateOpts);
     return output;
   }

@@ -59,7 +59,8 @@ function compactionSession({ pendingAtEnd = false } = {}) {
   lines.push({ step_index: i++, type: 'CHECKPOINT', status: 'DONE', output_tokens: 3_000 });
   if (pendingAtEnd) return parseTranscript(jsonl(lines));
   turn(20, 12_000, [view('/repo/a.js')]);
-  turn(30, 22_000, [view('/repo/c.js'), view('/repo\\a.js')]);
+  // Another spelling of /repo/a.js (on POSIX, /repo\a.js would name another file).
+  turn(30, 22_000, [view('/repo/c.js'), view('file:///repo//a.js')]);
   turn(40, 42_000, [editCall('/repo/b.js')]);
   turn(50, 42_100, [view('/repo/b.js')]);
   turn(60, 52_000, []);
