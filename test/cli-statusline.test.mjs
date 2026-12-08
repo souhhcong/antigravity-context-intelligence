@@ -980,12 +980,17 @@ test('seven-day window aliases count as weekly quota, not five-hour', (t) => {
   assert.ok(groupedLine.includes('Quota wk 10%'), groupedLine);
   assert.ok(!groupedLine.includes('5h'), groupedLine);
 
-  for (const alias of ['7d', '7day', '7days', '7-day', '7_days', '7 days', 'wk', 'wkly', 'weekly']) {
-    const fiveHour = { remaining_fraction: 0.6, reset_time_ms: reset };
-    const weekly = { remaining_fraction: 0.1, reset_time_ms: reset };
+  const fiveHour = { remaining_fraction: 0.6, reset_time_ms: reset };
+  const weekly = { remaining_fraction: 0.1, reset_time_ms: reset };
+  const viaWindow = (alias) => [
+    { group: '3p', window: '5h', ...fiveHour },
+    { group: '3p', window: alias, ...weekly },
+  ];
+  const tokenAliases = ['7d', '7day', '7days', '7-day', '7_days', '7 days', 'wk', 'wkly', 'weekly'];
+  for (const alias of [...tokenAliases, 'rolling7days', 'last7d']) {
     // Explicit window field, opaque-id array, map key, and a single bucket.
     for (const [kind, quota] of [
-      ['window', [{ group: '3p', window: '5h', ...fiveHour }, { group: '3p', window: alias, ...weekly }]],
+      ['window', viaWindow(alias)],
       ['id', [{ id: '3p_5h', ...fiveHour }, { id: `3p_${alias}`, ...weekly }]],
       ['map', { '3p_5h': fiveHour, [`3p_${alias}`]: { id: 'bucket-9', ...weekly } }],
     ]) {
@@ -995,6 +1000,11 @@ test('seven-day window aliases count as weekly quota, not five-hour', (t) => {
     assert.equal(single?.weekly?.remainingFraction, 0.1, `${alias} single`);
     assert.equal(single?.fiveHour, null, `${alias} single`);
   }
+  // A window field only names a window, so compact forms the base CLI read as
+  // weekly stay weekly there even when glued to other letters.
+  for (const alias of ['rolling7days', '7dRolling', 'P7D', 'wkRolling']) {
+    assert.equal(renderQuotaAlertViaCli(t, 'gpt-5', viaWindow(alias)), groupedLine, `${alias} window`);
+  }
 
   // Seven-day tokens inside opaque hex ids stay unrecognized (five-hour).
   for (const id of ['bucket-a7d9', '3f7d2a1b', 'wkspace-1']) {
@@ -1002,4 +1012,35 @@ test('seven-day window aliases count as weekly quota, not five-hour', (t) => {
     assert.equal(q?.fiveHour?.remainingFraction, 0.1, id);
     assert.equal(q?.weekly, null, id);
   }
+});
+
+test('a named Orchestrator bucket warns like the equivalent grouped Gemini payload', (t) => {
+  const reset = Date.now() + 3_600_000;
+  const grouped = {
+    groups: {
+      gemini: { fiveHour: { remainingFraction: 0.1, resetTimeMs: reset } },
+      '3p': { fiveHour: { remainingFraction: 0.9, resetTimeMs: reset } },
+    },
+  };
+  const bucket = (remaining_fraction, extra = {}) => ({ ...extra, remaining_fraction, reset_time_ms: reset });
+  for (const [model, want] of [
+    ['Orchestrator', '! Quota 5h 10%'],
+    ['claude-sonnet-4-5', ''],
+  ]) {
+    const groupedLine = renderQuotaAlertViaCli(t, model, grouped);
+    assert.equal(groupedLine, want, `${model} grouped`);
+    for (const [kind, quota] of [
+      ['map', { 'orchestrator-5h': bucket(0.1), '3p': bucket(0.9) }],
+      ['map behind opaque id', { 'orchestrator-5h': bucket(0.1, { id: 'bucket-16' }), '3p': bucket(0.9) }],
+      ['array name', [bucket(0.1, { id: 'bucket-16', name: 'Orchestrator' }), bucket(0.9, { id: '3p' })]],
+    ]) {
+      assert.equal(renderQuotaAlertViaCli(t, model, quota), groupedLine, `${model} ${kind}`);
+    }
+  }
+  // Third-party names still win over the Orchestrator prefix.
+  const plannedByClaude = normalizeIncomingQuota(
+    [bucket(0.9, { group: 'gemini' }), bucket(0.1, { name: 'Orchestrator (Claude Opus)' })],
+    'claude-opus-4-5',
+  );
+  assert.equal(plannedByClaude?.fiveHour?.remainingFraction, 0.1);
 });

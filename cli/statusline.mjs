@@ -237,6 +237,10 @@ function quotaGroupForTag(raw) {
   if (/claude|anthropic|opus|sonnet|haiku/.test(tag)) return '3p';
   if (/gemini|google/.test(tag)) return 'gemini';
   if (/openai|gpt|codex|(?:^|[^a-z0-9])(?:3p|o[134])(?:[^a-z0-9]|$)/.test(tag)) return '3p';
+  // quotaGroupForModel puts every non-third-party model, including a plain
+  // 'Orchestrator', in Gemini's group. Third-party names are checked first, so
+  // 'Orchestrator (Claude ...)' stays '3p'.
+  if (/orchestrat/.test(tag)) return 'gemini';
   return '';
 }
 
@@ -255,10 +259,18 @@ function inferBucketGroup(bucket) {
   return '';
 }
 
-function quotaWindowForTag(raw) {
+// A window field only ever names a window, so any 7d/wk/week substring counts
+// (e.g. 'rolling7days', '7dRolling').
+const WEEKLY_WINDOW_RE = /week|wk|7\s*[-_]?\s*d/;
+// Ids, map keys, labels and names may be opaque, so a 7d/wk token there must
+// not continue a hex run (e.g. '3f7d2a1b'). A word before it is fine
+// (e.g. 'rolling7days', 'last_7d').
+const WEEKLY_TOKEN_RE = /week|(?:^|[^a-f0-9])(?:7\s*[-_]?\s*d(?:ays?)?|wk(?:ly)?)(?:[^a-z0-9]|$)/;
+
+function quotaWindowForTag(raw, weeklyRe) {
   const tag = typeof raw === 'string' ? raw.toLowerCase() : '';
   if (!tag) return '';
-  if (/week|(?:^|[^a-z0-9])(?:7\s*[-_]?\s*d(?:ays?)?|wk(?:ly)?)(?:[^a-z0-9]|$)/.test(tag)) return 'weekly';
+  if (weeklyRe.test(tag)) return 'weekly';
   if (/hour|five|(?:^|[^a-z0-9])5\s*h(?:rs?)?(?:[^a-z0-9]|$)/.test(tag)) return 'fiveHour';
   return '';
 }
@@ -267,8 +279,10 @@ function quotaWindowForTag(raw) {
 // names a window decides, so an opaque id does not hide a weekly label.
 // Unrecognized buckets count as five-hour.
 function inferBucketWindow(bucket) {
-  for (const field of ['window', 'id', MAP_KEY, 'label', 'name']) {
-    const win = quotaWindowForTag(bucket[field]);
+  const explicit = quotaWindowForTag(bucket.window, WEEKLY_WINDOW_RE);
+  if (explicit) return explicit;
+  for (const field of ['id', MAP_KEY, 'label', 'name']) {
+    const win = quotaWindowForTag(bucket[field], WEEKLY_TOKEN_RE);
     if (win) return win;
   }
   return 'fiveHour';
