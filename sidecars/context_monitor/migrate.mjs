@@ -22,7 +22,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findAgyBinary } from './parser.mjs';
 import { PLUGIN_NAME, installPath } from './updates.mjs';
@@ -174,22 +174,134 @@ export function settingsStillReferenceLegacy({ home = homedir(), readFile = read
   });
 }
 
-function rewriteStrings(value) {
-  if (typeof value === 'string') return rewriteLegacyPaths(value);
-  if (Array.isArray(value)) return value.map(rewriteStrings);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, rewriteStrings(v)]));
+const PATH_ROOT_RE = /^(?:[\\/]|~[\\/]|[a-z]:[\\/]|\\\\|\$(?:HOME|\{HOME\}|env:USERPROFILE)[\\/]|%USERPROFILE%[\\/]|file:\/\/)/i;
+
+/**
+ * Quote character wrapping `index` in `str` when the quoted span itself begins
+ * with a path (e.g. `"/Users/u/.../cli/my wrapper.mjs"`), else null. A shell
+ * command string like `bash -c "node ~/.gemini/.../cli/statusline.mjs --lines 2"`
+ * returns null so flags after the path aren't treated as part of the filename.
+ */
+function enclosingPathQuote(str, index) {
+  let quote = null;
+  let quoteStart = -1;
+  for (let i = 0; i < index; i++) {
+    const ch = str[i];
+    if (quote === null) {
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        quoteStart = i;
+      } else if (ch === '\\' && i + 1 < index && (str[i + 1] === '"' || str[i + 1] === "'" || str[i + 1] === '\\')) {
+        i++;
+      }
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '\\' && i + 1 < index && str[i + 1] === '"') {
+      i++;
+    } else if (ch === '"') {
+      quote = null;
+    }
+  }
+  if (!quote) return null;
+  const before = str.slice(quoteStart + 1, index);
+  return before === '' || PATH_ROOT_RE.test(before) ? quote : null;
+}
+
+/**
+ * Relative path inside the plugin folder after a LEGACY_PATH_RE match, or ''
+ * when the match ends at the plugin folder itself.
+ */
+function extractLegacySubpath(str, matchIndex, matchEnd, matchedPrefix) {
+  const lead = str[matchEnd];
+  if (lead !== '/' && lead !== '\\') return '';
+  const quote = enclosingPathQuote(str, matchIndex);
+  const windowsPath = matchedPrefix.includes('\\');
+  let raw = '';
+  for (let i = matchEnd + 1; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === quote) break;
+      if (quote === '"' && !windowsPath && ch === '\\' && i + 1 < str.length && (str[i + 1] === '"' || str[i + 1] === '\\')) {
+        raw += str[++i];
+        continue;
+      }
+      raw += ch;
+    } else {
+      if (!windowsPath && ch === '\\' && i + 1 < str.length && /[\s"'`;|&<>()]/.test(str[i + 1])) {
+        raw += str[++i];
+        continue;
+      }
+      if (/[\s"'`;|&<>()\r\n]/.test(ch)) break;
+      raw += ch;
+    }
+  }
+  return raw;
+}
+
+function targetExists(targetRoot, subpath) {
+  const base = resolve(targetRoot);
+  const trailingSlash = /[\\/]$/.test(subpath);
+  const clean = subpath.replace(/[\\/]+$/, '');
+  if (clean === '') {
+    try {
+      return statSync(base).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+  const candidate = resolve(base, ...clean.split(/[\\/]+/));
+  const rel = relative(base, candidate);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+  try {
+    const st = statSync(candidate);
+    return trailingSlash ? st.isDirectory() : true;
+  } catch {
+    return false;
+  }
+}
+
+function rewriteVerifiedString(str, targetRoot, unresolved) {
+  const matches = [...str.matchAll(LEGACY_PATH_RE)];
+  if (!matches.length) return { value: str, changed: false };
+  const missing = [];
+  for (const m of matches) {
+    const subpath = extractLegacySubpath(str, m.index, m.index + m[0].length, m[1]);
+    if (!targetExists(targetRoot, subpath)) {
+      missing.push(subpath ? subpath.replace(/\\/g, '/') : PLUGIN_NAME);
+    }
+  }
+  if (missing.length) {
+    for (const item of missing) unresolved.add(item);
+    return { value: str, changed: false };
+  }
+  const value = rewriteLegacyPaths(str);
+  return { value, changed: value !== str };
+}
+
+function rewriteStrings(value, targetRoot, state) {
+  if (typeof value === 'string') {
+    const res = rewriteVerifiedString(value, targetRoot, state.unresolved);
+    if (res.changed) state.changed = true;
+    return res.value;
+  }
+  if (Array.isArray(value)) return value.map((item) => rewriteStrings(item, targetRoot, state));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, rewriteStrings(v, targetRoot, state)]));
+  }
   return value;
 }
 
 /**
- * Repoints old-install paths in agy's settings files. A file that doesn't
- * parse as plain JSON is left untouched (and still counts as referencing the
- * old install if its text does). The first rewrite keeps a .bak copy.
- * Returns { rewritten: [paths], stillReferenced: [paths] }.
+ * Repoints old-install paths in agy's settings files when the replacement
+ * target exists in the new install. A file that doesn't parse as plain JSON,
+ * or references a path missing from the new install, is left untouched (and
+ * still counts as referencing the old install). The first rewrite keeps a .bak
+ * copy. Returns { rewritten: [paths], stillReferenced: [paths], unresolved: [targets] }.
  */
-export function migrateSettings({ home = homedir(), readFile = readFileSync } = {}) {
+export function migrateSettings({ home = homedir(), readFile = readFileSync, targetRoot = installPath({ home }) } = {}) {
   const rewritten = [];
   const stillReferenced = [];
+  const unresolved = new Set();
   for (const path of settingsPaths({ home })) {
     let target;
     let text;
@@ -213,7 +325,12 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync } = 
       stillReferenced.push(path);
       continue;
     }
-    const next = rewriteStrings(data);
+    const state = { changed: false, unresolved };
+    const next = rewriteStrings(data, targetRoot, state);
+    if (!state.changed) {
+      stillReferenced.push(path);
+      continue;
+    }
     const out = `${JSON.stringify(next, null, 2)}\n`;
     try {
       const backup = `${path}.${LEGACY_PLUGIN_NAME}.bak`;
@@ -232,7 +349,7 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync } = 
     }
     if (referencesLegacy(out)) stillReferenced.push(path);
   }
-  return { rewritten, stillReferenced };
+  return { rewritten, stillReferenced, unresolved: [...unresolved] };
 }
 
 /**
@@ -406,10 +523,13 @@ export async function runMigration({
       return record('waiting', `kept the disabled old copy: couldn't copy ${data.failed.join(', ')}`);
     }
 
-    const settings = migrateSettings({ home });
+    const settings = migrateSettings({ home, targetRoot: root });
     steps.push({ step: 'settings', ...settings });
     if (settings.stillReferenced.length) {
-      return record('waiting', `kept the disabled old copy: ${settings.stillReferenced.join(', ')} still points into it`);
+      const missing = settings.unresolved.length
+        ? ` (missing in ${PLUGIN_NAME}: ${settings.unresolved.join(', ')})`
+        : '';
+      return record('waiting', `kept the disabled old copy: ${settings.stillReferenced.join(', ')} still points into it${missing}`);
     }
 
     // agy may have saved settings pointing into the old copy since step 3.

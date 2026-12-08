@@ -2269,12 +2269,16 @@ export function findAgyBinary({ env = process.env, home = homedir(), platform = 
   const exe = platform === 'win32' ? 'agy.exe' : 'agy';
   const candidates = [
     join(home, '.local', 'bin', exe),
+    join(home, '.gemini', 'bin', exe),
     join(home, '.antigravity', 'bin', exe),
-    '/opt/homebrew/bin/agy',
-    '/usr/local/bin/agy',
+    ...(platform === 'win32' ? [] : ['/opt/homebrew/bin/agy', '/usr/local/bin/agy']),
   ];
   for (const p of candidates) {
-    if (existsSync(p)) return p;
+    try {
+      if (statSync(p).isFile()) return p;
+    } catch {
+      // Missing or unreadable candidate; try the next one.
+    }
   }
   return exe;
 }

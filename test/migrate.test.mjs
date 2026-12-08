@@ -23,6 +23,7 @@ import {
   startMigration,
   statePath,
 } from '../sidecars/context_monitor/migrate.mjs';
+import { findAgyBinary } from '../sidecars/context_monitor/parser.mjs';
 import { PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
 
 const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
@@ -33,13 +34,15 @@ function setup(t, { legacy = 'ours' } = {}) {
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const plugins = join(home, '.gemini', 'config', 'plugins');
   const root = join(plugins, PLUGIN_NAME);
-  mkdirSync(root, { recursive: true });
+  mkdirSync(join(root, 'cli'), { recursive: true });
   writeFileSync(join(root, 'plugin.json'), JSON.stringify({ name: PLUGIN_NAME, version: '2.0.0', repository: OUR_REPOS[0] }));
+  writeFileSync(join(root, 'cli', 'statusline.mjs'), '');
   const old = legacyPath({ home });
   if (legacy === 'ours' || legacy === 'ours-old-url' || legacy === 'foreign') {
-    mkdirSync(old, { recursive: true });
+    mkdirSync(join(old, 'cli'), { recursive: true });
     const repository = legacy === 'foreign' ? 'https://github.com/someone-else/context-monitor' : legacy === 'ours' ? OUR_REPOS[0] : `${OUR_REPOS[1]}.git`;
     writeFileSync(join(old, 'plugin.json'), JSON.stringify({ name: LEGACY_PLUGIN_NAME, version: '1.4.1', repository }));
+    writeFileSync(join(old, 'cli', 'statusline.mjs'), '');
   } else if (legacy === 'linked') {
     const checkout = join(home, 'checkout');
     mkdirSync(checkout, { recursive: true });
@@ -123,18 +126,18 @@ test('migrateSettings rewrites the statusline once, keeps a backup and every oth
   const original = { statusLine: { type: 'command', command: USER_STATUSLINE, enabled: true, stack_with_default: true }, trustedWorkspaces: ['/Users/u'] };
   writeFileSync(file, JSON.stringify(original, null, 2));
   const res = migrateSettings({ home });
-  assert.deepEqual(res, { rewritten: [file], stillReferenced: [] });
+  assert.deepEqual(res, { rewritten: [file], stillReferenced: [], unresolved: [] });
   const after = JSON.parse(readFileSync(file, 'utf8'));
   assert.deepEqual(after, { ...original, statusLine: { ...original.statusLine, command: rewriteLegacyPaths(USER_STATUSLINE) } });
   assert.deepEqual(JSON.parse(readFileSync(`${file}.${LEGACY_PLUGIN_NAME}.bak`, 'utf8')), original);
   // Nothing left to change: a second run is a no-op and the backup stays the original.
-  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [] });
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [], unresolved: [] });
   assert.deepEqual(JSON.parse(readFileSync(`${file}.${LEGACY_PLUGIN_NAME}.bak`, 'utf8')), original);
 
   // A file that isn't plain JSON is never rewritten, and keeps the old copy needed.
   const jsonc = `// mine\n{ "statusLine": { "command": "node ~/.gemini/config/plugins/context-monitor/cli/statusline.mjs" }, }\n`;
   writeFileSync(file, jsonc);
-  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [file] });
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [file], unresolved: [] });
   assert.equal(readFileSync(file, 'utf8'), jsonc);
 });
 
@@ -269,7 +272,7 @@ test('settings that cannot be read keep the old copy; Windows paths match in any
   const denied = () => {
     throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
   };
-  assert.deepEqual(migrateSettings({ home, readFile: denied }), { rewritten: [], stillReferenced: [file] });
+  assert.deepEqual(migrateSettings({ home, readFile: denied }), { rewritten: [], stillReferenced: [file], unresolved: [] });
   const win = 'node C:\\Users\\U\\.GEMINI\\Config\\Plugins\\CONTEXT-MONITOR\\cli\\statusline.mjs';
   assert.equal(referencesLegacy(win), true);
   assert.equal(rewriteLegacyPaths(win), 'node C:\\Users\\U\\.GEMINI\\Config\\Plugins\\context-intelligence\\cli\\statusline.mjs');
@@ -285,7 +288,7 @@ test('the settings rewrite keeps the file private and writes through a symlink',
   chmodSync(real, 0o600);
   const file = join(dir, 'settings.json');
   symlinkSync(real, file);
-  assert.deepEqual(migrateSettings({ home }), { rewritten: [file], stillReferenced: [] });
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [file], stillReferenced: [], unresolved: [] });
   assert.equal(lstatSync(file).isSymbolicLink(), true, 'the link is kept');
   assert.match(JSON.parse(readFileSync(real, 'utf8')).statusLine.command, /plugins\/context-intelligence\//);
   assert.equal(statSync(real).mode & 0o777, 0o600);
@@ -351,7 +354,7 @@ test('settings JSON is checked after decoding, so an escaped slash still counts'
   const file = join(dir, 'settings.json');
   writeFileSync(file, '{"statusLine":{"command":"node \\/Users\\/u\\/.gemini\\/config\\/plugins\\/context-monitor\\/cli\\/statusline.mjs"}}');
   assert.equal(settingsStillReferenceLegacy({ home }), true);
-  assert.deepEqual(migrateSettings({ home }), { rewritten: [file], stillReferenced: [] });
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [file], stillReferenced: [], unresolved: [] });
   assert.match(JSON.parse(readFileSync(file, 'utf8')).statusLine.command, /plugins\/context-intelligence\/cli/);
   assert.equal(settingsStillReferenceLegacy({ home }), false);
   const denied = () => {
@@ -395,7 +398,7 @@ test('the settings rewrite keeps the exact mode, whatever the umask', { skip: pr
   chmodSync(file, 0o664);
   const prev = process.umask(0o077);
   try {
-    assert.deepEqual(migrateSettings({ home }), { rewritten: [file], stillReferenced: [] });
+    assert.deepEqual(migrateSettings({ home }), { rewritten: [file], stillReferenced: [], unresolved: [] });
   } finally {
     process.umask(prev);
   }
@@ -471,4 +474,103 @@ test('plugin_data kept elsewhere through a link is copied, and private folders s
   assert.deepEqual(res.failed, []);
   assert.equal(readFileSync(join(data, PLUGIN_NAME, 'hooks', 'a.json'), 'utf8'), 'old');
   assert.equal(statSync(join(data, PLUGIN_NAME, 'hooks')).mode & 0o777, 0o700);
+});
+
+test('findAgyBinary finds the desktop binary in ~/.gemini/bin and runMigration uses it', async (t) => {
+  const { home, root } = setup(t);
+  const exe = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  const desktopBin = join(home, '.gemini', 'bin', exe);
+  // A directory at the candidate path is skipped, not treated as a binary.
+  mkdirSync(desktopBin, { recursive: true });
+  assert.notEqual(findAgyBinary({ env: {}, home }), desktopBin);
+  rmSync(desktopBin, { recursive: true });
+
+  mkdirSync(join(home, '.gemini', 'bin'), { recursive: true });
+  writeFileSync(desktopBin, '');
+  assert.equal(findAgyBinary({ env: {}, home }), desktopBin);
+
+  // ~/.local/bin still takes precedence when both exist.
+  const localBin = join(home, '.local', 'bin', exe);
+  mkdirSync(join(home, '.local', 'bin'), { recursive: true });
+  writeFileSync(localBin, '');
+  assert.equal(findAgyBinary({ env: {}, home }), localBin);
+  rmSync(localBin);
+
+  // Windows candidate uses agy.exe under ~/.gemini/bin.
+  const winHome = mkdtempSync(join(tmpdir(), 'agy-win-bin-'));
+  t.after(() => rmSync(winHome, { recursive: true, force: true }));
+  const winDesktopBin = join(winHome, '.gemini', 'bin', 'agy.exe');
+  mkdirSync(join(winHome, '.gemini', 'bin'), { recursive: true });
+  writeFileSync(winDesktopBin, '');
+  assert.equal(findAgyBinary({ env: {}, home: winHome, platform: 'win32' }), winDesktopBin);
+
+  // runMigration without explicit agyBin invokes ~/.gemini/bin/agy.
+  const bins = [];
+  const agy = fakeAgy({ home });
+  const execFileImpl = (bin, args, opts, cb) => {
+    bins.push(bin);
+    return agy.execFileImpl(bin, args, opts, cb);
+  };
+  const res = await runMigration({ root, home, env: {}, execFileImpl, nowMs: 5 });
+  assert.equal(res.status, 'done', res.detail);
+  assert.deepEqual(bins, [desktopBin, desktopBin]);
+});
+
+test('migrateSettings and runMigration keep the old copy disabled when a custom target is missing', async (t) => {
+  const { home, root, old } = setup(t);
+  const wrapper = join(old, 'cli', 'statusline-local.mjs');
+  writeFileSync(wrapper, '// user custom wrapper');
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+  const original = JSON.stringify({
+    statusLine: { command: 'node ~/.gemini/config/plugins/context-monitor/cli/statusline-local.mjs --lines 2' },
+  });
+  writeFileSync(file, original);
+
+  const res = migrateSettings({ home });
+  assert.deepEqual(res, { rewritten: [], stillReferenced: [file], unresolved: ['cli/statusline-local.mjs'] });
+  assert.equal(readFileSync(file, 'utf8'), original, 'settings.json is untouched');
+  assert.equal(existsSync(`${file}.${LEGACY_PLUGIN_NAME}.bak`), false, 'no backup created when nothing changed');
+
+  const agy = fakeAgy({ home });
+  const run = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+  assert.equal(run.status, 'waiting', run.detail);
+  assert.match(run.detail, /cli\/statusline-local\.mjs/);
+  assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`], 'never uninstalls while wrapper is unresolved');
+  assert.equal(existsSync(wrapper), true, 'the custom wrapper in the old folder survives');
+  const settingsStep = run.steps.find((s) => s.step === 'settings');
+  assert.deepEqual(settingsStep?.unresolved, ['cli/statusline-local.mjs']);
+});
+
+test('migrateSettings target verification handles quoted paths, shell commands, and multi-path strings', (t) => {
+  const { home } = setup(t);
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+
+  // Quoted custom path with spaces is kept untouched and reported.
+  writeFileSync(file, JSON.stringify({ statusLine: { command: 'node "/Users/u/.gemini/config/plugins/context-monitor/cli/statusline local.mjs" --lines 2' } }));
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [file], unresolved: ['cli/statusline local.mjs'] });
+
+  // POSIX backslash-escaped space is kept untouched and reported.
+  writeFileSync(file, JSON.stringify({ statusLine: { command: 'node ~/.gemini/config/plugins/context-monitor/cli/statusline\\ local.mjs --lines 2' } }));
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [file], unresolved: ['cli/statusline local.mjs'] });
+
+  // Quoted shell command with flags rewrites when the target exists, and skips when it does not.
+  writeFileSync(file, JSON.stringify({ statusLine: { command: 'bash -c "node ~/.gemini/config/plugins/context-monitor/cli/statusline-local.mjs --lines 2"' } }));
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [file], unresolved: ['cli/statusline-local.mjs'] });
+
+  writeFileSync(file, JSON.stringify({ statusLine: { command: 'bash -c "node ~/.gemini/config/plugins/context-monitor/cli/statusline.mjs --lines 2"' } }));
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [file], stillReferenced: [], unresolved: [] });
+  assert.equal(
+    JSON.parse(readFileSync(file, 'utf8')).statusLine.command,
+    'bash -c "node ~/.gemini/config/plugins/context-intelligence/cli/statusline.mjs --lines 2"',
+  );
+
+  // A single string with both a valid target and a missing target is never half-rewritten.
+  const mixed = 'node ~/.gemini/config/plugins/context-monitor/cli/statusline-local.mjs --fallback ~/.gemini/config/plugins/context-monitor/cli/statusline.mjs';
+  writeFileSync(file, JSON.stringify({ statusLine: { command: mixed } }));
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [file], unresolved: ['cli/statusline-local.mjs'] });
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).statusLine.command, mixed);
 });
