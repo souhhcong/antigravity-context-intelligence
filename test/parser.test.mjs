@@ -1447,6 +1447,93 @@ test('delegation after a planner switch counts only execution turns, priced at t
   // 100K on Opus ($5) + 100K on Neon ($4) = $0.90, versus 200K on Hydrogen = $0.25.
   close(d2.executorAtOrchestratorCost, 0.9);
   close(d2.saved, 0.65);
+
+  // A model that executed for one planner and later delegates itself: its
+  // executor turn is in executorCost, not in the planners' own subtotal.
+  const roles = parseTranscript(
+    [
+      user(0),
+      turn(1, 'claude-opus-4-6', 10_000, delegate),
+      turn(2, 'gemini-4-hydrogen-high', 100_000),
+      user(3),
+      turn(4, 'gemini-4-hydrogen-high', 10_000, delegate),
+      turn(5, 'gemini-4-neon-high', 100_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(roles.turns.map((t) => t.delegatedBy), [undefined, 1, undefined, 3]);
+  const d3 = roles.cost.delegation;
+  assert.equal(d3.executorTurns, 2);
+  assert.deepEqual(d3.orchestrators.sort(), ['Claude Opus 4.6', 'Orchestrator (Gemini 4 Hydrogen)']);
+  // Planning: 10K on Opus ($0.05) + 10K on Hydrogen ($0.0125).
+  close(d3.orchestratorCost, 0.0625);
+  // Execution: 100K on Hydrogen ($0.125) + 100K on Neon ($0.40).
+  close(d3.executorCost, 0.525);
+  close(roles.cost.total, d3.orchestratorCost + d3.executorCost);
+});
+
+test('delegation survives a compaction between exit_plan_mode and the executor turns', () => {
+  const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const turn = (i, model, input, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 0, ...extra });
+  const system = (i) => JSON.stringify({ step_index: i, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'plan approved' });
+  const checkpoint = (i) =>
+    JSON.stringify({ step_index: i, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', output_tokens: 3_000, content: 'summary' });
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+
+  // As in a real Antigravity session: Neon approves the plan, the context is
+  // compacted, then Hydrogen executes with no user input in between.
+  const res = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      system(2),
+      checkpoint(3),
+      turn(4, 'gemini-4-hydrogen-high', 32_000),
+      turn(5, 'gemini-4-hydrogen-high', 32_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(
+    res.turns.map((t) => [t.modelName, t.delegatedBy]),
+    [
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+      ['Gemini 4 Hydrogen', 1],
+      ['Gemini 4 Hydrogen', 1],
+    ],
+  );
+  assert.equal(res.plannerModelName, 'Orchestrator (Gemini 4 Neon)');
+  assert.equal(res.executorModelName, 'Gemini 4 Hydrogen');
+  const d = res.cost.delegation;
+  assert.equal(d.executorTurns, 2);
+  // 64K new input: $0.08 on Hydrogen vs $0.256 on Neon.
+  close(d.executorCost, 0.08);
+  close(d.saved, 0.176);
+
+  // User input after the compaction hands control back to the planner.
+  const back = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      turn(2, 'gemini-4-hydrogen-high', 32_000),
+      checkpoint(3),
+      user(4),
+      turn(5, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(back.turns.map((t) => t.delegatedBy), [undefined, 1, undefined]);
+  assert.equal(back.cost.delegation.executorTurns, 1);
+
+  // So does enter_plan_mode before the compaction.
+  const replan = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      turn(2, 'gemini-4-hydrogen-high', 32_000, { tool_calls: [{ name: 'enter_plan_mode' }] }),
+      checkpoint(3),
+      turn(4, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(replan.turns.map((t) => t.delegatedBy), [undefined, 1, undefined]);
+  assert.equal(replan.cost.delegation.executorTurns, 1);
 });
 
 test('a small same-model drop served from cache is not a compaction and keeps the growth window', () => {

@@ -391,6 +391,25 @@ test('computeCostSummary prices turns, cache savings, drops and the Orchestrator
   // Hydrogen 1M at Opus (5) + 1M at Neon (4) = 9, versus 2 on Hydrogen.
   close(twoPlanners.delegation.executorAtOrchestratorCost, 9);
   close(twoPlanners.delegation.saved, 7);
+
+  // Hydrogen executes for Opus, then plans and delegates to Neon: the
+  // planners' own subtotal leaves out Hydrogen's executor turn.
+  const roleChange = computeCostSummary(
+    [
+      t(1, 'claude-opus-4-6', 'Claude Opus 4.6', 1_000_000, 0, 0),
+      t(2, 'gemini-4-hydrogen-high', 'Orchestrator (Gemini 4 Hydrogen)', 1_000_000, 0, 0, { delegatedBy: 1 }),
+      t(3, 'gemini-4-hydrogen-high', 'Orchestrator (Gemini 4 Hydrogen)', 1_000_000, 0, 0),
+      t(4, 'gemini-4-neon-high', 'Gemini 4 Neon', 1_000_000, 0, 0, { delegatedBy: 3 }),
+    ],
+    { overrides },
+  );
+  const rd = roleChange.delegation;
+  assert.equal(rd.executorTurns, 2);
+  assert.deepEqual(rd.orchestrators.sort(), ['Claude Opus 4.6', 'Orchestrator (Gemini 4 Hydrogen)']);
+  // Opus 1M×5 + Hydrogen's planning 1M×1 = 6; Hydrogen's executor turn (1) is not the planners' own.
+  close(rd.orchestratorCost, 6);
+  close(rd.executorCost, 5);
+  close(roleChange.total, rd.orchestratorCost + rd.executorCost);
 });
 
 test('loadPricingOverrides reads the pricing file named by AGY_CTX_PRICING_FILE', () => {

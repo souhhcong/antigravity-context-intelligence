@@ -1865,6 +1865,12 @@ export function computeCostSummary(turns = [], { overrides = {} } = {}) {
   for (const t of turns || []) {
     if (t && Number.isFinite(t.turn)) byTurn.set(t.turn, t);
   }
+  // The planner turn that handed t to a different model, if any.
+  const delegatorOf = (t) => {
+    if (t.delegatedBy == null) return null;
+    const planner = byTurn.get(t.delegatedBy);
+    return planner?.model && formatModelName(planner.model) !== formatModelName(t.model) ? planner : null;
+  };
   const plannerNames = new Set();
   const executorNames = new Set();
   let lastPlanner = '';
@@ -1872,9 +1878,9 @@ export function computeCostSummary(turns = [], { overrides = {} } = {}) {
   let executorAtOrch = 0;
   let executorTurns = 0;
   for (const t of turns || []) {
-    if (!t || t.isCheckpoint || !t.model || t.delegatedBy == null) continue;
-    const planner = byTurn.get(t.delegatedBy);
-    if (!planner?.model || formatModelName(planner.model) === formatModelName(t.model)) continue;
+    if (!t || t.isCheckpoint || !t.model) continue;
+    const planner = delegatorOf(t);
+    if (!planner) continue;
     const p = pricingOf(t.model);
     const plannerPricing = pricingOf(planner.model);
     if (!p || !plannerPricing) continue;
@@ -1887,12 +1893,19 @@ export function computeCostSummary(turns = [], { overrides = {} } = {}) {
   }
   let delegation = null;
   if (executorTurns > 0) {
-    const orchestrators = models.filter((m) => plannerNames.has(m.modelName));
+    // The delegating models' own spend: every turn on them except the ones
+    // they ran as another planner's executor, which executorCost already holds.
+    let orchestratorCost = 0;
+    for (const t of turns) {
+      if (!t || t.isCheckpoint || !t.model || !plannerNames.has(t.modelName || t.model) || delegatorOf(t)) continue;
+      const p = pricingOf(t.model);
+      if (p) orchestratorCost += priceTurn(t, p);
+    }
     delegation = {
       orchestrator: lastPlanner,
-      orchestrators: orchestrators.map((m) => m.modelName),
+      orchestrators: models.filter((m) => plannerNames.has(m.modelName)).map((m) => m.modelName),
       executors: models.filter((m) => executorNames.has(m.modelName)).map((m) => m.modelName),
-      orchestratorCost: orchestrators.reduce((a, m) => a + m.cost, 0),
+      orchestratorCost,
       executorCost,
       executorTurns,
       executorAtOrchestratorCost: executorAtOrch,
@@ -2816,7 +2829,9 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
         (Number.isFinite(step.output_tokens) && step.output_tokens > 0) ||
         (typeof step.content === 'string' && step.content.length > 0);
       if (!done) continue;
-      inExecutionPhase = false;
+      // Compaction is not a mode change: when it lands mid-execution the
+      // executor resumes the same plan, so the phase and its delegator carry
+      // over. User input or enter_plan_mode ends the phase.
       compactionCount += 1;
       lastByModelPhase.clear();
       lastCtxByModel.clear();
