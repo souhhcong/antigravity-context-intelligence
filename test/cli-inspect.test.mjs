@@ -313,16 +313,18 @@ test('the CLI falls back to the model window when context ran well past the auto
   assert.doesNotMatch(formatReportText(report), /auto-compacts here/);
 });
 
-test('without --conversation the CLI reports the most recent non-subagent session', (t) => {
+// A temporary app data dir that session discovery is limited to, as Antigravity
+// does for its sidecar. Otherwise "latest" is whichever session on this machine
+// is newest; under WSL that includes the Windows profile, whatever HOME says.
+function autoSelectFixture(t) {
   const root = makeTempDir();
   t.after(() => {
     clearParserCaches();
     rmSync(root, { recursive: true, force: true });
   });
   const appDataDir = join(root, 'antigravity');
-  const older = 'aaaaaaaa-1111-2222-3333-444444444444';
-  const latest = 'bbbbbbbb-1111-2222-3333-444444444444';
-  const child = 'cccccccc-1111-2222-3333-444444444444';
+  const home = join(root, 'home');
+  const dataDir = join(appDataDir, 'sidecar_data', 'context_monitor');
   const write = (id, text, at) => {
     const logs = join(appDataDir, 'brain', id, '.system_generated', 'logs');
     mkdirSync(logs, { recursive: true });
@@ -330,6 +332,20 @@ test('without --conversation the CLI reports the most recent non-subagent sessio
     writeFileSync(file, text);
     utimesSync(file, at, at);
   };
+  const inspect = (args) =>
+    spawnSync(process.execPath, [INSPECT_SCRIPT, '--app-data-dir', appDataDir, ...args], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: home, USERPROFILE: home, ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir },
+    });
+  clearParserCaches();
+  return { appDataDir, home, write, inspect, env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir } };
+}
+
+test('without --conversation the CLI reports the most recent non-subagent session', (t) => {
+  const { appDataDir, home, write, inspect, env } = autoSelectFixture(t);
+  const older = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const latest = 'bbbbbbbb-1111-2222-3333-444444444444';
+  const child = 'cccccccc-1111-2222-3333-444444444444';
   const spawnedChild = [
     { step_index: 7, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'invoke_subagent', args: { Role: '"Checker"' } }] },
     { step_index: 8, type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{ "conversationId": "${child}" }` },
@@ -341,24 +357,39 @@ test('without --conversation the CLI reports the most recent non-subagent sessio
   // A subagent written after its parent must not take over the Auto pick.
   write(child, sampleTranscriptLines(), new Date('2026-12-03T11:00:00Z'));
 
-  // Point discovery at the fixture, as Antigravity does for its sidecar.
-  // Otherwise "latest" is whichever session on this machine is newest; under
-  // WSL that includes the Windows profile, whatever HOME says.
-  const home = join(root, 'home');
-  const dataDir = join(appDataDir, 'sidecar_data', 'context_monitor');
-  clearParserCaches();
-  const res = resolveSnapshot({}, { env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir }, home });
+  const res = resolveSnapshot({}, { env, home });
   assert.equal(res.source, 'latest');
   assert.equal(res.conversationId, latest);
   assert.equal(res.snapshot.hasData, true);
   assert.equal(res.appDataDir, appDataDir);
 
-  const env = { ...process.env, HOME: home, USERPROFILE: home, ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir };
-  const json = JSON.parse(
-    execFileSync(process.execPath, [INSPECT_SCRIPT, '--app-data-dir', appDataDir, '--json'], { encoding: 'utf8', env }),
-  );
-  assert.equal(json.session.conversationId, latest);
-  assert.equal(json.window.currentTokens, 152000);
-  const text = execFileSync(process.execPath, [INSPECT_SCRIPT, '--app-data-dir', appDataDir], { encoding: 'utf8', env });
-  assert.match(text, /\[bbbbbbbb\]/);
+  const json = inspect(['--json']);
+  assert.equal(json.status, 0, json.stderr);
+  assert.equal(JSON.parse(json.stdout).session.conversationId, latest);
+  assert.equal(JSON.parse(json.stdout).window.currentTokens, 152000);
+  assert.match(inspect([]).stdout, /\[bbbbbbbb\]/);
+});
+
+test('without --conversation a newer session with no model turns yet is passed over', (t) => {
+  const { write, inspect } = autoSelectFixture(t);
+  const withTurns = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const promptOnly = 'bbbbbbbb-1111-2222-3333-444444444444';
+  const prompt = JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Just asked' });
+  write(promptOnly, prompt, new Date('2026-12-03T10:00:00Z'));
+
+  // With only the prompt-only session there is nothing to report yet.
+  const none = inspect(['--json']);
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /No recent conversation has recorded model turns yet\. Pass --conversation/);
+
+  write(withTurns, sampleTranscriptLines(), new Date('2026-12-03T09:00:00Z'));
+  const auto = inspect(['--json']);
+  assert.equal(auto.status, 0, auto.stderr);
+  assert.equal(JSON.parse(auto.stdout).session.conversationId, withTurns);
+  assert.equal(JSON.parse(auto.stdout).window.currentTokens, 152000);
+
+  // An explicit ID still means that session, turns or not.
+  const explicit = inspect(['--conversation', promptOnly, '--json']);
+  assert.equal(explicit.status, 1);
+  assert.match(explicit.stderr, /Transcript for conversation bbbbbbbb-1111-2222-3333-444444444444 has no recorded model turns yet\./);
 });

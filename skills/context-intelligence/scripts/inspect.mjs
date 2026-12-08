@@ -180,35 +180,53 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
     };
   }
 
-  let conversationId = opts.conversation || '';
-  if (!conversationId) {
-    let recent = [];
-    try {
-      recent = listRecentConversations({ appDataDirs: candidateDirs, limit: 1, budgetMs: 1500 });
-    } catch {
-      recent = [];
+  const read = (conversationId) => readSession(conversationId, candidateDirs, { noSiblings: opts.noSiblings, nowMs });
+
+  const conversationId = opts.conversation || '';
+  if (conversationId) {
+    if (!ID_RE.test(conversationId)) {
+      throw new Error(`Invalid conversation ID: "${conversationId}"`);
     }
-    if (!recent.length) {
+    const session = read(conversationId);
+    if (!session) {
       throw new Error(
-        'No active conversation found automatically. Pass --conversation <id> [--app-data-dir <dir>] or --transcript <path>.',
+        `Transcript not found for conversation ${conversationId}. Checked: ${candidateDirs.join(', ') || '(none)'}`,
       );
     }
-    conversationId = recent[0].id;
+    if (!session.snapshot?.hasData) {
+      throw new Error(`Transcript for conversation ${conversationId} has no recorded model turns yet.`);
+    }
+    return { ...session, source: 'conversation', conversationId };
   }
 
-  if (!ID_RE.test(conversationId)) {
-    throw new Error(`Invalid conversation ID: "${conversationId}"`);
+  // Newest first, subagents left out. A session still waiting for its first
+  // model turn has nothing to report, so the next one down is used instead.
+  let recent = [];
+  try {
+    recent = listRecentConversations({ appDataDirs: candidateDirs, budgetMs: 1500 });
+  } catch {
+    recent = [];
   }
+  for (const { id } of recent) {
+    const session = read(id);
+    if (session?.snapshot?.hasData) return { ...session, source: 'latest', conversationId: id };
+  }
+  throw new Error(
+    `${recent.length ? 'No recent conversation has recorded model turns yet.' : 'No active conversation found automatically.'} ` +
+      'Pass --conversation <id> [--app-data-dir <dir>] or --transcript <path>.',
+  );
+}
 
+/**
+ * Read one conversation's snapshot, or null when its transcript is not in any
+ * of `candidateDirs`. The snapshot may have no model turns yet (`hasData`).
+ */
+function readSession(conversationId, candidateDirs, { noSiblings = false, nowMs = Date.now() } = {}) {
   const found = findTranscriptFile(conversationId, candidateDirs);
-  if (!found) {
-    throw new Error(
-      `Transcript not found for conversation ${conversationId}. Checked: ${candidateDirs.join(', ') || '(none)'}`,
-    );
-  }
+  if (!found) return null;
 
   const resolvedAppDataDir = appDataDirFromTranscriptPath(found.path) || candidateDirs[0] || '';
-  const siblingBudgetMs = !opts.noSiblings && canListBrainDir(resolvedAppDataDir) ? 1500 : 0;
+  const siblingBudgetMs = !noSiblings && canListBrainDir(resolvedAppDataDir) ? 1500 : 0;
   // Learn from every app's sessions, as the side pane does (IDE and CLI
   // sessions share models), so both suggest the same compaction point. The
   // active transcript's own folder always stays: in a sandbox it may be
@@ -221,18 +239,7 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
     siblingBudgetMs,
     nowMs,
   });
-
-  if (!snapshot || !snapshot.hasData) {
-    throw new Error(`Transcript for conversation ${conversationId} has no recorded model turns yet.`);
-  }
-
-  return {
-    snapshot,
-    source: opts.conversation ? 'conversation' : 'latest',
-    conversationId,
-    appDataDir: resolvedAppDataDir,
-    transcriptPath: found.path,
-  };
+  return { snapshot, appDataDir: resolvedAppDataDir, transcriptPath: found.path };
 }
 
 export function evaluateCacheState(cache, turnCount = 0, nowMs = Date.now()) {
