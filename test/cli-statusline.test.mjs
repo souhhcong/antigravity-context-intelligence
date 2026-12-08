@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   loadStatuslineSnapshot,
+  normalizeIncomingQuota,
   parseArgs,
   parseStdinPayload,
   renderStatusline,
@@ -674,4 +675,95 @@ test('Codex round 4 regressions: agy incoming quota payload alerts and bounded b
   const entries = readdirSync(`${boundedBeacon}.d`);
   assert.ok(entries.filter((n) => n.startsWith('t-')).length <= 16);
   assert.ok(entries.filter((n) => n.startsWith('c-')).length <= 16);
+});
+
+test('named Claude and GPT quota buckets warn like the equivalent grouped payload', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sl-3p-'));
+  const cliDir = join(root, 'antigravity-cli');
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: join(root, 'beacon.json'), AGY_CTX_DISABLE_USAGE: '1' };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const reset = now + 3_600_000;
+
+  const render = (model, quota) => {
+    const dir = join(cliDir, 'brain', CONV_A, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const txPath = join(dir, 'transcript_full.jsonl');
+    writeFileSync(
+      txPath,
+      [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Bucket quota test' },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(now - 2_000).toISOString(),
+          model,
+          input_tokens: 20_000,
+          output_tokens: 200,
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+    );
+    const payload = parseStdinPayload(JSON.stringify({ session_id: CONV_A, transcript_path: txPath, quota }));
+    const snap = loadStatuslineSnapshot({ opts: { appDataDirs: [cliDir] }, payload, env, home: root, nowMs: now });
+    return renderStatusline(snap, { lines: 'auto', width: 100, color: false, nowMs: now });
+  };
+
+  const grouped = {
+    groups: {
+      gemini: { fiveHour: { remainingFraction: 0.9, resetTimeMs: reset } },
+      '3p': { fiveHour: { remainingFraction: 0.1, resetTimeMs: reset } },
+    },
+  };
+  for (const [model, tag] of [
+    ['claude-sonnet-4-5', 'claude'],
+    ['gpt-5', 'gpt'],
+  ]) {
+    const groupedOut = render(model, grouped);
+    assert.ok(groupedOut.includes('Quota 5h 10%'), `${model} grouped: ${groupedOut}`);
+
+    const arrayOut = render(model, [
+      { id: 'gemini-5h', remaining_percentage: 90, window: '5h', reset_time_ms: reset },
+      { id: `${tag}-5h`, remaining_percentage: 10, window: '5h', reset_time_ms: reset },
+    ]);
+    assert.ok(arrayOut.includes('Quota 5h 10%'), `${model} array: ${arrayOut}`);
+
+    const mapOut = render(model, {
+      gemini: { remaining_fraction: 0.9, reset_time_ms: reset },
+      [tag]: { remaining_fraction: 0.1, reset_time_ms: reset },
+    });
+    assert.ok(mapOut.includes('Quota 5h 10%'), `${model} map: ${mapOut}`);
+  }
+
+  // Gemini still ignores the third-party bucket.
+  const geminiOut = render('gemini-3-pro', [
+    { id: 'gemini-5h', remaining_percentage: 90, window: '5h', reset_time_ms: reset },
+    { id: 'claude-5h', remaining_percentage: 10, window: '5h', reset_time_ms: reset },
+  ]);
+  assert.ok(!geminiOut.includes('Quota 5h 10%'), geminiOut);
+});
+
+test('normalizeIncomingQuota maps every Claude and GPT bucket tag to the shared 3p group', () => {
+  const now = Date.now();
+  for (const tag of ['3p', '3p_5h', 'anthropic', 'claude-opus', 'openai', 'gpt-5', 'o3-mini', 'codex']) {
+    const q = normalizeIncomingQuota(
+      [
+        { group: 'gemini', remaining_fraction: 0.8 },
+        { group: tag, remaining_fraction: 0.1 },
+      ],
+      'claude-sonnet-4-5',
+      now,
+    );
+    assert.equal(q?.fiveHour?.remainingFraction, 0.1, tag);
+  }
+  const gemini = normalizeIncomingQuota(
+    [
+      { group: 'gemini', remaining_fraction: 0.8 },
+      { group: 'gpt', remaining_fraction: 0.1 },
+    ],
+    'gemini-3-pro',
+    now,
+  );
+  assert.equal(gemini?.fiveHour?.remainingFraction, 0.8);
 });

@@ -229,12 +229,14 @@ function normalizeQuotaWindow(bucket, nowMs) {
   return { remainingFraction, resetTimeMs };
 }
 
+// Returns the same group keys as quotaGroupForModel: Claude and GPT models
+// share Antigravity's third-party ('3p') quota, so their buckets map there too.
 function inferBucketGroup(bucket) {
   const tag = String(bucket?.group || bucket?.model || bucket?.id || bucket?.name || bucket?.label || '').toLowerCase();
   if (!tag) return '';
-  if (/claude|anthropic/.test(tag)) return 'claude';
+  if (/claude|anthropic|opus|sonnet|haiku/.test(tag)) return '3p';
   if (/gemini|google/.test(tag)) return 'gemini';
-  if (/openai|gpt|o1|o3|o4/.test(tag)) return 'openai';
+  if (/openai|gpt|codex|(?:^|[^a-z0-9])(?:3p|o[134])(?:[^a-z0-9]|$)/.test(tag)) return '3p';
   return '';
 }
 
