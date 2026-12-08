@@ -632,3 +632,107 @@ test('paths outside the active home install are left untouched and do not block 
     `node ~/.gemini/config/plugins/context-intelligence/cli/statusline.mjs --extra '${externalScript}'`,
   );
 });
+
+test('in-place git checkouts (.git dir or worktree file) are skipped by automatic migration', async (t) => {
+  for (const kind of ['dir', 'file']) {
+    const { home, root, old } = setup(t);
+    const gitEntry = join(old, '.git');
+    if (kind === 'dir') mkdirSync(gitEntry);
+    else writeFileSync(gitEntry, 'gitdir: /somewhere/else\n');
+    assert.equal(legacyKind({ root, home }), 'checkout', kind);
+    assert.equal(needsMigration({ root, home, nowMs: 5, env: {} }), false, kind);
+    const agy = fakeAgy({ home });
+    const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+    assert.equal(res.status, 'skipped', kind);
+    assert.deepEqual(agy.calls, [], kind);
+    assert.equal(existsSync(gitEntry), true, kind);
+  }
+});
+
+test('directory and relative-wrapper statusline commands keep the old copy disabled', async (t) => {
+  for (const cmd of [
+    'cd ~/.gemini/config/plugins/context-monitor; node cli/statusline-local.mjs',
+    'cd ~/.gemini/config/plugins/context-monitor/cli; node statusline-local.mjs',
+  ]) {
+    const { home, root, old } = setup(t);
+    const wrapper = join(old, 'cli', 'statusline-local.mjs');
+    writeFileSync(wrapper, '// local wrapper');
+    const dir = join(home, '.gemini', 'antigravity-cli');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'settings.json');
+    const original = JSON.stringify({ statusLine: { command: cmd } });
+    writeFileSync(file, original);
+
+    const m = migrateSettings({ home });
+    assert.deepEqual(m.rewritten, [], cmd);
+    assert.deepEqual(m.stillReferenced, [file], cmd);
+    assert.ok(m.unresolved.length > 0, cmd);
+    assert.equal(readFileSync(file, 'utf8'), original, cmd);
+
+    const agy = fakeAgy({ home });
+    const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+    assert.equal(res.status, 'waiting', cmd);
+    assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`], cmd);
+    assert.equal(existsSync(wrapper), true, cmd);
+  }
+});
+
+test('symlinked settings.json pointing inside the old install keeps the old copy disabled', { skip: process.platform === 'win32' }, async (t) => {
+  const { home, root, old } = setup(t);
+  const target = join(old, 'my-settings.json');
+  writeFileSync(target, JSON.stringify({ theme: 'dark' }));
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+  symlinkSync(target, file);
+
+  assert.equal(settingsStillReferenceLegacy({ home }), true);
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [file], unresolved: [] });
+
+  const agy = fakeAgy({ home });
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+  assert.equal(res.status, 'waiting', res.detail);
+  assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`]);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).theme, 'dark', 'settings.json is not left dangling');
+});
+
+test('dynamic paths do not leak command text into the migration log, and the log is private (0600)', async (t) => {
+  const { home, root } = setup(t);
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+  const secret = 'SECRET_TOKEN_XYZ';
+
+  for (const cmd of [
+    `node ~/.gemini/config/plugins/context-monitor/cli/$SCRIPT --token ${secret}`,
+    `node ~/.gemini/config/plugins/context-monitor/cli/'unterminated --token ${secret}`,
+  ]) {
+    writeFileSync(file, JSON.stringify({ statusLine: { command: cmd } }));
+    const m = migrateSettings({ home });
+    assert.deepEqual(m, { rewritten: [], stillReferenced: [file], unresolved: ['<dynamic path>'] }, cmd);
+    assert.equal(JSON.stringify(m).includes(secret), false, cmd);
+  }
+
+  const prev = process.platform === 'win32' ? null : process.umask(0o022);
+  try {
+    const agy = fakeAgy({ home });
+    const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+    assert.equal(res.status, 'waiting', res.detail);
+    const logText = readFileSync(statePath({ home }), 'utf8');
+    assert.equal(logText.includes(secret), false, 'secret argument never appears in migration log');
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(statePath({ home })).mode & 0o777, 0o600);
+    }
+
+    // startMigration also creates the state file with 0600 permissions.
+    const fresh = setup(t);
+    const spawned = [];
+    assert.equal(startMigration({ ...fresh, env: {}, spawnImpl: () => { spawned.push(1); return { unref() {} }; } }), true);
+    assert.equal(spawned.length, 1);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(statePath({ home: fresh.home })).mode & 0o777, 0o600);
+    }
+  } finally {
+    if (prev !== null) process.umask(prev);
+  }
+});

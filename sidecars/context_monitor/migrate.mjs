@@ -91,9 +91,10 @@ function isGone(path) {
 
 /**
  * What sits at plugins/context-monitor, from this copy's point of view:
- * 'absent'; 'linked' (a symlink, left alone); 'foreign' (not this project's
- * plugin, left alone); 'self' (this very copy runs from there, so it's not
- * an old install); or 'ours' (an old install of this plugin to migrate).
+ * 'absent'; 'linked' (a symlink, left alone); 'checkout' (an in-place git
+ * clone/worktree, left alone); 'foreign' (not this project's plugin, left
+ * alone); 'self' (this very copy runs from there, so it's not an old install);
+ * or 'ours' (an old install of this plugin to migrate).
  */
 export function legacyKind({ root = DEFAULT_ROOT, home = homedir() } = {}) {
   const path = legacyPath({ home });
@@ -110,6 +111,12 @@ export function legacyKind({ root = DEFAULT_ROOT, home = homedir() } = {}) {
     if (realpathSync(path) === realpathSync(root)) return 'self';
   } catch {
     return 'foreign';
+  }
+  try {
+    lstatSync(join(path, '.git'));
+    return 'checkout';
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return 'foreign';
   }
   const manifest = readJson(join(path, 'plugin.json'));
   if (manifest?.name !== LEGACY_PLUGIN_NAME) return 'foreign';
@@ -164,10 +171,23 @@ function settingsReferenceLegacy(text, homeInfo) {
   }
 }
 
-/** True when any settings file points into the old install, or can't be read to tell. */
+function isInsideDir(childPath, dirPath) {
+  try {
+    const child = realpathSync(childPath);
+    const dir = realpathSync(dirPath);
+    const rel = relative(dir, child);
+    return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+/** True when any settings file points into or lives inside the old install, or can't be read to tell. */
 export function settingsStillReferenceLegacy({ home = homedir(), readFile = readFileSync } = {}) {
   const homeInfo = homeMatchers(home);
+  const oldDir = legacyPath({ home });
   return settingsPaths({ home }).some((path) => {
+    if (isInsideDir(path, oldDir)) return true;
     try {
       return settingsReferenceLegacy(readFile(path, 'utf-8'), homeInfo);
     } catch (err) {
@@ -354,7 +374,7 @@ function extractLegacySubpath(str, matchEnd, ctx, matchedPrefix) {
         raw += str[++i];
         continue;
       }
-      if (activeQuote === '"' && !windowsPath && (ch === '$' || ch === '`')) return { ok: false, subpath: raw + str.slice(i) };
+      if (activeQuote === '"' && !windowsPath && (ch === '$' || ch === '`')) return { ok: false, subpath: '' };
       raw += ch;
     } else {
       if (outerShellQuote && ch === outerShellQuote) break;
@@ -367,31 +387,36 @@ function extractLegacySubpath(str, matchEnd, ctx, matchedPrefix) {
         raw += str[++i];
         continue;
       }
-      if (!windowsPath && (ch === '$' || ch === '`')) return { ok: false, subpath: raw + str.slice(i) };
+      if (!windowsPath && (ch === '$' || ch === '`')) return { ok: false, subpath: '' };
       raw += ch;
     }
   }
-  if (activeQuote) return { ok: false, subpath: raw };
+  if (activeQuote) return { ok: false, subpath: '' };
   return { ok: true, subpath: raw };
 }
 
 function targetExists(targetRoot, subpath) {
+  if (!subpath || /[\\/]$/.test(subpath)) return false;
   const base = resolve(targetRoot);
-  const trailingSlash = /[\\/]$/.test(subpath);
-  const clean = subpath.replace(/[\\/]+$/, '');
-  if (clean === '') {
-    try {
-      return statSync(base).isDirectory();
-    } catch {
-      return false;
-    }
+  const candidate = resolve(base, ...subpath.split(/[\\/]+/));
+  const rel = relative(base, candidate);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+  try {
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
   }
+}
+
+function isTargetDirectory(targetRoot, subpath) {
+  const clean = subpath.replace(/[\\/]+$/, '');
+  if (!clean) return true;
+  const base = resolve(targetRoot);
   const candidate = resolve(base, ...clean.split(/[\\/]+/));
   const rel = relative(base, candidate);
   if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
   try {
-    const st = statSync(candidate);
-    return trailingSlash ? st.isDirectory() : true;
+    return statSync(candidate).isDirectory();
   } catch {
     return false;
   }
@@ -403,8 +428,16 @@ function rewriteVerifiedString(str, targetRoot, homeInfo, unresolved) {
   const missing = [];
   for (const { m, ctx } of hits) {
     const parsed = extractLegacySubpath(str, m.index + m[0].length, ctx, m[1]);
-    if (!parsed.ok || !targetExists(targetRoot, parsed.subpath)) {
-      missing.push(parsed.subpath ? parsed.subpath.replace(/\\/g, '/') : PLUGIN_NAME);
+    if (!parsed.ok) {
+      missing.push('<dynamic path>');
+    } else if (!targetExists(targetRoot, parsed.subpath)) {
+      if (!parsed.subpath) {
+        missing.push('<plugin directory>');
+      } else if (/[\\/]$/.test(parsed.subpath) || isTargetDirectory(targetRoot, parsed.subpath)) {
+        missing.push(`${parsed.subpath.replace(/\\/g, '/').replace(/\/+$/, '')}/ (directory)`);
+      } else {
+        missing.push(parsed.subpath.replace(/\\/g, '/'));
+      }
     }
   }
   if (missing.length) {
@@ -444,6 +477,7 @@ function rewriteStrings(value, targetRoot, homeInfo, state) {
  */
 export function migrateSettings({ home = homedir(), readFile = readFileSync, targetRoot = installPath({ home }) } = {}) {
   const homeInfo = homeMatchers(home);
+  const oldDir = legacyPath({ home });
   const rewritten = [];
   const stillReferenced = [];
   const unresolved = new Set();
@@ -459,6 +493,11 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync, tar
     } catch (err) {
       if (err?.code === 'ENOENT') continue;
       // Unreadable: it may still point into the old copy, so keep that copy.
+      stillReferenced.push(path);
+      continue;
+    }
+    // If settings.json itself resolves inside the old install, uninstalling it would leave settings dangling.
+    if (isInsideDir(target, oldDir)) {
       stillReferenced.push(path);
       continue;
     }
@@ -588,7 +627,8 @@ function takeLock({ home, nowMs }) {
   const lock = lockPath({ home });
   const token = randomUUID();
   const create = () => {
-    writeFileSync(lock, token, { flag: 'wx' });
+    writeFileSync(lock, token, { flag: 'wx', mode: 0o600 });
+    keepMode(lock, 0o600);
     return token;
   };
   try {
@@ -646,7 +686,7 @@ export async function runMigration({
   const record = (status, detail) => {
     const state = { status, detail, steps, lastAttemptMs: nowMs, from: LEGACY_PLUGIN_NAME, to: PLUGIN_NAME };
     try {
-      writeAtomic(statePath({ home }), `${JSON.stringify(state, null, 2)}\n`);
+      writeAtomic(statePath({ home }), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     } catch {
       // Without the record it simply retries sooner.
     }
@@ -711,7 +751,7 @@ export function startMigration({ root = DEFAULT_ROOT, home = homedir(), env = pr
     // the next few seconds (before the run records its result) don't each
     // start another one.
     const prev = readJson(statePath({ home })) || {};
-    writeAtomic(statePath({ home }), `${JSON.stringify({ ...prev, status: prev.status || 'started', lastAttemptMs: nowMs }, null, 2)}\n`);
+    writeAtomic(statePath({ home }), `${JSON.stringify({ ...prev, status: prev.status || 'started', lastAttemptMs: nowMs }, null, 2)}\n`, { mode: 0o600 });
     const child = spawnImpl(process.execPath, [fileURLToPath(import.meta.url), '--run'], {
       detached: true,
       stdio: 'ignore',
