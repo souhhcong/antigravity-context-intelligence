@@ -211,6 +211,52 @@ test('/api/context answers an ETag from the pre-fix parser with the corrected de
   assert.deepEqual(await api({ conversationId: ID, etag: after.etag }), { conversationId: ID, unchanged: true, etag: after.etag });
 });
 
+// The last parser version before the cache-drop fix: it counted tokens the new
+// request no longer sent as rebilled.
+const PRE_CACHE_DROP_FIX_PARSER_VERSION = 21;
+
+test('after a parser hot reload, a poll with the pre-fix ETag gets the corrected cache-drop loss', async (t) => {
+  // The parser before PR #57 counted the whole previous context (100K) as
+  // rebilled on a shrink. An open pane keeps polling with that parser's ETag,
+  // so the fixed parser must answer it with a full snapshot.
+  const current = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'parser.mjs'), 'utf-8');
+  const versionRe = /^const PARSER_VERSION = (\d+);$/m;
+  assert.ok(Number(current.match(versionRe)?.[1]) > PRE_CACHE_DROP_FIX_PARSER_VERSION, 'the cache-drop fix bumped PARSER_VERSION');
+  const preFix = current.replace(versionRe, `const PARSER_VERSION = ${PRE_CACHE_DROP_FIX_PARSER_VERSION};`);
+  const { app, appData, dir } = await loadSidecar(t, { parserSource: preFix });
+  const api = app.apis.get('/api/context').fn;
+  const planner = (step, sec, extra) => ({
+    step_index: step,
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    created_at: new Date(Date.parse('2026-12-04T10:00:00Z') + sec * 1000).toISOString(),
+    model: 'gemini-4-hydrogen-high',
+    output_tokens: 100,
+    ...extra,
+  });
+  writeTranscript(appData, ID, [
+    planner(0, 0, { input_tokens: 1_000, cache_read_tokens: 99_000 }),
+    { step_index: 1, type: 'GENERIC', status: 'DONE', created_at: '2026-12-04T10:01:00Z', content: 'x' },
+    planner(2, 62, { input_tokens: 71_000, cache_read_tokens: 0 }),
+  ]);
+
+  const old = await api({ conversationId: ID });
+  assert.match(old.etag, new RegExp(`^v${PRE_CACHE_DROP_FIX_PARSER_VERSION}:`));
+  assert.deepEqual(await api({ conversationId: ID, etag: old.etag }), { conversationId: ID, unchanged: true, etag: old.etag });
+
+  // Hot reload: the fixed parser replaces the file under the running sidecar.
+  writeFileSync(join(dir, 'parser.mjs'), current);
+  const later = new Date(Date.now() + 60_000);
+  utimesSync(join(dir, 'parser.mjs'), later, later);
+
+  const poll = await api({ conversationId: ID, etag: old.etag });
+  assert.notEqual(poll.unchanged, true, 'the pre-fix ETag must not be answered as unchanged');
+  assert.notEqual(poll.etag, old.etag);
+  assert.equal(poll.turns[1].compacted, false);
+  assert.equal(poll.cache.busts.wastedTokens, 71_000);
+  assert.deepEqual(await api({ conversationId: ID, etag: poll.etag }), { conversationId: ID, unchanged: true, etag: poll.etag });
+});
+
 test('/api/beta-config reads and saves the shared beta config file', async (t) => {
   const { app } = await loadSidecar(t);
   const dir = mkdtempSync(join(tmpdir(), 'agy-sidecar-beta-'));
