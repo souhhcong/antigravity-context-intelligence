@@ -78,16 +78,21 @@ const SCALABLE_KEYS = [...DYNAMIC_KEYS, 'summary'];
 // Whole-file / line-range reads whose result text sits in context verbatim.
 const CONTENT_READ_TOOLS = new Set(['read_file', 'view_file']);
 
-/** A comparable key for a file path: forward slashes, no file:// prefix, no trailing slash. */
-export function normalizeFilePath(raw) {
+/**
+ * A comparable key for a file path: forward slashes, no file:// prefix, no
+ * trailing slash. `posix`: keep backslashes, an ordinary filename character on
+ * POSIX, and skip the Windows drive rules.
+ */
+export function normalizeFilePath(raw, { posix = false } = {}) {
   let p = unquoteArg(raw).trim();
   if (!p) return '';
-  p = p.replace(/^file:\/\//i, '').replace(/\\/g, '/');
-  if (/^\/[a-z]:\//i.test(p)) p = p.slice(1);
+  p = p.replace(/^file:\/\//i, '');
+  if (!posix) p = p.replace(/\\/g, '/');
+  if (!posix && /^\/[a-z]:\//i.test(p)) p = p.slice(1);
   p = p.replace(/\/{2,}/g, '/').replace(/\/\.(?=\/|$)/g, '');
   if (p.length > 1) p = p.replace(/\/+$/, '');
   // Windows drive paths are case-insensitive.
-  if (/^[a-z]:\//i.test(p)) p = p.toLowerCase();
+  if (!posix && /^[a-z]:\//i.test(p)) p = p.toLowerCase();
   return p;
 }
 
@@ -134,10 +139,10 @@ function createDeadWeightTracker() {
     },
     /**
      * `turn`: the turn whose context first held this read's result.
-     * `issuedAt`: the timestamp of the turn that made the call, which is never
-     * later than the read itself (null when unknown).
+     * `resultStep`: the index, in the steps analyzed, of the step holding the
+     * read's result text (null when unknown).
      */
-    read(tc, tokens, turn = null, issuedAt = null) {
+    read(tc, tokens, turn = null, resultStep = null) {
       const key = normalizeFilePath(readPathArg(tc?.args));
       if (!key) return;
       const range = readLineRange(tc.args);
@@ -155,7 +160,7 @@ function createDeadWeightTracker() {
         tokens: Math.max(0, tokens || 0),
         status: 'live',
         turn,
-        issuedAt,
+        resultStep,
         supersededTurn: null,
       });
     },
@@ -174,7 +179,7 @@ function createDeadWeightTracker() {
     live() {
       return reads
         .filter((r) => r.status === 'live')
-        .map(({ key, path, range, label, tokens, turn, issuedAt }) => ({ key, path, range, label, tokens, turn, issuedAt }));
+        .map(({ key, path, range, label, tokens, turn, resultStep }) => ({ key, path, range, label, tokens, turn, resultStep }));
     },
     summarize(cap) {
       let live = 0;
@@ -3003,7 +3008,8 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
     const readEst = new Map();
     let toolResultIdx = 0;
 
-    for (const s of between) {
+    for (let k = 0; k < between.length; k++) {
+      const s = between[k];
       const isUser = s.type === 'USER_INPUT' || s.source === 'USER_EXPLICIT';
       const contentLen = typeof s.content === 'string' ? s.content.length : 0;
       if (isUser) {
@@ -3021,7 +3027,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
         const estTok = Math.ceil(contentLen / 3.2);
         est[cat] += estTok;
         if (cat === 'files' && CONTENT_READ_TOOLS.has(tc?.name)) {
-          readEst.set(toolResultIdx - 1, estTok);
+          readEst.set(toolResultIdx - 1, { tokens: estTok, step: betweenStart + k });
         }
         if (estTok >= 40) {
           const desc = describeToolCall(tc);
@@ -3235,9 +3241,10 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
     // an edit supersedes every earlier read of that file.
     for (let j = 0; j < prevToolCalls.length; j++) {
       const tc = prevToolCalls[j];
-      if (readEst.has(j)) {
-        if (readScale > 0) deadWeight.read(tc, Math.round(readEst.get(j) * readScale), turnNumber, prevStep.created_at || null);
-        roi.read(tc, Math.round(readEst.get(j) * (readScale > 0 ? readScale : 1)), turnNumber);
+      const readOut = readEst.get(j);
+      if (readOut) {
+        if (readScale > 0) deadWeight.read(tc, Math.round(readOut.tokens * readScale), turnNumber, readOut.step);
+        roi.read(tc, Math.round(readOut.tokens * (readScale > 0 ? readScale : 1)), turnNumber);
         touch(tc, readPathArg);
       } else if (EDIT_TOOLS.has(tc?.name)) {
         deadWeight.edit(tc, turnNumber);

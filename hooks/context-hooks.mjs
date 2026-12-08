@@ -4,7 +4,7 @@
 // With none of an event's features on, the hook answers `{}` before reading
 // any transcript, so the plugin costs no injected tokens and next to no time.
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +24,7 @@ import {
   readLineRange,
   readTranscriptSteps,
   refreshAccountUsage,
+  unquoteArg,
 } from '../sidecars/context_monitor/parser.mjs';
 import { atomicWriteJson, fmtPct, fmtTok, isDirectEntrypoint } from '../cli/shared.mjs';
 import { evaluateCompactionStatus } from '../skills/context-intelligence/scripts/inspect.mjs';
@@ -41,8 +42,8 @@ export const HEAVY_GROWTH_PER_TURN = 5_000;
 export const QUOTA_PRESSURE_REMAINING = 0.2;
 /** A blocked duplicate read retried within this window goes through. */
 export const RETRY_WINDOW_MS = 10 * 60_000;
-/** Past this size the read log keeps only its newer half. */
-const READ_LOG_MAX_BYTES = 256 * 1024;
+/** The guard compares files up to this size with the copy in context; larger ones are read again. */
+const COMPARE_MAX_BYTES = 16 * 1024 * 1024;
 
 const READ_TOOLS = new Set(['read_file', 'view_file']);
 /**
@@ -90,50 +91,6 @@ export function saveHookState(conversationId, state, opts = {}) {
     atomicWriteJson(stateFile(conversationId, opts), state, { pretty: false });
   } catch {
     // State is best effort: a lost write at worst repeats one advisory.
-  }
-}
-
-// The read log: one `{ sig, at, id }` line per read the duplicate-read guard
-// let through, naming the file the path reached then. A log, not a field in
-// the state file, so reads issued in parallel append side by side instead of
-// overwriting each other's entries.
-
-function readLogFile(conversationId, opts) {
-  return join(hookStateDir(opts), `${conversationId}.reads.jsonl`);
-}
-
-/** The read log, oldest first. */
-export function loadReadLog(conversationId, opts = {}) {
-  let text;
-  try {
-    text = readFileSync(readLogFile(conversationId, opts), 'utf-8');
-  } catch {
-    return [];
-  }
-  const entries = [];
-  for (const line of text.split('\n')) {
-    try {
-      const e = JSON.parse(line);
-      if (typeof e?.sig === 'string' && Number.isFinite(e.at) && typeof e.id === 'string') entries.push(e);
-    } catch {
-      // A blank line or a write cut short.
-    }
-  }
-  return entries;
-}
-
-export function appendReadLog(conversationId, entry, opts = {}) {
-  const file = readLogFile(conversationId, opts);
-  try {
-    mkdirSync(dirname(file), { recursive: true });
-    appendFileSync(file, `${JSON.stringify(entry)}\n`);
-    if (statSync(file).size <= READ_LOG_MAX_BYTES) return;
-    const lines = readFileSync(file, 'utf-8').split('\n').filter(Boolean);
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${lines.slice(Math.floor(lines.length / 2)).join('\n')}\n`);
-    renameSync(tmp, file);
-  } catch {
-    // Best effort: a read with no entry has no baseline, so its duplicates go through.
   }
 }
 
@@ -362,63 +319,86 @@ function rangeText(range) {
   return range.end != null ? ` lines ${range.start}-${range.end}` : ` from line ${range.start}`;
 }
 
-/** `{ id, changedMs }` for the file `path` reaches now, or null when there is none to stat. */
-function fileStatus(path) {
+/** The file a read call opens: its path argument as given, or the path a file:// URL names. */
+function nativeReadPath(raw) {
+  const p = unquoteArg(raw).trim();
+  if (!/^file:\/\//i.test(p)) return p;
   try {
-    // bigint: a 64-bit inode (NTFS file ids) does not fit a double exactly.
-    const st = statSync(path, { bigint: true });
-    // Filesystems without stable file ids report 0, which identifies nothing.
-    if (!st.ino) return null;
-    return { id: `${st.dev}:${st.ino}`, changedMs: Number(st.mtimeMs > st.ctimeMs ? st.mtimeMs : st.ctimeMs) };
+    return fileURLToPath(p);
   } catch {
-    return null;
+    return p.replace(/^file:\/\//i, '');
   }
 }
 
-/**
- * The read-log entry for the read that produced `hit`: the first one the guard
- * let through with the same file and range at or after the read was issued
- * (the hook runs after the turn that makes the call is stamped).
- */
-function baselineFor(readLog, hit) {
-  const sig = readSignature(hit.key, hit.range);
-  const since = Date.parse(hit.issuedAt);
-  if (!Number.isFinite(since)) return null;
-  return readLog.find((e) => e.sig === sig && e.at >= since) || null;
+/** The file's text now, or null when `path` is not a regular file the guard can read in full. */
+function currentText(path) {
+  let fd;
+  try {
+    // Non-blocking, so a FIFO at the path cannot hold the hook waiting for a writer.
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > COMPARE_MAX_BYTES) return null;
+    return readFileSync(fd, 'utf-8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
+// A text read's result: the host's Created At / Completed At stamps, then
+// `Showing lines S-E of N` and lines S to E as `<n>: <text>`, then a marker
+// when line E is the last and has no newline. An error, a binary or empty
+// file, or a read cut at the byte limit says something else.
+const SHOWN_RE = /^(?:(?:Created|Completed) At: [^\n]*\n)*Showing lines (\d+)-(\d+) of (\d+)\n/;
+const NO_FINAL_NEWLINE = '\n(no newline at end of file)';
+
 /**
- * True unless the path still reaches the file the cached read saw (`baseline`)
- * and that file has not changed since `sinceMs`, the time the read was issued.
- * The next turn's time is too late: a change between the read and that turn is
- * not in the copy the agent holds.
+ * True when `copy`, the result text of a read the agent holds, is exactly what
+ * reading `range` of the file would show now that its contents are `text`.
+ * `sameRange`: the copy came from a read of this very range, which shows the
+ * same lines while the line count holds (a read is cut at a line limit, so a
+ * whole-file copy of a long file shows only its head, and so would this read).
+ * Otherwise the copy must show every line `range` asks for.
  */
-function changedSinceRead(now, baseline, sinceMs) {
-  // No baseline: the guard never saw this read go through (it was off then, or
-  // the entry was lost), so it cannot tell which file the agent's copy came from.
-  if (!now || !baseline || !Number.isFinite(sinceMs)) return true;
-  // Another file sits at the path now: a parent directory or a symlink on the
-  // way was swapped, or a file was renamed over it. Its own times can predate
-  // the read, so only the identity shows the swap.
-  if (now.id !== baseline.id) return true;
-  // Same file. Transcript timestamps are truncated to whole seconds, so the
-  // read ran at or after `sinceMs`: a change anywhere from that second on may
-  // be newer than the copy the agent holds. mtime can be carried over or set
-  // back (cp -p, tar, rsync -t, touch -d); ctime cannot, so a replacement that
-  // keeps an old mtime still counts. A metadata-only change (chmod) costs at
-  // most one extra read.
-  return now.changedMs >= sinceMs;
+function copyIsCurrent(copy, text, range, sameRange) {
+  const m = typeof copy === 'string' && text ? SHOWN_RE.exec(copy) : null;
+  if (!m) return false;
+  const [start, end, total] = [m[1], m[2], m[3]].map(Number);
+  const lines = text.split('\n');
+  const finalNewline = lines.at(-1) === '';
+  if (finalNewline) lines.pop();
+  if (lines.length !== total || start < 1 || start > end || end > total) return false;
+  if (!sameRange) {
+    const from = range?.start ?? 1;
+    if (from < start || from > total || Math.min(range?.end ?? total, total) > end) return false;
+  }
+  let shown = lines
+    .slice(start - 1, end)
+    .map((line, i) => `${start + i}: ${line}`)
+    .join('\n');
+  if (end === total && !finalNewline) shown += NO_FINAL_NEWLINE;
+  return copy.slice(m[0].length) === shown;
 }
 
 /**
  * Duplicate-read guard. Blocks a read whose exact range is already live (not
  * edited or re-read since) once; the same read retried goes through, so the
- * agent can never get stuck. With `checkDisk`, it blocks only when `readLog`
- * shows the path still reaches the file the live read saw, unchanged since.
- * Returns `{ output, state, seen }`: `seen` is the read-log entry to append
- * when the read goes through, or null.
+ * agent can never get stuck. With `checkDisk`, it blocks only when the live
+ * read's result text in `steps` is exactly what this read would show of the
+ * file now: a change after that read, or a path that reached another file for
+ * it, lets the read through. Returns `{ output, state }`.
  */
-export function evaluatePreToolUse({ cfg, toolCall, snapshot, state, readLog = [], nowMs = Date.now(), checkDisk = true }) {
+export function evaluatePreToolUse({
+  cfg,
+  toolCall,
+  snapshot,
+  steps = [],
+  state,
+  nowMs = Date.now(),
+  checkDisk = true,
+  platform = process.platform,
+}) {
   const next = { ...emptyState(), ...state };
   // One retry allowance per file range, so blocking A then B never cancels A's.
   const retries = {};
@@ -426,28 +406,32 @@ export function evaluatePreToolUse({ cfg, toolCall, snapshot, state, readLog = [
     if (nowMs - (Number(at) || 0) < RETRY_WINDOW_MS) retries[k] = at;
   }
   next.retries = retries;
-  const pass = { output: PASS_THROUGH, state: next, seen: null };
+  const pass = { output: PASS_THROUGH, state: next };
   if (!cfg.duplicateReadGuard || !READ_TOOLS.has(toolCall?.name)) return pass;
   const args = toolCall.args || {};
-  const key = normalizeFilePath(readPathArg(args));
+  const rawPath = readPathArg(args);
+  // On POSIX a backslash is part of a filename, so `a\b` and `a/b`, one key to
+  // the parser, are two files with their own copies and retry allowances.
+  const posix = platform !== 'win32';
+  const key = normalizeFilePath(rawPath, { posix });
   if (!key) return pass;
   const range = readLineRange(args);
   const sig = readSignature(key, range);
-  // The file this read reaches now. When the read goes through, that is the
-  // baseline its own duplicates are checked against.
-  const now = checkDisk ? fileStatus(key) : null;
-  const allow = { ...pass, seen: now && { sig, at: nowMs, id: now.id } };
 
   if (sig in retries) {
     const { [sig]: _used, ...rest } = retries;
     next.retries = rest;
-    return allow;
+    return pass;
   }
 
-  const live = (snapshot?.liveReads || []).filter((r) => r.key === key && rangeCovers(r.range, range));
+  const live = (snapshot?.liveReads || []).filter((r) => normalizeFilePath(r.path, { posix }) === key && rangeCovers(r.range, range));
   const hit = live[live.length - 1];
-  if (!hit) return allow;
-  if (checkDisk && changedSinceRead(now, baselineFor(readLog, hit), Date.parse(hit.issuedAt))) return allow;
+  if (!hit) return pass;
+  if (checkDisk) {
+    const copy = Number.isInteger(hit.resultStep) ? steps[hit.resultStep]?.content : null;
+    const sameRange = readSignature(key, hit.range) === sig;
+    if (!copyIsCurrent(copy, currentText(nativeReadPath(rawPath)), range, sameRange)) return pass;
+  }
 
   next.retries = { ...retries, [sig]: nowMs };
   const reason =
@@ -563,10 +547,9 @@ function runHookInner(
 
   if (name === 'PreToolUse') {
     const st = statSync(found.path);
-    const snap = analyzeTranscriptSteps(readTranscriptSteps(found.path, st), st.size, st.mtimeMs);
-    const readLog = loadReadLog(conv, stateOpts);
-    const { output, state: next, seen } = evaluatePreToolUse({ cfg, toolCall: payload.toolCall, snapshot: snap, state, readLog, nowMs });
-    if (seen) appendReadLog(conv, seen, stateOpts);
+    const steps = readTranscriptSteps(found.path, st);
+    const snap = analyzeTranscriptSteps(steps, st.size, st.mtimeMs);
+    const { output, state: next } = evaluatePreToolUse({ cfg, toolCall: payload.toolCall, snapshot: snap, steps, state, nowMs });
     if (JSON.stringify(next) !== JSON.stringify(state)) saveHookState(conv, next, stateOpts);
     return output;
   }
