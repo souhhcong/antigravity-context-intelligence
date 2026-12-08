@@ -511,9 +511,20 @@ test('findAgyBinary finds the desktop binary in ~/.gemini/bin and runMigration u
   assert.equal(findAgyBinary({ env: {}, home }), localBin);
   rmSync(localBin);
 
-  // Windows candidate uses agy.exe under ~/.gemini/bin.
+  // Windows candidates include %LOCALAPPDATA%\agy\bin\agy.exe and ~/.gemini/bin/agy.exe.
   const winHome = mkdtempSync(join(tmpdir(), 'agy-win-bin-'));
   t.after(() => rmSync(winHome, { recursive: true, force: true }));
+  const winLocalAppDataBin = join(winHome, 'AppData', 'Local', 'agy', 'bin', 'agy.exe');
+  mkdirSync(join(winHome, 'AppData', 'Local', 'agy', 'bin'), { recursive: true });
+  writeFileSync(winLocalAppDataBin, '');
+  assert.equal(findAgyBinary({ env: {}, home: winHome, platform: 'win32' }), winLocalAppDataBin);
+
+  const customLocalAppData = join(winHome, 'CustomLocal');
+  const customWinBin = join(customLocalAppData, 'agy', 'bin', 'agy.exe');
+  mkdirSync(join(customLocalAppData, 'agy', 'bin'), { recursive: true });
+  writeFileSync(customWinBin, '');
+  assert.equal(findAgyBinary({ env: { LOCALAPPDATA: customLocalAppData }, home: winHome, platform: 'win32' }), customWinBin);
+
   const winDesktopBin = join(winHome, '.gemini', 'bin', 'agy.exe');
   mkdirSync(join(winHome, '.gemini', 'bin'), { recursive: true });
   writeFileSync(winDesktopBin, '');

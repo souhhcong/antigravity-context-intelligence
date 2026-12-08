@@ -767,8 +767,9 @@ export function copyPluginData({ home = homedir() } = {}) {
 }
 
 function agy(args, { bin, env, home, execFileImpl }) {
+  const agyEnv = process.platform === 'win32' ? { ...env, HOME: home, USERPROFILE: home } : { ...env, HOME: home };
   return new Promise((resolve) => {
-    execFileImpl(bin, args, { timeout: AGY_TIMEOUT_MS, maxBuffer: 1024 * 1024, env: { ...env, HOME: home } }, (err, stdout, stderr) => {
+    execFileImpl(bin, args, { timeout: AGY_TIMEOUT_MS, maxBuffer: 1024 * 1024, env: agyEnv }, (err, stdout, stderr) => {
       resolve({ ok: !err, output: `${stdout || ''}${stderr || ''}`.trim(), error: err ? String(err.message || err) : '' });
     });
   });

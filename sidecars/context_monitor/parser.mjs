@@ -2267,9 +2267,17 @@ export function parseAgyUsageOutput(text, nowMs = Date.now()) {
 export function findAgyBinary({ env = process.env, home = homedir(), platform = process.platform } = {}) {
   if (env.AGY_BIN) return env.AGY_BIN;
   const exe = platform === 'win32' ? 'agy.exe' : 'agy';
+  const winCandidates =
+    platform === 'win32'
+      ? [
+          ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, 'agy', 'bin', exe)] : []),
+          join(home, 'AppData', 'Local', 'agy', 'bin', exe),
+        ]
+      : [];
   const candidates = [
     join(home, '.local', 'bin', exe),
     join(home, '.gemini', 'bin', exe),
+    ...winCandidates,
     join(home, '.antigravity', 'bin', exe),
     ...(platform === 'win32' ? [] : ['/opt/homebrew/bin/agy', '/usr/local/bin/agy']),
   ];
