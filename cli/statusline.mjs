@@ -262,15 +262,30 @@ function inferBucketGroup(bucket) {
 // A window field only ever names a window, so any 7d/wk/week substring counts
 // (e.g. 'rolling7days', '7dRolling').
 const WEEKLY_WINDOW_RE = /week|wk|7\s*[-_]?\s*d/;
-// Ids, map keys, labels and names may be opaque, so a 7d/wk token there must
-// not continue a hex run (e.g. '3f7d2a1b'). A word before it is fine
-// (e.g. 'rolling7days', 'last_7d').
-const WEEKLY_TOKEN_RE = /week|(?:^|[^a-f0-9])(?:7\s*[-_]?\s*d(?:ays?)?|wk(?:ly)?)(?:[^a-z0-9]|$)/;
+// Ids, map keys, labels and names may be opaque, so 'wk' there must end the
+// word and not continue a hex run ('3p_wk', not 'wkspace-1' or 'a3wk').
+const WEEKLY_WORD_RE = /week|(?:^|[^a-f0-9])wk(?:ly)?(?:[^a-z0-9]|$)/;
+const SEVEN_DAY_RE = /7\s*[-_]?\s*d(?:ays?)?/g;
 
-function quotaWindowForTag(raw, weeklyRe) {
+// A 7d token in an id, map key, label or name counts even when glued to a
+// word ('usage7d', '7dRolling', 'rolling7days', 'P7D'), but not inside an
+// opaque id: touching another digit ('bucket-a7d9', or '17d', which is not
+// seven days) or within an all-hex run ('3f7d2a1b', 'fa7dce').
+function hasSevenDayToken(tag) {
+  for (const m of tag.matchAll(SEVEN_DAY_RE)) {
+    const before = /[a-z0-9]*$/.exec(tag.slice(0, m.index))[0];
+    const after = /^[a-z0-9]*/.exec(tag.slice(m.index + m[0].length))[0];
+    if (/\d$/.test(before) || /^\d/.test(after)) continue;
+    if ((before || after) && /^[a-f0-9]+$/.test(before + m[0] + after)) continue;
+    return true;
+  }
+  return false;
+}
+
+function quotaWindowForTag(raw, explicit) {
   const tag = typeof raw === 'string' ? raw.toLowerCase() : '';
   if (!tag) return '';
-  if (weeklyRe.test(tag)) return 'weekly';
+  if (explicit ? WEEKLY_WINDOW_RE.test(tag) : WEEKLY_WORD_RE.test(tag) || hasSevenDayToken(tag)) return 'weekly';
   if (/hour|five|(?:^|[^a-z0-9])5\s*h(?:rs?)?(?:[^a-z0-9]|$)/.test(tag)) return 'fiveHour';
   return '';
 }
@@ -279,10 +294,10 @@ function quotaWindowForTag(raw, weeklyRe) {
 // names a window decides, so an opaque id does not hide a weekly label.
 // Unrecognized buckets count as five-hour.
 function inferBucketWindow(bucket) {
-  const explicit = quotaWindowForTag(bucket.window, WEEKLY_WINDOW_RE);
+  const explicit = quotaWindowForTag(bucket.window, true);
   if (explicit) return explicit;
   for (const field of ['id', MAP_KEY, 'label', 'name']) {
-    const win = quotaWindowForTag(bucket[field], WEEKLY_TOKEN_RE);
+    const win = quotaWindowForTag(bucket[field], false);
     if (win) return win;
   }
   return 'fiveHour';

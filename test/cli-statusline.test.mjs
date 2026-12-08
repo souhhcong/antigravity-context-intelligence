@@ -1006,8 +1006,41 @@ test('seven-day window aliases count as weekly quota, not five-hour', (t) => {
     assert.equal(renderQuotaAlertViaCli(t, 'gpt-5', viaWindow(alias)), groupedLine, `${alias} window`);
   }
 
-  // Seven-day tokens inside opaque hex ids stay unrecognized (five-hour).
-  for (const id of ['bucket-a7d9', '3f7d2a1b', 'wkspace-1']) {
+  // Compact seven-day aliases glued to a word ('gemini-7dRolling',
+  // 'gemini-usage7d') stay weekly as array ids and map keys, beside an
+  // available five-hour balance, as the grouped payload and base CLI show.
+  for (const [model, prefix, group] of [
+    ['gemini-3-pro', 'gemini', 'gemini'],
+    ['gpt-5', 'gpt', '3p'],
+  ]) {
+    const groupedCompact = {
+      groups: {
+        [group]: {
+          fiveHour: { remainingFraction: 0.6, resetTimeMs: reset },
+          weekly: { remainingFraction: 0.1, resetTimeMs: reset },
+        },
+      },
+    };
+    const compactLine = renderQuotaAlertViaCli(t, model, groupedCompact);
+    assert.ok(compactLine.includes('Quota wk 10%'), `${model} grouped: ${compactLine}`);
+    assert.ok(!compactLine.includes('5h'), `${model} grouped: ${compactLine}`);
+    for (const alias of ['7dRolling', 'usage7d']) {
+      const key = `${prefix}-${alias}`;
+      for (const [kind, quota] of [
+        ['id', [{ id: `${prefix}-5h`, ...fiveHour }, { id: key, ...weekly }]],
+        ['map', { [`${prefix}-5h`]: fiveHour, [key]: weekly }],
+        ['map with opaque id', { [`${prefix}-5h`]: fiveHour, [key]: { id: 'bucket-9', ...weekly } }],
+      ]) {
+        assert.equal(renderQuotaAlertViaCli(t, model, quota), compactLine, `${model} ${key} ${kind}`);
+      }
+    }
+  }
+
+  // Seven-day tokens inside opaque ids stay unrecognized (five-hour): in a
+  // hex run, touching another digit ('17d' is not seven days), or a bare 'wk'
+  // prefix of a longer word.
+  const opaqueIds = ['bucket-a7d9', '3f7d2a1b', 'fa7dce', '0c7d1e2f-9a4b-4c3d-8e2f-1a2b3c4d5e6f', '17d', '27days'];
+  for (const id of [...opaqueIds, 'wkspace-1']) {
     const q = normalizeIncomingQuota({ id, remaining_fraction: 0.1 }, 'gpt-5');
     assert.equal(q?.fiveHour?.remainingFraction, 0.1, id);
     assert.equal(q?.weekly, null, id);
