@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -2275,9 +2275,11 @@ export function findAgyBinary({ env = process.env, home = homedir(), platform = 
   ];
   for (const p of candidates) {
     try {
-      if (statSync(p).isFile()) return p;
+      if (!statSync(p).isFile()) continue;
+      if (platform !== 'win32') accessSync(p, constants.X_OK);
+      return p;
     } catch {
-      // Missing or unreadable candidate; try the next one.
+      // Missing, unreadable, or non-executable candidate; try the next one.
     }
   }
   return exe;

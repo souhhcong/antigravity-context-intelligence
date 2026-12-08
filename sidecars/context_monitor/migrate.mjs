@@ -152,22 +152,24 @@ export function referencesLegacy(text) {
 }
 
 /**
- * Whether a settings file's text points into the old install. JSON is checked
- * after decoding (JSON may write "/" as "\/"); anything else by its raw text.
+ * Whether a settings file's text points into the active home's old install.
+ * JSON is checked after decoding (JSON may write "/" as "\/"); anything else
+ * by its raw text.
  */
-function settingsReferenceLegacy(text) {
+function settingsReferenceLegacy(text, homeInfo) {
   try {
-    return referencesLegacy(JSON.stringify(JSON.parse(text)));
+    return hasActiveLegacyInValue(JSON.parse(text), homeInfo);
   } catch {
-    return referencesLegacy(text);
+    return activeMatches(String(text).replace(/\\\//g, '/'), homeInfo).length > 0;
   }
 }
 
 /** True when any settings file points into the old install, or can't be read to tell. */
 export function settingsStillReferenceLegacy({ home = homedir(), readFile = readFileSync } = {}) {
+  const homeInfo = homeMatchers(home);
   return settingsPaths({ home }).some((path) => {
     try {
-      return settingsReferenceLegacy(readFile(path, 'utf-8'));
+      return settingsReferenceLegacy(readFile(path, 'utf-8'), homeInfo);
     } catch (err) {
       return err?.code !== 'ENOENT';
     }
@@ -176,23 +178,76 @@ export function settingsStillReferenceLegacy({ home = homedir(), readFile = read
 
 const PATH_ROOT_RE = /^(?:[\\/]|~[\\/]|[a-z]:[\\/]|\\\\|\$(?:HOME|\{HOME\}|env:USERPROFILE)[\\/]|%USERPROFILE%[\\/]|file:\/\/)/i;
 
-/**
- * Quote character wrapping `index` in `str` when the quoted span itself begins
- * with a path (e.g. `"/Users/u/.../cli/my wrapper.mjs"`), else null. A shell
- * command string like `bash -c "node ~/.gemini/.../cli/statusline.mjs --lines 2"`
- * returns null so flags after the path aren't treated as part of the filename.
- */
-function enclosingPathQuote(str, index) {
+function normFsPath(p, caseInsensitive = false) {
+  const str = String(p || '');
+  const unc = str.startsWith('\\\\') || str.startsWith('//');
+  let out = str.replace(/[\\/]+/g, '/').replace(/\/+$/, '');
+  if (unc && !out.startsWith('//')) out = `/${out}`;
+  if (out === '') out = '/';
+  if (caseInsensitive) out = out.toLowerCase();
+  return out;
+}
+
+function homeMatchers(home) {
+  const homeResolved = resolve(home);
+  let homeReal = homeResolved;
+  try {
+    homeReal = realpathSync(homeResolved);
+  } catch {
+    // Use the resolved path when home cannot be realpathed.
+  }
+  const win = process.platform === 'win32';
+  return {
+    exact: new Set([normFsPath(homeResolved, win), normFsPath(homeReal, win)]),
+    lower: new Set([normFsPath(homeResolved, true), normFsPath(homeReal, true)]),
+  };
+}
+
+function dequoteShellWord(word, windowsPath) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < word.length; i++) {
+    const ch = word[i];
+    if (quote === null) {
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (!windowsPath && ch === '\\' && i + 1 < word.length) {
+        out += word[++i];
+      } else {
+        out += ch;
+      }
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+      else out += ch;
+    } else if (!windowsPath && ch === '\\' && i + 1 < word.length && (word[i + 1] === '"' || word[i + 1] === '\\')) {
+      out += word[++i];
+    } else if (ch === '"') {
+      quote = null;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function scanContextBefore(str, index, windowsPath) {
   let quote = null;
   let quoteStart = -1;
+  let innerSingle = false;
+  let innerSingleStart = -1;
+  let wordStart = 0;
   for (let i = 0; i < index; i++) {
     const ch = str[i];
     if (quote === null) {
       if (ch === '"' || ch === "'") {
         quote = ch;
         quoteStart = i;
-      } else if (ch === '\\' && i + 1 < index && (str[i + 1] === '"' || str[i + 1] === "'" || str[i + 1] === '\\')) {
+        innerSingle = false;
+        innerSingleStart = -1;
+      } else if (!windowsPath && ch === '\\' && i + 1 < index) {
         i++;
+      } else if (/[\s;|&<>()\r\n]/.test(ch)) {
+        wordStart = i + 1;
       }
     } else if (quote === "'") {
       if (ch === "'") quote = null;
@@ -200,42 +255,124 @@ function enclosingPathQuote(str, index) {
       i++;
     } else if (ch === '"') {
       quote = null;
+      innerSingle = false;
+    } else if (ch === "'") {
+      innerSingle = !innerSingle;
+      if (innerSingle) innerSingleStart = i;
     }
   }
-  if (!quote) return null;
-  const before = str.slice(quoteStart + 1, index);
-  return before === '' || PATH_ROOT_RE.test(before) ? quote : null;
+  if (quote === '"' && innerSingle) {
+    const fromInner = str.slice(innerSingleStart + 1, index);
+    if (fromInner === '' || PATH_ROOT_RE.test(fromInner)) {
+      return { prefix: fromInner, pathQuote: "'", outerShellQuote: '"' };
+    }
+  }
+  if (quote !== null) {
+    const fromQuote = str.slice(quoteStart + 1, index);
+    if (!innerSingle && (fromQuote === '' || PATH_ROOT_RE.test(fromQuote))) {
+      return { prefix: fromQuote, pathQuote: quote, outerShellQuote: null };
+    }
+    let start = fromQuote.length;
+    while (start > 0 && !/[\s"'`;|&<>()\r\n]/.test(fromQuote[start - 1])) start--;
+    return { prefix: fromQuote.slice(start), pathQuote: null, outerShellQuote: quote };
+  }
+  return { prefix: dequoteShellWord(str.slice(wordStart, index), windowsPath), pathQuote: null, outerShellQuote: null };
+}
+
+function isActiveHomePrefix(rawPrefix, homeInfo) {
+  const cleaned = String(rawPrefix || '').replace(/^[^\\/]+=/, '');
+  const base = cleaned.replace(/[\\/]+$/, '');
+  if (!base) return false;
+  if (/^(?:~|\$(?:HOME|\{HOME\}|env:USERPROFILE)|%USERPROFILE%)$/i.test(base)) return true;
+  if (/^file:\/\//i.test(base)) {
+    let fsPath;
+    try {
+      fsPath = fileURLToPath(base);
+    } catch {
+      fsPath = decodeURIComponent(base.replace(/^file:\/\//i, ''));
+    }
+    const ci = process.platform === 'win32' || /^[a-z]:|^\\\\/i.test(fsPath);
+    const set = ci ? homeInfo.lower : homeInfo.exact;
+    if (set.has(normFsPath(fsPath, ci))) return true;
+    try {
+      return set.has(normFsPath(realpathSync(fsPath), ci));
+    } catch {
+      return false;
+    }
+  }
+  if (/^\/|^\\\\|^[a-z]:(?:[\\/]|$)/i.test(base)) {
+    const ci = process.platform === 'win32' || /^[a-z]:|^\\\\/i.test(base);
+    const set = ci ? homeInfo.lower : homeInfo.exact;
+    if (set.has(normFsPath(base, ci))) return true;
+    try {
+      return set.has(normFsPath(realpathSync(base), ci));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function activeMatches(str, homeInfo) {
+  const hits = [];
+  for (const m of String(str).matchAll(LEGACY_PATH_RE)) {
+    const ctx = scanContextBefore(str, m.index, m[1].includes('\\'));
+    if (isActiveHomePrefix(ctx.prefix, homeInfo)) hits.push({ m, ctx });
+  }
+  return hits;
+}
+
+function hasActiveLegacyInValue(value, homeInfo) {
+  if (typeof value === 'string') return activeMatches(value, homeInfo).length > 0;
+  if (Array.isArray(value)) return value.some((item) => hasActiveLegacyInValue(item, homeInfo));
+  if (value && typeof value === 'object') {
+    return Object.entries(value).some(([k, v]) => activeMatches(k, homeInfo).length > 0 || hasActiveLegacyInValue(v, homeInfo));
+  }
+  return false;
 }
 
 /**
  * Relative path inside the plugin folder after a LEGACY_PATH_RE match, or ''
- * when the match ends at the plugin folder itself.
+ * when the match ends at the plugin folder itself. Returns { ok: false } when
+ * the shell argument cannot be statically verified (e.g. unclosed quote or $var).
  */
-function extractLegacySubpath(str, matchIndex, matchEnd, matchedPrefix) {
+function extractLegacySubpath(str, matchEnd, ctx, matchedPrefix) {
   const lead = str[matchEnd];
-  if (lead !== '/' && lead !== '\\') return '';
-  const quote = enclosingPathQuote(str, matchIndex);
+  if (lead !== '/' && lead !== '\\') return { ok: true, subpath: '' };
   const windowsPath = matchedPrefix.includes('\\');
   let raw = '';
+  let activeQuote = ctx.pathQuote;
+  const outerShellQuote = ctx.outerShellQuote;
   for (let i = matchEnd + 1; i < str.length; i++) {
     const ch = str[i];
-    if (quote) {
-      if (ch === quote) break;
-      if (quote === '"' && !windowsPath && ch === '\\' && i + 1 < str.length && (str[i + 1] === '"' || str[i + 1] === '\\')) {
+    if (activeQuote) {
+      if (ch === activeQuote) {
+        activeQuote = null;
+        continue;
+      }
+      if (activeQuote === '"' && !windowsPath && ch === '\\' && i + 1 < str.length && (str[i + 1] === '"' || str[i + 1] === '\\' || str[i + 1] === '$')) {
         raw += str[++i];
         continue;
       }
+      if (activeQuote === '"' && !windowsPath && (ch === '$' || ch === '`')) return { ok: false, subpath: raw + str.slice(i) };
       raw += ch;
     } else {
-      if (!windowsPath && ch === '\\' && i + 1 < str.length && /[\s"'`;|&<>()]/.test(str[i + 1])) {
+      if (outerShellQuote && ch === outerShellQuote) break;
+      if (/[\s;|&<>()\r\n]/.test(ch)) break;
+      if (ch === '"' || ch === "'") {
+        activeQuote = ch;
+        continue;
+      }
+      if (!windowsPath && ch === '\\' && i + 1 < str.length) {
         raw += str[++i];
         continue;
       }
-      if (/[\s"'`;|&<>()\r\n]/.test(ch)) break;
+      if (!windowsPath && (ch === '$' || ch === '`')) return { ok: false, subpath: raw + str.slice(i) };
       raw += ch;
     }
   }
-  return raw;
+  if (activeQuote) return { ok: false, subpath: raw };
+  return { ok: true, subpath: raw };
 }
 
 function targetExists(targetRoot, subpath) {
@@ -260,45 +397,53 @@ function targetExists(targetRoot, subpath) {
   }
 }
 
-function rewriteVerifiedString(str, targetRoot, unresolved) {
-  const matches = [...str.matchAll(LEGACY_PATH_RE)];
-  if (!matches.length) return { value: str, changed: false };
+function rewriteVerifiedString(str, targetRoot, homeInfo, unresolved) {
+  const hits = activeMatches(str, homeInfo);
+  if (!hits.length) return { value: str, changed: false };
   const missing = [];
-  for (const m of matches) {
-    const subpath = extractLegacySubpath(str, m.index, m.index + m[0].length, m[1]);
-    if (!targetExists(targetRoot, subpath)) {
-      missing.push(subpath ? subpath.replace(/\\/g, '/') : PLUGIN_NAME);
+  for (const { m, ctx } of hits) {
+    const parsed = extractLegacySubpath(str, m.index + m[0].length, ctx, m[1]);
+    if (!parsed.ok || !targetExists(targetRoot, parsed.subpath)) {
+      missing.push(parsed.subpath ? parsed.subpath.replace(/\\/g, '/') : PLUGIN_NAME);
     }
   }
   if (missing.length) {
     for (const item of missing) unresolved.add(item);
     return { value: str, changed: false };
   }
-  const value = rewriteLegacyPaths(str);
-  return { value, changed: value !== str };
+  let out = '';
+  let last = 0;
+  for (const { m } of hits) {
+    out += str.slice(last, m.index) + m[1] + PLUGIN_NAME;
+    last = m.index + m[0].length;
+  }
+  out += str.slice(last);
+  return { value: out, changed: out !== str };
 }
 
-function rewriteStrings(value, targetRoot, state) {
+function rewriteStrings(value, targetRoot, homeInfo, state) {
   if (typeof value === 'string') {
-    const res = rewriteVerifiedString(value, targetRoot, state.unresolved);
+    const res = rewriteVerifiedString(value, targetRoot, homeInfo, state.unresolved);
     if (res.changed) state.changed = true;
     return res.value;
   }
-  if (Array.isArray(value)) return value.map((item) => rewriteStrings(item, targetRoot, state));
+  if (Array.isArray(value)) return value.map((item) => rewriteStrings(item, targetRoot, homeInfo, state));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, rewriteStrings(v, targetRoot, state)]));
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, rewriteStrings(v, targetRoot, homeInfo, state)]));
   }
   return value;
 }
 
 /**
- * Repoints old-install paths in agy's settings files when the replacement
- * target exists in the new install. A file that doesn't parse as plain JSON,
- * or references a path missing from the new install, is left untouched (and
- * still counts as referencing the old install). The first rewrite keeps a .bak
- * copy. Returns { rewritten: [paths], stillReferenced: [paths], unresolved: [targets] }.
+ * Repoints old-install paths in agy's settings files when they belong to the
+ * active home's install and the replacement target exists in the new install.
+ * A file that doesn't parse as plain JSON, or references a path missing from
+ * the new install, is left untouched (and still counts as referencing the old
+ * install). The first rewrite keeps a .bak copy.
+ * Returns { rewritten: [paths], stillReferenced: [paths], unresolved: [targets] }.
  */
 export function migrateSettings({ home = homedir(), readFile = readFileSync, targetRoot = installPath({ home }) } = {}) {
+  const homeInfo = homeMatchers(home);
   const rewritten = [];
   const stillReferenced = [];
   const unresolved = new Set();
@@ -317,7 +462,7 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync, tar
       stillReferenced.push(path);
       continue;
     }
-    if (!settingsReferenceLegacy(text)) continue;
+    if (!settingsReferenceLegacy(text, homeInfo)) continue;
     let data;
     try {
       data = JSON.parse(text);
@@ -326,7 +471,7 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync, tar
       continue;
     }
     const state = { changed: false, unresolved };
-    const next = rewriteStrings(data, targetRoot, state);
+    const next = rewriteStrings(data, targetRoot, homeInfo, state);
     if (!state.changed) {
       stillReferenced.push(path);
       continue;
@@ -347,7 +492,7 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync, tar
       stillReferenced.push(path);
       continue;
     }
-    if (referencesLegacy(out)) stillReferenced.push(path);
+    if (settingsReferenceLegacy(out, homeInfo)) stillReferenced.push(path);
   }
   return { rewritten, stillReferenced, unresolved: [...unresolved] };
 }
