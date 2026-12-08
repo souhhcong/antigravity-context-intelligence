@@ -231,12 +231,23 @@ function normalizeQuotaWindow(bucket, nowMs) {
 
 // Returns the same group keys as quotaGroupForModel: Claude and GPT models
 // share Antigravity's third-party ('3p') quota, so their buckets map there too.
-function inferBucketGroup(bucket) {
-  const tag = String(bucket?.group || bucket?.model || bucket?.id || bucket?.name || bucket?.label || '').toLowerCase();
+function quotaGroupForTag(raw) {
+  const tag = typeof raw === 'string' ? raw.toLowerCase() : '';
   if (!tag) return '';
   if (/claude|anthropic|opus|sonnet|haiku/.test(tag)) return '3p';
   if (/gemini|google/.test(tag)) return 'gemini';
   if (/openai|gpt|codex|(?:^|[^a-z0-9])(?:3p|o[134])(?:[^a-z0-9]|$)/.test(tag)) return '3p';
+  return '';
+}
+
+// Checks each identifying field in precedence order, so an opaque id or map
+// key (e.g. 'bucket-17') does not hide a recognizable name or label.
+function inferBucketGroup(bucket) {
+  if (!bucket || typeof bucket !== 'object') return '';
+  for (const field of ['group', 'model', 'id', 'name', 'label']) {
+    const group = quotaGroupForTag(bucket[field]);
+    if (group) return group;
+  }
   return '';
 }
 

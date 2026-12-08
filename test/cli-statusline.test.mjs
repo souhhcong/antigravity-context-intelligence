@@ -742,6 +742,31 @@ test('named Claude and GPT quota buckets warn like the equivalent grouped payloa
     { id: 'claude-5h', remaining_percentage: 10, window: '5h', reset_time_ms: reset },
   ]);
   assert.ok(!geminiOut.includes('Quota 5h 10%'), geminiOut);
+
+  // Opaque ids / map keys must not hide a recognizable name or label: each
+  // model reads its own balance (Gemini 15%, Claude and GPT 10%).
+  const opaqueArray = [
+    { id: 'bucket-16', name: 'Gemini models', remaining_fraction: 0.15, reset_time_ms: reset },
+    { id: 'bucket-17', name: 'Claude and GPT models', remaining_fraction: 0.1, reset_time_ms: reset },
+  ];
+  const opaqueMap = {
+    'bucket-16': { label: 'Gemini', remaining_fraction: 0.15, reset_time_ms: reset },
+    'bucket-17': { label: 'OpenAI', remaining_fraction: 0.1, reset_time_ms: reset },
+  };
+  for (const [kind, quota] of [
+    ['array', opaqueArray],
+    ['map', opaqueMap],
+  ]) {
+    for (const [model, want, notWant] of [
+      ['claude-sonnet-4-5', 'Quota 5h 10%', 'Quota 5h 15%'],
+      ['gpt-5', 'Quota 5h 10%', 'Quota 5h 15%'],
+      ['gemini-3-pro', 'Quota 5h 15%', 'Quota 5h 10%'],
+    ]) {
+      const out = render(model, quota);
+      assert.ok(out.includes(want), `${model} opaque ${kind}: ${out}`);
+      assert.ok(!out.includes(notWant), `${model} opaque ${kind}: ${out}`);
+    }
+  }
 });
 
 test('normalizeIncomingQuota maps every Claude and GPT bucket tag to the shared 3p group', () => {
@@ -766,4 +791,16 @@ test('normalizeIncomingQuota maps every Claude and GPT bucket tag to the shared 
     now,
   );
   assert.equal(gemini?.fiveHour?.remainingFraction, 0.8);
+
+  // A recognizably tagged Gemini bucket next to an opaque-id third-party bucket
+  // with a recognizable name/label: Claude and GPT must still find their 10%.
+  for (const thirdParty of [
+    { id: 'bucket-17', name: 'Claude and GPT models', remaining_fraction: 0.1 },
+    { id: 'bucket-17', label: 'OpenAI', remaining_fraction: 0.1 },
+  ]) {
+    for (const model of ['claude-sonnet-4-5', 'gpt-5']) {
+      const q = normalizeIncomingQuota([{ id: 'gemini-5h', remaining_fraction: 0.9 }, thirdParty], model, now);
+      assert.equal(q?.fiveHour?.remainingFraction, 0.1, `${model} ${JSON.stringify(thirdParty)}`);
+    }
+  }
 });
