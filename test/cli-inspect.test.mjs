@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
@@ -311,4 +311,50 @@ test('the CLI falls back to the model window when context ran well past the auto
   assert.equal(report.window.usedPct, 0.6);
   assert.equal(report.window.freeTokens, 400_000);
   assert.doesNotMatch(formatReportText(report), /auto-compacts here/);
+});
+
+test('without --conversation the CLI reports the most recent non-subagent session', (t) => {
+  const root = makeTempDir();
+  t.after(() => {
+    clearParserCaches();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const appDataDir = join(root, 'antigravity');
+  const older = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const latest = 'bbbbbbbb-1111-2222-3333-444444444444';
+  const child = 'cccccccc-1111-2222-3333-444444444444';
+  const write = (id, text, at) => {
+    const logs = join(appDataDir, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    const file = join(logs, 'transcript_full.jsonl');
+    writeFileSync(file, text);
+    utimesSync(file, at, at);
+  };
+  const spawnedChild = [
+    { step_index: 7, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'invoke_subagent', args: { Role: '"Checker"' } }] },
+    { step_index: 8, type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{ "conversationId": "${child}" }` },
+  ]
+    .map((s) => JSON.stringify(s))
+    .join('\n');
+  write(older, sampleTranscriptLines(), new Date('2026-12-03T09:00:00Z'));
+  write(latest, `${sampleTranscriptLines()}\n${spawnedChild}`, new Date('2026-12-03T10:00:00Z'));
+  // A subagent written after its parent must not take over the Auto pick.
+  write(child, sampleTranscriptLines(), new Date('2026-12-03T11:00:00Z'));
+
+  const home = join(root, 'home');
+  clearParserCaches();
+  const res = resolveSnapshot({ appDataDirs: [appDataDir] }, { env: {}, home });
+  assert.equal(res.source, 'latest');
+  assert.equal(res.conversationId, latest);
+  assert.equal(res.snapshot.hasData, true);
+  assert.equal(res.appDataDir, appDataDir);
+
+  const env = { ...process.env, HOME: home, USERPROFILE: home, ANTIGRAVITY_EXECUTABLE_DATA_DIR: '' };
+  const json = JSON.parse(
+    execFileSync(process.execPath, [INSPECT_SCRIPT, '--app-data-dir', appDataDir, '--json'], { encoding: 'utf8', env }),
+  );
+  assert.equal(json.session.conversationId, latest);
+  assert.equal(json.window.currentTokens, 152000);
+  const text = execFileSync(process.execPath, [INSPECT_SCRIPT, '--app-data-dir', appDataDir], { encoding: 'utf8', env });
+  assert.match(text, /\[bbbbbbbb\]/);
 });

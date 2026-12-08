@@ -193,7 +193,7 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
         'No active conversation found automatically. Pass --conversation <id> [--app-data-dir <dir>] or --transcript <path>.',
       );
     }
-    conversationId = recent[0].conversationId;
+    conversationId = recent[0].id;
   }
 
   if (!ID_RE.test(conversationId)) {
