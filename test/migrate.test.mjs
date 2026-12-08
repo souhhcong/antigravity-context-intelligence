@@ -451,3 +451,24 @@ test('a path that ends at the old folder before a shell operator is repointed to
     assert.equal(referencesLegacy(keep), false, keep);
   }
 });
+
+test('plugin_data kept elsewhere through a link is copied, and private folders stay private', { skip: process.platform === 'win32' }, (t) => {
+  const { home } = setup(t);
+  const store = join(home, 'store');
+  mkdirSync(join(store, 'hooks'), { recursive: true });
+  writeFileSync(join(store, 'hooks', 'a.json'), 'old');
+  chmodSync(join(store, 'hooks'), 0o700);
+  const data = join(home, '.gemini', 'antigravity-cli', 'plugin_data');
+  mkdirSync(data, { recursive: true });
+  symlinkSync(store, join(data, LEGACY_PLUGIN_NAME), DIR_LINK);
+  const prev = process.umask(0o022);
+  let res;
+  try {
+    res = copyPluginData({ home });
+  } finally {
+    process.umask(prev);
+  }
+  assert.deepEqual(res.failed, []);
+  assert.equal(readFileSync(join(data, PLUGIN_NAME, 'hooks', 'a.json'), 'utf8'), 'old');
+  assert.equal(statSync(join(data, PLUGIN_NAME, 'hooks')).mode & 0o777, 0o700);
+});

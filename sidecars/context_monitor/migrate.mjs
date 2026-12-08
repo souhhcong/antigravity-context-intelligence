@@ -239,13 +239,19 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync } = 
  * Copies the files under `from` that `to` lacks, never overwriting. Not
  * cpSync: in Node 22 and 24 it aborts the whole process (an uncaught C++
  * exception) on a folder it can't read, where this throws a normal error.
- * Links and other special files are skipped (plugin_data holds plain files).
+ * The top folder may be a link (relocated storage); links inside it and
+ * other special files are skipped (plugin_data holds plain files). New
+ * folders keep the source's mode, as copyFileSync does for files.
  */
-function copyMissing(from, to) {
-  const st = lstatSync(from);
+function copyMissing(from, to, { top = true } = {}) {
+  const st = top ? statSync(from) : lstatSync(from);
   if (st.isDirectory()) {
+    const created = !existsSync(to);
     mkdirSync(to, { recursive: true });
-    for (const name of readdirSync(from)) copyMissing(join(from, name), join(to, name));
+    for (const name of readdirSync(from)) copyMissing(join(from, name), join(to, name), { top: false });
+    // Only once its contents are in: an unreadable source must not leave a
+    // folder the new copy can't write to.
+    if (created) keepMode(to, st.mode & 0o777);
   } else if (st.isFile()) {
     try {
       copyFileSync(from, to, constants.COPYFILE_EXCL);
