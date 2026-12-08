@@ -363,6 +363,105 @@ test('the sibling budget counts from the start of the call, so a slow active par
   assert.equal(warm.learningPending, 0);
 });
 
+/**
+ * A history that fills cross-session learning's whole selection: 40 older
+ * transcripts over the 256 KB "large" bar plus the 40 most recent small ones
+ * (`smallAgesMs`, newest first). Returns a writer for more sessions.
+ */
+function largeHistory(t, smallAgesMs) {
+  const root = mkdtempSync(join(tmpdir(), 'agy-large-history-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const appDir = join(root, 'antigravity');
+  const now = Date.now();
+  const id = (n) => `${n.toString(16).padStart(8, '0')}-0000-0000-0000-000000000000`;
+  const write = (n, { kb = 0, ageMs = null } = {}) => {
+    const logs = join(appDir, 'brain', id(n), '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    const file = join(logs, 'transcript.jsonl');
+    const lines = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `<USER_REQUEST>\nTask ${n} ${'x'.repeat(kb * 1024)}\n</USER_REQUEST>` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date(now - 600_000).toISOString(), model: 'gemini-4-neon-high', input_tokens: 1_000, cache_read_tokens: 20_000, output_tokens: 100 },
+    ];
+    writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    if (ageMs != null) utimesSync(file, new Date(now - ageMs), new Date(now - ageMs));
+    return { id: id(n), file };
+  };
+  for (let i = 0; i < 40; i++) write(0x1000 + i, { kb: 260, ageMs: 3_600_000 + i * 1000 });
+  const small = smallAgesMs.map((ageMs, i) => write(0x2000 + i, { ageMs }));
+  return { appDir, write, small };
+}
+
+test('a large history reuses sibling learning on every new turn instead of re-parsing it', (t) => {
+  clearParserCaches();
+  // The active session plus 39 small ones: the selection's full 80 transcripts.
+  const { appDir, small } = largeHistory(t, Array.from({ length: 40 }, (_, i) => i * 1000));
+  const active = small[0];
+
+  const first = readContextSnapshot(active.id, { appDataDirs: [appDir] });
+  assert.equal(first.learningPending, 0);
+  assert.equal(parserCacheStats().siblingParses, 79);
+  for (let step = 2; step < 4; step++) {
+    appendFileSync(active.file, JSON.stringify({ step_index: step, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 500, cache_read_tokens: 21_000, output_tokens: 50 }) + '\n');
+    readContextSnapshot(active.id, { appDataDirs: [appDir] });
+    assert.equal(parserCacheStats().siblingParses, 79, `turn ${step}: unchanged siblings are not re-parsed`);
+  }
+
+  // Budgeted: one sibling per poll until learning finishes, each parsed once.
+  clearParserCaches();
+  let snap = readContextSnapshot(active.id, { appDataDirs: [appDir], siblingBudgetMs: 0 });
+  assert.equal(snap.learningPending, 79);
+  for (let pending = 78; pending >= 0; pending--) {
+    snap = readContextSnapshot(active.id, { etag: snap.etag, appDataDirs: [appDir], siblingBudgetMs: 0 });
+    assert.equal(snap.learningPending, pending);
+  }
+  assert.equal(parserCacheStats().siblingParses, 79);
+  assert.equal(readContextSnapshot(active.id, { etag: snap.etag, appDataDirs: [appDir], siblingBudgetMs: 0 }).unchanged, true);
+});
+
+test('with the learning cache full, a new session costs one parse, not a re-parse of the whole history', (t) => {
+  clearParserCaches();
+  // An older small session outside the selection is open, so the cache holds
+  // the 80 selected siblings plus the active one.
+  const { appDir, write, small } = largeHistory(t, Array.from({ length: 41 }, (_, i) => 10_000 + i * 1000));
+  const active = small[40];
+
+  readContextSnapshot(active.id, { appDataDirs: [appDir] });
+  assert.equal(parserCacheStats().siblingParses, 80);
+  write(0x3000);
+  readContextSnapshot(active.id, { appDataDirs: [appDir] });
+  assert.equal(parserCacheStats().siblingParses, 81, 'only the new session is parsed');
+  readContextSnapshot(active.id, { appDataDirs: [appDir] });
+  assert.equal(parserCacheStats().siblingParses, 81);
+});
+
+test('viewed sessions re-entering a full learning cache reuse their analysis instead of evicting other siblings', (t) => {
+  // Unbudgeted (the sidecar) and budgeted (CLI, hooks, extension) callers.
+  for (const siblingBudgetMs of [Infinity, 0]) {
+    clearParserCaches();
+    const { appDir, write, small } = largeHistory(t, [0, ...Array.from({ length: 39 }, (_, i) => 100_000 + i * 1000)]);
+    const [active, ...older] = small;
+    // Every older session but the oldest is viewed, so its snapshot is cached.
+    // The oldest is only ever a sibling: it comes back below with just its
+    // learning entry (the one spare slot the cache keeps it in), which
+    // switching to a session the cache lacks must not evict.
+    for (const s of older.slice(0, -1)) readContextSnapshot(s.id, { appDataDirs: [appDir] });
+    readContextSnapshot(active.id, { appDataDirs: [appDir] });
+    assert.equal(parserCacheStats().siblingParses, 79);
+
+    // 39 newer sessions push the older ones out of the selection...
+    const recent = Array.from({ length: 39 }, (_, i) => write(0x3000 + i, { ageMs: 10_000 + i * 1000 }));
+    readContextSnapshot(active.id, { appDataDirs: [appDir] });
+    assert.equal(parserCacheStats().siblingParses, 79 + 39);
+
+    // ...and archiving them brings the older ones back. Switching to one of
+    // them, every selected sibling's analysis is already known.
+    for (const r of recent) rmSync(join(appDir, 'brain', r.id), { recursive: true, force: true });
+    const back = readContextSnapshot(older[0].id, { appDataDirs: [appDir], siblingBudgetMs });
+    assert.equal(back.learningPending, 0, `budget ${siblingBudgetMs}`);
+    assert.equal(parserCacheStats().siblingParses, 79 + 39, `budget ${siblingBudgetMs}: no unchanged sibling is re-parsed`);
+  }
+});
+
 test('a subagent-detection budget reads a batch per call and converges on excluding the child', (t) => {
   clearParserCaches();
   const root = mkdtempSync(join(tmpdir(), 'agy-sub-budget-'));
