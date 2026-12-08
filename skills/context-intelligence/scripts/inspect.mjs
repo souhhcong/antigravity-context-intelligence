@@ -243,19 +243,22 @@ export function evaluateCacheState(cache, turnCount = 0, nowMs = Date.now()) {
   if (cache?.compacted) {
     return { state: 'reset', label: 'Reset', warmProbability: 0, ttlMs, regime };
   }
-  if ((turnCount || 0) <= 1 && (cache?.cachedPrefix || 0) === 0) {
-    return { state: 'warming', label: 'Warming', warmProbability: 1, ttlMs, regime };
-  }
+  // A first turn that read nothing from cache has just written it: "Warming"
+  // while the TTL says it is still warm, then the usual expiring/cold states.
+  const firstWrite = (turnCount || 0) <= 1 && (cache?.cachedPrefix || 0) === 0;
+  const warming = (warmProbability) => ({ state: 'warming', label: 'Warming', warmProbability, ttlMs, regime });
   const ts = Number(cache?.lastTurnMs || 0);
   if (!ts) {
-    return { state: 'unknown', label: 'Unknown', warmProbability: null, ttlMs, regime };
+    return firstWrite ? warming(1) : { state: 'unknown', label: 'Unknown', warmProbability: null, ttlMs, regime };
   }
   const elapsedMs = Math.max(0, nowMs - ts);
 
   if (regime === 'variable') {
     const prob = predictCacheWarmProbability(elapsedMs, ttlProfile);
     const pct = Math.round(prob * 100);
-    if (pct >= 70) return { state: 'warm', label: `~${pct}% warm`, warmProbability: prob, ttlMs, regime };
+    if (pct >= 70) {
+      return firstWrite ? warming(prob) : { state: 'warm', label: `~${pct}% warm`, warmProbability: prob, ttlMs, regime };
+    }
     if (pct >= 35) return { state: 'expiring', label: `~${pct}% warm`, warmProbability: prob, ttlMs, regime };
     if (elapsedMs < 60_000) return { state: 'cold', label: 'Likely cold', warmProbability: prob, ttlMs, regime };
     const agoMin = Math.max(1, Math.floor(elapsedMs / 60_000));
@@ -265,6 +268,7 @@ export function evaluateCacheState(cache, turnCount = 0, nowMs = Date.now()) {
   const remMs = ttlMs - elapsedMs;
   if (remMs > 0) {
     const warnMs = Math.min(60_000, ttlMs * 0.2);
+    if (firstWrite && remMs > warnMs) return warming(1);
     return {
       state: remMs <= warnMs ? 'expiring' : 'warm',
       label: `${fmtDuration(remMs)} left`,

@@ -13,6 +13,7 @@ import {
   usageText,
 } from '../cli/statusline.mjs';
 import {
+  evaluateCacheWarmth,
   evaluateCompaction,
   readSessionBeacon,
   stripAnsi,
@@ -310,6 +311,33 @@ test('statusline applies manual TTL to live warmth and suppresses compact countd
   const compactOff = renderStatusline(snap, { lines: 'auto', width: 100, color: false, cliConfig: { ttl: '600000', compactAt: 'off' }, nowMs: now });
   assert.ok(!compactOff.includes('to compact'), compactOff);
   assert.equal(compactOff.split('\n').length, 1);
+});
+
+test('single-turn session shows Warming only until the effective TTL runs out', () => {
+  const now = Date.now();
+  const firstTurn = (idleMs) =>
+    makeSnap({
+      turnCount: 1,
+      cache: {
+        ...makeSnap().cache,
+        cachedPrefix: 0,
+        lastTurnMs: now - idleMs,
+        ttl: { ttlMs: 300_000, source: 'prior', regime: 'fixed', sampleCount: 0 },
+      },
+    });
+  const render = (snap, ttl = 'auto') =>
+    renderStatusline(snap, { lines: '1', width: 120, color: false, cliConfig: { ttl, compactAt: 'auto' }, nowMs: now });
+
+  assert.match(render(firstTurn(60_000)), /warming/);
+  const expired = render(firstTurn(20 * 60_000));
+  assert.doesNotMatch(expired, /warming/);
+  assert.match(expired, /cold/);
+  // A longer manual TTL keeps the first-turn cache warm for longer.
+  assert.match(render(firstTurn(20 * 60_000), '1800000'), /warming/);
+
+  assert.equal(evaluateCacheWarmth(firstTurn(60_000), now).state, 'warming');
+  assert.equal(evaluateCacheWarmth(firstTurn(270_000), now).state, 'expiring');
+  assert.equal(evaluateCacheWarmth(firstTurn(20 * 60_000), now).label, 'Cold (15m past TTL)');
 });
 
 test('session beacon disambiguates two terminals sharing the same cwd via terminal key', (t) => {

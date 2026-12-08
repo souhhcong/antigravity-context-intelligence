@@ -380,6 +380,17 @@ test('survival chart: idle detail shows the live "Now" warm probability', async 
   assert.equal(fresh.$('curve-now-line').getAttribute('class'), 'curve-now-line');
 });
 
+test('Overview: a single uncached turn shows Warming only until its TTL runs out', async () => {
+  const firstTurn = (idleMs) => snap({ turns: [turn(1, 10_000, { cacheReadTokens: 0, cacheRate: 0 })], lastTurnMs: Date.now() - idleMs });
+  const fresh = await bootApp({ snapshot: firstTurn(60_000) });
+  assert.equal(fresh.$('ttl-btn').textContent, 'Warming');
+  assert.equal(fresh.$('kv-ttl-dot').className, 'ttl-dot warm');
+
+  const stale = await bootApp({ snapshot: firstTurn(20 * 60_000) });
+  assert.equal(stale.$('ttl-btn').textContent, 'Cold · 20m ago');
+  assert.equal(stale.$('kv-ttl-dot').className, 'ttl-dot cold');
+});
+
 test('survival chart: prior and compacted states', async () => {
   const app = await bootApp({ snapshot: snap({ compacted: true }), search: cacheQuery });
   assert.equal(app.$('curve-stat-calls').textContent, '—');

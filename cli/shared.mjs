@@ -380,19 +380,22 @@ export function evaluateCacheWarmth(snap, nowMs = Date.now()) {
   if (cache.compacted) {
     return { state: 'reset', short: 'reset', label: 'Reset after compact', ttlMs, regime };
   }
-  if ((snap?.turnCount || 0) <= 1 && (cache.cachedPrefix || 0) === 0) {
-    return { state: 'warming', short: 'warming', label: 'Warming', ttlMs, regime };
-  }
+  // A first turn that read nothing from cache has just written it: "Warming"
+  // while the TTL says it is still warm, then the usual expiring/cold states.
+  const firstWrite = (snap?.turnCount || 0) <= 1 && (cache.cachedPrefix || 0) === 0;
+  const warming = { state: 'warming', short: 'warming', label: 'Warming', ttlMs, regime };
   const last = Number(cache.lastTurnMs) || 0;
   if (!last) {
-    return { state: 'unknown', short: '', label: 'Unknown', ttlMs, regime };
+    return firstWrite ? warming : { state: 'unknown', short: '', label: 'Unknown', ttlMs, regime };
   }
   const elapsedMs = Math.max(0, nowMs - last);
 
   if (regime === 'variable') {
     const prob = predictCacheWarmProbability(elapsedMs, ttl);
     const pct = Math.round(prob * 100);
-    if (pct >= 70) return { state: 'warm', short: `~${pct}%`, label: `~${pct}% likely warm`, ttlMs, regime };
+    if (pct >= 70) {
+      return firstWrite ? warming : { state: 'warm', short: `~${pct}%`, label: `~${pct}% likely warm`, ttlMs, regime };
+    }
     if (pct >= 35) return { state: 'expiring', short: `~${pct}%`, label: `~${pct}% likely warm`, ttlMs, regime };
     return { state: 'cold', short: 'cold', label: `Likely cold (${fmtDuration(elapsedMs)} idle)`, ttlMs, regime };
   }
@@ -400,6 +403,7 @@ export function evaluateCacheWarmth(snap, nowMs = Date.now()) {
   const remMs = ttlMs - elapsedMs;
   if (remMs > 0) {
     const warnMs = Math.min(60_000, ttlMs * 0.2);
+    if (firstWrite && remMs > warnMs) return warming;
     return {
       state: remMs <= warnMs ? 'expiring' : 'warm',
       short: fmtClock(remMs),
