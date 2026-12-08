@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 19;
+const PARSER_VERSION = 20;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -771,6 +771,10 @@ export function findSubagentLinks(steps = []) {
   }
   return links;
 }
+
+// The harness notice that makes the executor hand back to the planner: on a
+// review cadence, or when the user writes while it is working.
+const PLAN_REVIEW_DUE_RE = /\[plan review due\]/i;
 
 function systemMessageInner(content) {
   const s = String(content || '');
@@ -2810,6 +2814,8 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
   let usedPlanExecute = false;
   // Turn number of the planner turn whose exit_plan_mode started the current execution phase.
   let delegatorTurn = 0;
+  // User input arrived mid-execution, and the executor has not yet handed back.
+  let executionInterrupted = false;
   let plannerModel = '';
   let executorModel = '';
   let pendingCheckpoint = null;
@@ -2841,8 +2847,16 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     if (step.type === 'USER_INPUT' || step.source === 'USER_EXPLICIT') {
+      // The planning model handles user messages. One that lands while the
+      // executor is working first makes the executor hand back with
+      // enter_plan_mode; that turn still belongs to the delegation.
+      if (inExecutionPhase) executionInterrupted = true;
       inExecutionPhase = false;
       continue;
+    }
+    if (executionInterrupted && step.type === 'SYSTEM_MESSAGE' && PLAN_REVIEW_DUE_RE.test(String(step.content || ''))) {
+      inExecutionPhase = true;
+      executionInterrupted = false;
     }
     if (step.type === 'CHECKPOINT') {
       const done =
@@ -2852,7 +2866,8 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
       if (!done) continue;
       // Compaction is not a mode change: when it lands mid-execution the
       // executor resumes the same plan, so the phase and its delegator carry
-      // over. User input or enter_plan_mode ends the phase.
+      // over. User input (after the executor hands back) or enter_plan_mode
+      // ends the phase.
       compactionCount += 1;
       lastByModelPhase.clear();
       lastCtxByModel.clear();
@@ -2907,6 +2922,12 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
 
     totalOutput += output;
     if (ctx > peakContext) peakContext = ctx;
+    // Only execution mode hands back, so after user input mid-execution a turn
+    // calling enter_plan_mode is the executor's, even without the harness notice.
+    if (executionInterrupted && Array.isArray(step.tool_calls) && step.tool_calls.some((tc) => tc?.name === 'enter_plan_mode')) {
+      inExecutionPhase = true;
+    }
+    executionInterrupted = false;
     if (typeof step.model === 'string' && step.model) {
       rawModel = step.model;
       if (inExecutionPhase) {

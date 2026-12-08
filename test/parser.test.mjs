@@ -1618,6 +1618,103 @@ test('delegation survives a compaction between exit_plan_mode and the executor t
   assert.equal(replan.cost.delegation.executorTurns, 1);
 });
 
+test('user input mid-execution: the executor\'s hand-back turn stays delegated, then the planner takes over', () => {
+  const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const turn = (i, model, input, tools = []) =>
+    JSON.stringify({
+      step_index: i,
+      type: 'PLANNER_RESPONSE',
+      model,
+      input_tokens: input,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+      tool_calls: tools.map((name) => ({ name })),
+    });
+  const system = (i, content) => JSON.stringify({ step_index: i, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: `<SYSTEM_MESSAGE>${content}</SYSTEM_MESSAGE>` });
+  const checkpoint = (i) =>
+    JSON.stringify({ step_index: i, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', output_tokens: 3_000, content: 'summary' });
+  const planOff = (i) => system(i, 'Plan mode is off: this turn runs on the execution model.');
+  const reviewDue = (i) =>
+    system(
+      i,
+      '[plan review due] The user sent the message above while you were working. Every user message is handled by the planning model, so call `enter_plan_mode` now, with a status report as its reason.',
+    );
+  const planOn = (i) => system(i, '[plan review] Plan mode is on: this turn runs on the planning model. the execution model handed back with the report below.');
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+
+  // As recorded in Antigravity: the user writes while Hydrogen works, the
+  // harness asks it to hand back, Hydrogen calls enter_plan_mode, Neon plans.
+  const res = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, ['exit_plan_mode']),
+      planOff(2),
+      turn(3, 'gemini-4-hydrogen-high', 32_000, ['run_command']),
+      user(4),
+      reviewDue(5),
+      turn(6, 'gemini-4-hydrogen-high', 32_000, ['enter_plan_mode']),
+      planOn(7),
+      turn(8, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(res.turns.map((t) => t.delegatedBy), [undefined, 1, 1, undefined]);
+  assert.notEqual(res.turns[2].cacheEvent, 'model_switch', 'the hand-back continues the executor\'s own cache series');
+  assert.equal(res.plannerModelName, 'Orchestrator (Gemini 4 Neon)');
+  assert.equal(res.executorModelName, 'Gemini 4 Hydrogen');
+  const d = res.cost.delegation;
+  assert.equal(d.executorTurns, 2);
+  // 64K on Hydrogen = $0.08, or $0.256 on Neon.
+  close(d.executorCost, 0.08);
+  close(d.saved, 0.176);
+
+  // The hand-back turn is the executor's even without the harness notice.
+  const noNotice = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, ['exit_plan_mode']),
+      turn(2, 'gemini-4-hydrogen-high', 32_000, ['run_command']),
+      user(3),
+      turn(4, 'gemini-4-hydrogen-high', 32_000, ['enter_plan_mode']),
+      turn(5, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(noNotice.turns.map((t) => t.delegatedBy), [undefined, 1, 1, undefined]);
+  assert.equal(noNotice.cost.delegation.executorTurns, 2);
+
+  // User input after the executor finished goes straight to the planner.
+  const direct = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, ['exit_plan_mode']),
+      turn(2, 'gemini-4-hydrogen-high', 32_000),
+      user(3),
+      turn(4, 'gemini-4-neon-high', 10_000, ['exit_plan_mode']),
+      planOff(5),
+      turn(6, 'gemini-4-hydrogen-high', 32_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(direct.turns.map((t) => t.delegatedBy), [undefined, 1, undefined, 3]);
+  assert.equal(direct.cost.delegation.executorTurns, 2);
+  assert.deepEqual(direct.cost.delegation.orchestrators, ['Orchestrator (Gemini 4 Neon)']);
+
+  // A hand-back request that a compaction and another message overtake:
+  // the planner takes the next turn.
+  const overtaken = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, ['exit_plan_mode']),
+      turn(2, 'gemini-4-hydrogen-high', 32_000, ['run_command']),
+      user(3),
+      reviewDue(4),
+      checkpoint(5),
+      user(6),
+      turn(7, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(overtaken.turns.map((t) => t.delegatedBy), [undefined, 1, undefined]);
+  assert.equal(overtaken.cost.delegation.executorTurns, 1);
+});
+
 test('a small same-model drop served from cache is not a compaction and keeps the growth window', () => {
   const user = JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' });
   const step = (i, input, cached) =>
