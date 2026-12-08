@@ -268,6 +268,7 @@ function homeMatchers(home) {
 }
 
 function dequoteShellWord(word, windowsPath) {
+  const isWin = windowsPath || /^[a-z]:[\\/]|^\\\\/i.test(word.replace(/^["']+/, ''));
   let out = '';
   let quote = null;
   for (let i = 0; i < word.length; i++) {
@@ -275,7 +276,7 @@ function dequoteShellWord(word, windowsPath) {
     if (quote === null) {
       if (ch === '"' || ch === "'") {
         quote = ch;
-      } else if (!windowsPath && ch === '\\' && i + 1 < word.length) {
+      } else if (!isWin && ch === '\\' && i + 1 < word.length) {
         out += word[++i];
       } else {
         out += ch;
@@ -283,7 +284,7 @@ function dequoteShellWord(word, windowsPath) {
     } else if (quote === "'") {
       if (ch === "'") quote = null;
       else out += ch;
-    } else if (!windowsPath && ch === '\\' && i + 1 < word.length && (word[i + 1] === '"' || word[i + 1] === '\\')) {
+    } else if (!isWin && ch === '\\' && i + 1 < word.length && (word[i + 1] === '"' || word[i + 1] === '\\')) {
       out += word[++i];
     } else if (ch === '"') {
       quote = null;
@@ -308,7 +309,7 @@ function scanContextBefore(str, index, windowsPath) {
         quoteStart = i;
         innerSingle = false;
         innerSingleStart = -1;
-      } else if (!windowsPath && ch === '\\' && i + 1 < index) {
+      } else if (!windowsPath && ch === '\\' && i + 1 < index && /[\s"'`;|&<>()]/.test(str[i + 1])) {
         i++;
       } else if (/[\s;|&<>()\r\n]/.test(ch)) {
         wordStart = i + 1;
