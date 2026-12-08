@@ -247,10 +247,15 @@ function copyMissing(from, to, { top = true } = {}) {
   const st = top ? statSync(from) : lstatSync(from);
   if (st.isDirectory()) {
     const created = !existsSync(to);
-    mkdirSync(to, { recursive: true });
+    // Never wider than the source for group and others, even while copying
+    // (a failed attempt leaves it this way), but always usable by the owner.
+    if (created) {
+      mkdirSync(to, { recursive: true, mode: (st.mode & 0o777) | 0o700 });
+      keepMode(to, (st.mode & 0o777) | 0o700);
+    }
     for (const name of readdirSync(from)) copyMissing(join(from, name), join(to, name), { top: false });
-    // Only once its contents are in: an unreadable source must not leave a
-    // folder the new copy can't write to.
+    // The exact mode only once its contents are in: an unreadable source must
+    // not leave a folder the new copy can't write to.
     if (created) keepMode(to, st.mode & 0o777);
   } else if (st.isFile()) {
     try {
