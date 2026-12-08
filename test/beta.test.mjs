@@ -41,11 +41,13 @@ import {
   RETRY_WINDOW_MS,
   RUNAWAY_OUTPUT_TOKENS,
   activeModel,
+  appendReadLog,
   compactionCycle,
   evaluatePreInvocation,
   evaluatePreToolUse,
   hookStateDir,
   loadHookState,
+  loadReadLog,
   pendingToolOutputs,
   runHook,
 } from '../hooks/context-hooks.mjs';
@@ -483,6 +485,13 @@ function copyKeepingTimes(src, dest) {
   utimesSync(dest, atime, mtime);
 }
 
+/** The read-log entry the guard makes when it lets the original read of lines 1-50 through at `at`. */
+function seenRead(path, at) {
+  const { output, seen } = evaluatePreToolUse({ cfg: only('duplicateReadGuard'), toolCall: view(path, { StartLine: 1, EndLine: 50 }), snapshot: { liveReads: [] }, state: {}, nowMs: at });
+  assert.deepEqual(output, PASS_THROUGH);
+  return seen;
+}
+
 test('duplicate read guard blocks a covered live read once, then lets the retry through', () => {
   const cfg = only('duplicateReadGuard');
   const snapshot = readSnap('/r/a.js');
@@ -504,8 +513,7 @@ test('duplicate read guard blocks a covered live read once, then lets the retry 
 test('duplicate read guard allows reads that are not already live and unchanged', (t) => {
   const cfg = only('duplicateReadGuard');
   const snapshot = readSnap('/r/a.js');
-  const allow = (toolCall, opts = {}) =>
-    evaluatePreToolUse({ cfg, toolCall, snapshot: opts.snapshot || snapshot, state: {}, nowMs: NOW, checkDisk: opts.checkDisk ?? false }).output;
+  const allow = (toolCall, opts = {}) => evaluatePreToolUse({ cfg, toolCall, snapshot: opts.snapshot || snapshot, state: {}, nowMs: NOW, checkDisk: false }).output;
 
   assert.deepEqual(allow(view('/r/a.js')), PASS_THROUGH, 'whole file is wider than the live range');
   assert.deepEqual(allow(view('/r/a.js', { StartLine: 40, EndLine: 80 })), PASS_THROUGH, 'range runs past the live one');
@@ -524,7 +532,11 @@ test('duplicate read guard allows reads that are not already live and unchanged'
   writeFileSync(file, 'x');
   const issuedAt = secondsFromNow(60);
   const onDisk = readSnap(file, { issuedAt: iso(issuedAt) });
-  const reRead = (snap = onDisk) => allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: snap, checkDisk: true });
+  // The guard let the read through 300 ms after turn 1 was stamped and logged the file it reached.
+  const readLog = [seenRead(file, issuedAt + 300)];
+  assert.match(readLog[0].id, /^\d+:\d+$/, 'device and file id');
+  const reRead = (snap = onDisk, log = readLog) =>
+    evaluatePreToolUse({ cfg, toolCall: view(file, { StartLine: 1, EndLine: 10 }), snapshot: snap, state: {}, readLog: log, nowMs: NOW }).output;
   setMtime(file, issuedAt + 60_000);
   assert.deepEqual(reRead(), PASS_THROUGH, 'changed after the turn that first held the read');
   // Changed after the read but before turn 2 (ten seconds on) first held it: the held copy is already stale.
@@ -540,6 +552,11 @@ test('duplicate read guard allows reads that are not already live and unchanged'
   assert.equal(reRead().decision, 'deny', 'last changed just before the read was issued');
   setMtime(file, issuedAt - 60_000);
   assert.equal(reRead().decision, 'deny');
+  // Unchanged on disk, but with no reliable record of which file the read saw, the read goes through.
+  assert.deepEqual(reRead(onDisk, []), PASS_THROUGH, 'the guard never saw the read go through');
+  assert.deepEqual(reRead(onDisk, [{ ...readLog[0], at: issuedAt - 1 }]), PASS_THROUGH, 'logged before the read was issued: an earlier read');
+  assert.deepEqual(reRead(onDisk, [{ ...readLog[0], sig: `${normalizeFilePath(file)}#1-40` }]), PASS_THROUGH, 'logged for another range');
+  assert.deepEqual(reRead(onDisk, [{ ...readLog[0], id: '1:2' }]), PASS_THROUGH, 'the read saw another file');
 
   // An old mtime does not hide a later change: the status-change time (ctime) moved past the read.
   setMtime(file, Date.now() - 3_600_000);
@@ -547,10 +564,39 @@ test('duplicate read guard allows reads that are not already live and unchanged'
   assert.deepEqual(reRead(readSnap(file, { issuedAt: iso(ctimeSecond) })), PASS_THROUGH, 'ctime at or after the read');
 });
 
+test('duplicate read guard compares the file the path reaches with the one the read saw', (t) => {
+  const cfg = only('duplicateReadGuard');
+  const root = tempRoot(t);
+  // Revision A at live/a.js and revision B in a staged copy of the directory, both in place before the read.
+  for (const [dir, text] of [['live', 'A'], ['staged', 'B']]) {
+    mkdirSync(join(root, dir));
+    writeFileSync(join(root, dir, 'a.js'), text);
+  }
+  const file = join(root, 'live', 'a.js');
+  const issuedAt = secondsFromNow(60);
+  const readLog = [seenRead(file, issuedAt + 300)];
+  const reRead = () =>
+    evaluatePreToolUse({ cfg, toolCall: view(file, { StartLine: 1, EndLine: 10 }), snapshot: readSnap(file, { issuedAt: iso(issuedAt) }), state: {}, readLog, nowMs: NOW }).output;
+  assert.equal(reRead().decision, 'deny', 'the path still reaches revision A, unchanged');
+
+  // Swap the parent directory (mv live old && mv staged live). Revision B's own times predate the read.
+  renameSync(join(root, 'live'), join(root, 'old'));
+  renameSync(join(root, 'staged'), join(root, 'live'));
+  assert.equal(readFileSync(file, 'utf8'), 'B');
+  const b = statSync(file);
+  assert.ok(Math.max(b.mtimeMs, b.ctimeMs) < issuedAt, 'revision B looks untouched since the read');
+  assert.deepEqual(reRead(), PASS_THROUGH, 'another file sits at the path');
+
+  // Swap back: the path reaches the very file the read saw, so the copy in context still holds.
+  renameSync(join(root, 'live'), join(root, 'staged'));
+  renameSync(join(root, 'old'), join(root, 'live'));
+  assert.equal(reRead().decision, 'deny', 'the path reaches revision A again');
+});
+
 // Windows will not rename a link over a directory link, which this test repoints.
 const dirLinkSkip = NO_SYMLINKS || (process.platform === 'win32' && 'Windows cannot rename over a directory link');
 
-test('duplicate read guard checks each symlink on the path before following it', { skip: dirLinkSkip }, async (t) => {
+test('duplicate read guard follows symlinks to the file the path reaches', { skip: dirLinkSkip }, (t) => {
   const cfg = only('duplicateReadGuard');
   const root = tempRoot(t);
   // Two revisions side by side, `live` pointing at the first, and the read path
@@ -559,41 +605,43 @@ test('duplicate read guard checks each symlink on the path before following it',
     mkdirSync(join(root, dir));
     if (text) writeFileSync(join(root, dir, 'a.js'), text);
   }
-  symlinkSync('v1', join(root, 'live'));
+  const repoint = (target) => {
+    symlinkSync(target, join(root, 'live.next'));
+    renameSync(join(root, 'live.next'), join(root, 'live'));
+  };
+  repoint('v1');
   symlinkSync(join('..', 'live'), join(root, 'links', 'hop'));
   symlinkSync('missing.js', join(root, 'gone.js'));
   symlinkSync('loop2', join(root, 'loop1'));
   symlinkSync('loop1', join(root, 'loop2'));
   const file = join(root, 'links', 'hop', 'a.js');
-  // Read times here are exact milliseconds, so the test need not wait for the clock to pass a second.
-  const reRead = (issuedAt, path = file) =>
-    evaluatePreToolUse({ cfg, toolCall: view(path, { StartLine: 1, EndLine: 10 }), snapshot: readSnap(path, { issuedAt: new Date(issuedAt).toISOString() }), state: {}, nowMs: NOW }).output;
+  const issuedAt = secondsFromNow(60);
+  const readLog = [seenRead(file, issuedAt + 300)];
+  const reRead = (path = file) =>
+    evaluatePreToolUse({ cfg, toolCall: view(path, { StartLine: 1, EndLine: 10 }), snapshot: readSnap(path, { issuedAt: iso(issuedAt) }), state: {}, readLog, nowMs: NOW }).output;
 
   assert.equal(readFileSync(file, 'utf8'), 'A');
-  assert.equal(reRead(secondsFromNow(60)).decision, 'deny', 'nothing on the path changed after the read');
-  assert.deepEqual(reRead(secondsFromNow(60), join(root, 'gone.js')), PASS_THROUGH, 'a dangling link no longer resolves');
-  assert.deepEqual(reRead(secondsFromNow(60), join(root, 'loop1')), PASS_THROUGH, 'a link loop never resolves');
+  assert.equal(reRead().decision, 'deny', 'the chain still reaches v1/a.js, unchanged');
+  assert.deepEqual(reRead(join(root, 'gone.js')), PASS_THROUGH, 'a dangling link reaches no file');
+  assert.deepEqual(reRead(join(root, 'loop1')), PASS_THROUGH, 'a link loop reaches no file');
 
-  // Atomically repoint `live` at v2, whose file is older than the repoint:
-  // only the renamed link's ctime records the change.
-  await sleepUntil(Date.now() + 30);
-  symlinkSync('v2', join(root, 'live.next'));
-  renameSync(join(root, 'live.next'), join(root, 'live'));
+  // Atomically repoint `live` at v2, whose file's own times predate the read.
+  repoint('v2');
   assert.equal(readFileSync(file, 'utf8'), 'B');
-  const repointedAt = lstatSync(join(root, 'live')).ctimeMs;
-  const target = statSync(file);
-  assert.ok(Math.max(target.mtimeMs, target.ctimeMs) < Math.floor(repointedAt), 'v2/a.js predates the repoint');
-  assert.deepEqual(reRead(repointedAt), PASS_THROUGH, 'a link on the way changed at the read');
-  assert.equal(reRead(Math.floor(repointedAt) + 1).decision, 'deny', 'read after the repoint: nothing changed since');
+  assert.deepEqual(reRead(), PASS_THROUGH, 'the path now reaches v2/a.js');
+  repoint('v1');
+  assert.equal(reRead().decision, 'deny', 'back at the file the read saw');
 });
 
 /**
  * A transcript where turn 1 reads lines 1-50 of a file at `issuedAt` and turn 2,
  * ten seconds later, holds the result. The file's mtime is set `mtimeOffset` ms
  * from `issuedAt`; the default read time comes after the file's ctime. With
- * `viaLink`, every read goes through the symlink `src/current.js -> a.js`.
+ * `viaLink`, every read goes through the symlink `src/current.js -> a.js`. With
+ * `record`, the hook lets that read through 300 ms after turn 1 was stamped and
+ * logs the file it reached, as it does when the guard is on during the read.
  */
-function guardScenario(t, { issuedAt = secondsFromNow(60), mtimeOffset = -3_600_000, viaLink = false } = {}) {
+function guardScenario(t, { issuedAt = secondsFromNow(60), mtimeOffset = -3_600_000, viaLink = false, record = true } = {}) {
   const root = tempRoot(t);
   const appData = join(root, 'appdata');
   const file = join(root, 'src', 'a.js');
@@ -617,6 +665,10 @@ function guardScenario(t, { issuedAt = secondsFromNow(60), mtimeOffset = -3_600_
   };
   const run = (args = payload.toolCall.args) =>
     JSON.parse(execFileSync(process.execPath, [HOOK_SCRIPT, 'PreToolUse'], { input: JSON.stringify({ ...payload, toolCall: { ...payload.toolCall, args } }), env, encoding: 'utf8' }));
+  if (record) {
+    const original = { ...payload, toolCall: { ...payload.toolCall, args: { AbsolutePath: readPath, StartLine: 1, EndLine: 50 } } };
+    assert.deepEqual(runHook(original, { env, nowMs: issuedAt + 300 }), PASS_THROUGH);
+  }
   return { file, readPath, path, env, payload, run };
 }
 
@@ -629,6 +681,16 @@ test('PreToolUse end to end: re-reading a live range is denied once, the retry p
 
   // Other read tools and other events are untouched.
   assert.deepEqual(runHook({ ...payload, toolCall: { name: 'list_dir', args: {} } }, { env }), PASS_THROUGH);
+});
+
+test('PreToolUse end to end: a read the guard never saw go through is not blocked, and is logged once it is', (t) => {
+  // The guard was off (or lost the log entry) when turn 1 read the file, so it cannot tell what the agent holds.
+  const { file, env, run } = guardScenario(t, { record: false });
+  assert.deepEqual(run(), PASS_THROUGH);
+  assert.deepEqual(loadHookState(CONV, { env }).retries || {}, {}, 'no retry allowance spent');
+  const [entry, ...more] = loadReadLog(CONV, { env });
+  assert.equal(entry.sig, `${normalizeFilePath(file)}#5-20`, 'the read that went through is the baseline for its own duplicates');
+  assert.deepEqual(more, []);
 });
 
 test('PreToolUse end to end: a file changed after the read but before the next turn reads fresh', async (t) => {
@@ -673,6 +735,34 @@ test('PreToolUse end to end: a replacement that keeps the old mtime (cp -p) read
   assert.deepEqual(Object.keys(loadHookState(CONV, { env }).retries), [`${normalizeFilePath(file)}#5-20`], 'only the earlier block left an allowance');
 });
 
+test('PreToolUse end to end: a parent directory swapped for an older copy reads fresh', async (t) => {
+  // Revision A at src/a.js and revision B in a staged copy of src both exist
+  // before the read is issued, two whole seconds on.
+  const issuedAt = secondsFromNow(2);
+  const { file, env, run } = guardScenario(t, { issuedAt, record: false });
+  const src = dirname(file);
+  const staged = join(dirname(src), 'src.next');
+  mkdirSync(staged);
+  writeFileSync(join(staged, 'a.js'), 'const a = 2;\n');
+  setMtime(join(staged, 'a.js'), issuedAt - 3_600_000);
+
+  // Once turn 1 is stamped, its read goes through the real hook, which logs the file it reached.
+  await sleepUntil(issuedAt + 50);
+  assert.deepEqual(run({ AbsolutePath: file, StartLine: 1, EndLine: 50 }), PASS_THROUGH);
+  assert.equal(run().decision, 'deny', 'unchanged since the read: lines 5-20 are blocked');
+
+  // Before the next turn, swap the directory: mv src src.old && mv src.next src.
+  renameSync(src, join(dirname(src), 'src.old'));
+  renameSync(staged, src);
+  assert.equal(readFileSync(file, 'utf8'), 'const a = 2;\n');
+  const reached = statSync(file);
+  assert.ok(reached.mtimeMs < issuedAt && reached.ctimeMs < issuedAt, 'the file the path now reaches looks untouched since the read');
+
+  // A first read of another covered range (no retry allowance for it) goes through.
+  assert.deepEqual(run({ AbsolutePath: file, StartLine: 6, EndLine: 21 }), PASS_THROUGH);
+  assert.deepEqual(Object.keys(loadHookState(CONV, { env }).retries), [`${normalizeFilePath(file)}#5-20`], 'only the earlier block left an allowance');
+});
+
 test('PreToolUse end to end: a symlink repointed at an older file reads fresh', { skip: NO_SYMLINKS }, async (t) => {
   // Revision A, revision B, the link to A and a spare link to B all exist
   // before the read is issued, two whole seconds on.
@@ -703,6 +793,24 @@ test('PreToolUse end to end: a symlink repointed at an older file reads fresh', 
   // A first read of another covered range (no retry allowance for it) goes through.
   assert.deepEqual(run({ AbsolutePath: readPath, StartLine: 6, EndLine: 21 }), PASS_THROUGH);
   assert.deepEqual(Object.keys(loadHookState(CONV, { env }).retries), [`${normalizeFilePath(readPath)}#5-20`], 'only the earlier block left an allowance');
+});
+
+test('the read log keeps each appended entry and halves itself once it grows past its cap', (t) => {
+  const opts = { env: envFor(tempRoot(t)) };
+  assert.deepEqual(loadReadLog(CONV, opts), [], 'no log yet');
+  appendReadLog(CONV, { sig: '/r/a.js#all', at: 1, id: '1:2' }, opts);
+  appendReadLog(CONV, { sig: '/r/b.js#all', at: 2, id: '1:3' }, opts);
+  assert.deepEqual(
+    loadReadLog(CONV, opts).map((e) => e.sig),
+    ['/r/a.js#all', '/r/b.js#all'],
+  );
+
+  const long = 'x'.repeat(1_000);
+  for (let i = 0; i < 300; i++) appendReadLog(CONV, { sig: `/r/${long}#${i}`, at: 10 + i, id: '1:4' }, opts);
+  const left = loadReadLog(CONV, opts);
+  assert.ok(left.length < 200, `kept ${left.length} of 302 entries`);
+  assert.equal(left.at(-1).at, 309, 'the newest entry survives');
+  assert.ok(!left.some((e) => e.sig === '/r/a.js#all'), 'the oldest entries go first');
 });
 
 test('duplicate read guard keeps a retry allowance per file range', () => {

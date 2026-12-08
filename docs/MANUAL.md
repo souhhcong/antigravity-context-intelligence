@@ -43,7 +43,7 @@ Open **Settings → Beta** to feed the same telemetry back to the agent. All six
 | Feature | Flag | Hook | What the agent gets |
 | :--- | :--- | :--- | :--- |
 | Compaction nudge | `compactionNudge` | `PreInvocation` | When context is `Cheap to compact` or `Compact ready`, a note to wrap up the current step and suggest `/compact`. |
-| Duplicate read guard | `duplicateReadGuard` | `PreToolUse` (`read_file\|view_file`) | A re-read of an unchanged range still in context is blocked once; a retry goes through. |
+| Duplicate read guard | `duplicateReadGuard` | `PreToolUse` (`read_file\|view_file`) | A re-read of an unchanged range still in context is blocked once; a retry goes through. Only reads made while the guard is on count, since it checks that the path still reaches the file that read saw. |
 | Runaway output alert | `runawayOutputAlert` | `PreInvocation` | When one tool step adds 25K+ tokens, a nudge toward filtered or paged output. |
 | Heavy-context subagent nudge | `heavyContextSubagentNudge` | `PreInvocation` | At 150K+ context growing 5K+ per turn, a suggestion to delegate read-only work to a subagent. |
 | Quota pressure nudge | `quotaPressureNudge` | `PreInvocation` | When the quota group of the model in use (the one about to run, else the latest in the transcript) has 20% or less of its 5h or weekly quota left, a note to keep steps lean. Other groups' balances are ignored. |
