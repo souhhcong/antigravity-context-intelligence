@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   loadStatuslineSnapshot,
+  normalizeIncomingQuota,
   parseArgs,
   parseStdinPayload,
   renderStatusline,
@@ -674,4 +675,406 @@ test('Codex round 4 regressions: agy incoming quota payload alerts and bounded b
   const entries = readdirSync(`${boundedBeacon}.d`);
   assert.ok(entries.filter((n) => n.startsWith('t-')).length <= 16);
   assert.ok(entries.filter((n) => n.startsWith('c-')).length <= 16);
+});
+
+test('named Claude and GPT quota buckets warn like the equivalent grouped payload', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sl-3p-'));
+  const cliDir = join(root, 'antigravity-cli');
+  const env = { ...process.env, AGY_CTX_CLI_BEACON: join(root, 'beacon.json'), AGY_CTX_DISABLE_USAGE: '1' };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const reset = now + 3_600_000;
+
+  const render = (model, quota) => {
+    const dir = join(cliDir, 'brain', CONV_A, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const txPath = join(dir, 'transcript_full.jsonl');
+    writeFileSync(
+      txPath,
+      [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Bucket quota test' },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(now - 2_000).toISOString(),
+          model,
+          input_tokens: 20_000,
+          output_tokens: 200,
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+    );
+    const payload = parseStdinPayload(JSON.stringify({ session_id: CONV_A, transcript_path: txPath, quota }));
+    const snap = loadStatuslineSnapshot({ opts: { appDataDirs: [cliDir] }, payload, env, home: root, nowMs: now });
+    return renderStatusline(snap, { lines: 'auto', width: 100, color: false, nowMs: now });
+  };
+
+  const grouped = {
+    groups: {
+      gemini: { fiveHour: { remainingFraction: 0.9, resetTimeMs: reset } },
+      '3p': { fiveHour: { remainingFraction: 0.1, resetTimeMs: reset } },
+    },
+  };
+  for (const [model, tag] of [
+    ['claude-sonnet-4-5', 'claude'],
+    ['gpt-5', 'gpt'],
+  ]) {
+    const groupedOut = render(model, grouped);
+    assert.ok(groupedOut.includes('Quota 5h 10%'), `${model} grouped: ${groupedOut}`);
+
+    const arrayOut = render(model, [
+      { id: 'gemini-5h', remaining_percentage: 90, window: '5h', reset_time_ms: reset },
+      { id: `${tag}-5h`, remaining_percentage: 10, window: '5h', reset_time_ms: reset },
+    ]);
+    assert.ok(arrayOut.includes('Quota 5h 10%'), `${model} array: ${arrayOut}`);
+
+    const mapOut = render(model, {
+      gemini: { remaining_fraction: 0.9, reset_time_ms: reset },
+      [tag]: { remaining_fraction: 0.1, reset_time_ms: reset },
+    });
+    assert.ok(mapOut.includes('Quota 5h 10%'), `${model} map: ${mapOut}`);
+  }
+
+  // Gemini still ignores the third-party bucket.
+  const geminiOut = render('gemini-3-pro', [
+    { id: 'gemini-5h', remaining_percentage: 90, window: '5h', reset_time_ms: reset },
+    { id: 'claude-5h', remaining_percentage: 10, window: '5h', reset_time_ms: reset },
+  ]);
+  assert.ok(!geminiOut.includes('Quota 5h 10%'), geminiOut);
+
+  // Opaque ids / map keys must not hide a recognizable name or label: each
+  // model reads its own balance (Gemini 15%, Claude and GPT 10%).
+  const opaqueArray = [
+    { id: 'bucket-16', name: 'Gemini models', remaining_fraction: 0.15, reset_time_ms: reset },
+    { id: 'bucket-17', name: 'Claude and GPT models', remaining_fraction: 0.1, reset_time_ms: reset },
+  ];
+  const opaqueMap = {
+    'bucket-16': { label: 'Gemini', remaining_fraction: 0.15, reset_time_ms: reset },
+    'bucket-17': { label: 'OpenAI', remaining_fraction: 0.1, reset_time_ms: reset },
+  };
+  for (const [kind, quota] of [
+    ['array', opaqueArray],
+    ['map', opaqueMap],
+  ]) {
+    for (const [model, want, notWant] of [
+      ['claude-sonnet-4-5', 'Quota 5h 10%', 'Quota 5h 15%'],
+      ['gpt-5', 'Quota 5h 10%', 'Quota 5h 15%'],
+      ['gemini-3-pro', 'Quota 5h 15%', 'Quota 5h 10%'],
+    ]) {
+      const out = render(model, quota);
+      assert.ok(out.includes(want), `${model} opaque ${kind}: ${out}`);
+      assert.ok(!out.includes(notWant), `${model} opaque ${kind}: ${out}`);
+    }
+  }
+
+  // Opaque ids / map keys must not hide a weekly name or label either: the
+  // 5h and weekly warnings must match the grouped payload's.
+  const alertLine = (out) => out.split('\n').find((l) => l.includes('Quota')) || '';
+  const groupedWindows = {
+    groups: {
+      gemini: {
+        fiveHour: { remainingFraction: 0.6, resetTimeMs: reset },
+        weekly: { remainingFraction: 0.15, resetTimeMs: reset },
+      },
+      '3p': {
+        fiveHour: { remainingFraction: 0.2, resetTimeMs: reset },
+        weekly: { remainingFraction: 0.1, resetTimeMs: reset },
+      },
+    },
+  };
+  const windowArray = [
+    { id: 'bucket-1', name: 'Gemini 5h', remaining_fraction: 0.6, reset_time_ms: reset },
+    { id: 'bucket-2', name: 'Gemini weekly', remaining_fraction: 0.15, reset_time_ms: reset },
+    { id: 'bucket-3', name: 'Claude and GPT five-hour', remaining_fraction: 0.2, reset_time_ms: reset },
+    { id: 'bucket-4', name: 'Claude and GPT weekly', remaining_fraction: 0.1, reset_time_ms: reset },
+  ];
+  const windowMap = {
+    'bucket-1': { group: 'gemini', label: '5h', remaining_fraction: 0.6, reset_time_ms: reset },
+    'bucket-2': { group: 'gemini', label: 'Weekly', remaining_fraction: 0.15, reset_time_ms: reset },
+    'bucket-3': { group: '3p', label: '5h', remaining_fraction: 0.2, reset_time_ms: reset },
+    'bucket-4': { group: '3p', label: 'Weekly', remaining_fraction: 0.1, reset_time_ms: reset },
+  };
+  for (const [model, want] of [
+    ['claude-sonnet-4-5', 'Quota 5h 20% wk 10%'],
+    ['gpt-5', 'Quota 5h 20% wk 10%'],
+    ['gemini-3-pro', 'Quota wk 15%'],
+  ]) {
+    const groupedLine = alertLine(render(model, groupedWindows));
+    assert.ok(groupedLine.includes(want), `${model} grouped windows: ${groupedLine}`);
+    for (const [kind, quota] of [
+      ['array', windowArray],
+      ['map', windowMap],
+    ]) {
+      const line = alertLine(render(model, quota));
+      assert.equal(line, groupedLine, `${model} opaque ${kind} windows`);
+    }
+  }
+});
+
+test('normalizeIncomingQuota maps every Claude and GPT bucket tag to the shared 3p group', () => {
+  const now = Date.now();
+  for (const tag of ['3p', '3p_5h', 'anthropic', 'claude-opus', 'openai', 'gpt-5', 'o3-mini', 'codex']) {
+    const q = normalizeIncomingQuota(
+      [
+        { group: 'gemini', remaining_fraction: 0.8 },
+        { group: tag, remaining_fraction: 0.1 },
+      ],
+      'claude-sonnet-4-5',
+      now,
+    );
+    assert.equal(q?.fiveHour?.remainingFraction, 0.1, tag);
+  }
+  const gemini = normalizeIncomingQuota(
+    [
+      { group: 'gemini', remaining_fraction: 0.8 },
+      { group: 'gpt', remaining_fraction: 0.1 },
+    ],
+    'gemini-3-pro',
+    now,
+  );
+  assert.equal(gemini?.fiveHour?.remainingFraction, 0.8);
+
+  // A recognizably tagged Gemini bucket next to an opaque-id third-party bucket
+  // with a recognizable name/label: Claude and GPT must still find their 10%.
+  for (const thirdParty of [
+    { id: 'bucket-17', name: 'Claude and GPT models', remaining_fraction: 0.1 },
+    { id: 'bucket-17', label: 'OpenAI', remaining_fraction: 0.1 },
+  ]) {
+    for (const model of ['claude-sonnet-4-5', 'gpt-5']) {
+      const q = normalizeIncomingQuota([{ id: 'gemini-5h', remaining_fraction: 0.9 }, thirdParty], model, now);
+      assert.equal(q?.fiveHour?.remainingFraction, 0.1, `${model} ${JSON.stringify(thirdParty)}`);
+    }
+  }
+});
+
+test('normalizeIncomingQuota honors an explicit window, then scans id, label and name', () => {
+  const now = Date.now();
+  // Explicit window beats a contradicting name.
+  const explicit = normalizeIncomingQuota(
+    [{ group: '3p', window: '5h', name: 'resets weekly', remaining_fraction: 0.2 }],
+    'gpt-5',
+    now,
+  );
+  assert.equal(explicit?.fiveHour?.remainingFraction, 0.2);
+  assert.equal(explicit?.weekly, null);
+  // Opaque id: the label decides.
+  const labelled = normalizeIncomingQuota(
+    [
+      { id: 'bucket-3', group: '3p', label: '5 hour', remaining_fraction: 0.2 },
+      { id: 'bucket-4', group: '3p', label: 'Weekly', remaining_fraction: 0.1 },
+    ],
+    'claude-sonnet-4-5',
+    now,
+  );
+  assert.equal(labelled?.fiveHour?.remainingFraction, 0.2);
+  assert.equal(labelled?.weekly?.remainingFraction, 0.1);
+  // Single bucket with an opaque id and a weekly name.
+  const single = normalizeIncomingQuota({ id: 'bucket-9', name: 'Weekly', remaining_fraction: 0.1 }, 'gpt-5', now);
+  assert.equal(single?.weekly?.remainingFraction, 0.1);
+  assert.equal(single?.fiveHour, null);
+});
+
+// Renders the statusline executable for one active model and quota payload,
+// returning its quota alert row.
+function renderQuotaAlertViaCli(t, model, quota) {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sl-quota-cli-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cliDir = join(root, 'antigravity-cli');
+  const logs = join(cliDir, 'brain', CONV_A, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const transcriptPath = join(logs, 'transcript_full.jsonl');
+  writeFileSync(
+    transcriptPath,
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Quota window test' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(Date.now() - 2_000).toISOString(),
+        model,
+        input_tokens: 20_000,
+        output_tokens: 200,
+      },
+    ]
+      .map((s) => JSON.stringify(s))
+      .join('\n') + '\n',
+  );
+  const proc = spawnSync(
+    process.execPath,
+    [join(repoDir, 'cli', 'statusline.mjs'), '--no-color', '--width', '100', '-d', cliDir],
+    {
+      input: JSON.stringify({ conversationId: CONV_A, transcriptPath, quota }),
+      encoding: 'utf8',
+      env: { ...process.env, AGY_CTX_CLI_BEACON: join(root, 'beacon.json'), AGY_CTX_DISABLE_USAGE: '1' },
+    },
+  );
+  assert.equal(proc.status, 0, proc.stderr);
+  return proc.stdout.split('\n').find((l) => l.includes('Quota')) || '';
+}
+
+test('quota map keys still name the group and window when entries embed an opaque id', (t) => {
+  const reset = Date.now() + 3_600_000;
+  const bucket = (id, remaining_fraction) => ({ id, remaining_fraction, reset_time_ms: reset });
+
+  // Five-hour only: Gemini 90% under a plain key, Claude/GPT 10% under a key
+  // whose entry embeds an opaque id.
+  const grouped5h = {
+    groups: {
+      gemini: { fiveHour: { remainingFraction: 0.9, resetTimeMs: reset } },
+      '3p': { fiveHour: { remainingFraction: 0.1, resetTimeMs: reset } },
+    },
+  };
+  for (const [model, key, want] of [
+    ['gpt-5', 'gpt-5h', 'Quota 5h 10%'],
+    ['claude-sonnet-4-5', 'claude-5h', 'Quota 5h 10%'],
+    ['gemini-3-pro', 'gpt-5h', ''],
+  ]) {
+    const groupedLine = renderQuotaAlertViaCli(t, model, grouped5h);
+    assert.ok(want ? groupedLine.includes(want) : groupedLine === '', `${model} grouped: ${groupedLine}`);
+    const map = { gemini: { remaining_fraction: 0.9, reset_time_ms: reset }, [key]: bucket('bucket-17', 0.1) };
+    assert.equal(renderQuotaAlertViaCli(t, model, map), groupedLine, `${model} map ${key}`);
+  }
+
+  // Distinct five-hour and weekly balances per group, with weekly map keys.
+  const groupedWindows = {
+    groups: {
+      gemini: {
+        fiveHour: { remainingFraction: 0.6, resetTimeMs: reset },
+        weekly: { remainingFraction: 0.15, resetTimeMs: reset },
+      },
+      '3p': {
+        fiveHour: { remainingFraction: 0.2, resetTimeMs: reset },
+        weekly: { remainingFraction: 0.1, resetTimeMs: reset },
+      },
+    },
+  };
+  const windowMap = {
+    'gemini-5h': bucket('bucket-1', 0.6),
+    'gemini-weekly': bucket('bucket-2', 0.15),
+    'claude-5h': bucket('bucket-3', 0.2),
+    'claude-weekly': bucket('bucket-4', 0.1),
+  };
+  for (const [model, want] of [
+    ['claude-sonnet-4-5', 'Quota 5h 20% wk 10%'],
+    ['gpt-5', 'Quota 5h 20% wk 10%'],
+    ['gemini-3-pro', 'Quota wk 15%'],
+  ]) {
+    const groupedLine = renderQuotaAlertViaCli(t, model, groupedWindows);
+    assert.ok(groupedLine.includes(want), `${model} grouped windows: ${groupedLine}`);
+    assert.equal(renderQuotaAlertViaCli(t, model, windowMap), groupedLine, `${model} map windows`);
+  }
+});
+
+test('seven-day window aliases count as weekly quota, not five-hour', (t) => {
+  const reset = Date.now() + 3_600_000;
+  const grouped = {
+    groups: {
+      '3p': {
+        fiveHour: { remainingFraction: 0.6, resetTimeMs: reset },
+        weekly: { remainingFraction: 0.1, resetTimeMs: reset },
+      },
+    },
+  };
+  const groupedLine = renderQuotaAlertViaCli(t, 'gpt-5', grouped);
+  assert.ok(groupedLine.includes('Quota wk 10%'), groupedLine);
+  assert.ok(!groupedLine.includes('5h'), groupedLine);
+
+  const fiveHour = { remaining_fraction: 0.6, reset_time_ms: reset };
+  const weekly = { remaining_fraction: 0.1, reset_time_ms: reset };
+  const viaWindow = (alias) => [
+    { group: '3p', window: '5h', ...fiveHour },
+    { group: '3p', window: alias, ...weekly },
+  ];
+  const tokenAliases = ['7d', '7day', '7days', '7-day', '7_days', '7 days', 'wk', 'wkly', 'weekly'];
+  for (const alias of [...tokenAliases, 'rolling7days', 'last7d']) {
+    // Explicit window field, opaque-id array, map key, and a single bucket.
+    for (const [kind, quota] of [
+      ['window', viaWindow(alias)],
+      ['id', [{ id: '3p_5h', ...fiveHour }, { id: `3p_${alias}`, ...weekly }]],
+      ['map', { '3p_5h': fiveHour, [`3p_${alias}`]: { id: 'bucket-9', ...weekly } }],
+    ]) {
+      assert.equal(renderQuotaAlertViaCli(t, 'gpt-5', quota), groupedLine, `${alias} ${kind}`);
+    }
+    const single = normalizeIncomingQuota({ window: alias, ...weekly }, 'gpt-5');
+    assert.equal(single?.weekly?.remainingFraction, 0.1, `${alias} single`);
+    assert.equal(single?.fiveHour, null, `${alias} single`);
+  }
+  // A window field only names a window, so compact forms the base CLI read as
+  // weekly stay weekly there even when glued to other letters.
+  for (const alias of ['rolling7days', '7dRolling', 'P7D', 'wkRolling']) {
+    assert.equal(renderQuotaAlertViaCli(t, 'gpt-5', viaWindow(alias)), groupedLine, `${alias} window`);
+  }
+
+  // Compact weekly aliases glued to a word ('gemini-7dRolling',
+  // 'gemini-usage7d', and 'wk' as a camelCase word: 'gemini-wkRolling',
+  // 'gemini-quotaWk') stay weekly as array ids and map keys, beside an
+  // available five-hour balance, as the grouped payload and base CLI show.
+  for (const [model, prefix, group] of [
+    ['gemini-3-pro', 'gemini', 'gemini'],
+    ['gpt-5', 'gpt', '3p'],
+  ]) {
+    const groupedCompact = {
+      groups: {
+        [group]: {
+          fiveHour: { remainingFraction: 0.6, resetTimeMs: reset },
+          weekly: { remainingFraction: 0.1, resetTimeMs: reset },
+        },
+      },
+    };
+    const compactLine = renderQuotaAlertViaCli(t, model, groupedCompact);
+    assert.ok(compactLine.includes('Quota wk 10%'), `${model} grouped: ${compactLine}`);
+    assert.ok(!compactLine.includes('5h'), `${model} grouped: ${compactLine}`);
+    for (const alias of ['7dRolling', 'usage7d', 'wkRolling', 'quotaWk']) {
+      const key = `${prefix}-${alias}`;
+      for (const [kind, quota] of [
+        ['id', [{ id: `${prefix}-5h`, ...fiveHour }, { id: key, ...weekly }]],
+        ['map', { [`${prefix}-5h`]: fiveHour, [key]: weekly }],
+        ['map with opaque id', { [`${prefix}-5h`]: fiveHour, [key]: { id: 'bucket-9', ...weekly } }],
+      ]) {
+        assert.equal(renderQuotaAlertViaCli(t, model, quota), compactLine, `${model} ${key} ${kind}`);
+      }
+    }
+  }
+
+  // Weekly tokens inside opaque ids stay unrecognized (five-hour): 7d in a hex
+  // run or touching another digit ('17d' is not seven days), and 'wk' that
+  // only starts a longer word or sits inside a mixed-case id.
+  const opaqueIds = ['bucket-a7d9', '3f7d2a1b', 'fa7dce', '0c7d1e2f-9a4b-4c3d-8e2f-1a2b3c4d5e6f', '17d', '27days'];
+  for (const id of [...opaqueIds, 'wkspace-1', 'gemini-wkspace-1', 'xYwkQ2']) {
+    const q = normalizeIncomingQuota({ id, remaining_fraction: 0.1 }, 'gpt-5');
+    assert.equal(q?.fiveHour?.remainingFraction, 0.1, id);
+    assert.equal(q?.weekly, null, id);
+  }
+});
+
+test('a named Orchestrator bucket warns like the equivalent grouped Gemini payload', (t) => {
+  const reset = Date.now() + 3_600_000;
+  const grouped = {
+    groups: {
+      gemini: { fiveHour: { remainingFraction: 0.1, resetTimeMs: reset } },
+      '3p': { fiveHour: { remainingFraction: 0.9, resetTimeMs: reset } },
+    },
+  };
+  const bucket = (remaining_fraction, extra = {}) => ({ ...extra, remaining_fraction, reset_time_ms: reset });
+  for (const [model, want] of [
+    ['Orchestrator', '! Quota 5h 10%'],
+    ['claude-sonnet-4-5', ''],
+  ]) {
+    const groupedLine = renderQuotaAlertViaCli(t, model, grouped);
+    assert.equal(groupedLine, want, `${model} grouped`);
+    for (const [kind, quota] of [
+      ['map', { 'orchestrator-5h': bucket(0.1), '3p': bucket(0.9) }],
+      ['map behind opaque id', { 'orchestrator-5h': bucket(0.1, { id: 'bucket-16' }), '3p': bucket(0.9) }],
+      ['array name', [bucket(0.1, { id: 'bucket-16', name: 'Orchestrator' }), bucket(0.9, { id: '3p' })]],
+    ]) {
+      assert.equal(renderQuotaAlertViaCli(t, model, quota), groupedLine, `${model} ${kind}`);
+    }
+  }
+  // Third-party names still win over the Orchestrator prefix.
+  const plannedByClaude = normalizeIncomingQuota(
+    [bucket(0.9, { group: 'gemini' }), bucket(0.1, { name: 'Orchestrator (Claude Opus)' })],
+    'claude-opus-4-5',
+  );
+  assert.equal(plannedByClaude?.fiveHour?.remainingFraction, 0.1);
 });

@@ -229,13 +229,93 @@ function normalizeQuotaWindow(bucket, nowMs) {
   return { remainingFraction, resetTimeMs };
 }
 
-function inferBucketGroup(bucket) {
-  const tag = String(bucket?.group || bucket?.model || bucket?.id || bucket?.name || bucket?.label || '').toLowerCase();
+// Returns the same group keys as quotaGroupForModel: Claude and GPT models
+// share Antigravity's third-party ('3p') quota, so their buckets map there too.
+function quotaGroupForTag(raw) {
+  const tag = typeof raw === 'string' ? raw.toLowerCase() : '';
   if (!tag) return '';
-  if (/claude|anthropic/.test(tag)) return 'claude';
+  if (/claude|anthropic|opus|sonnet|haiku/.test(tag)) return '3p';
   if (/gemini|google/.test(tag)) return 'gemini';
-  if (/openai|gpt|o1|o3|o4/.test(tag)) return 'openai';
+  if (/openai|gpt|codex|(?:^|[^a-z0-9])(?:3p|o[134])(?:[^a-z0-9]|$)/.test(tag)) return '3p';
+  // quotaGroupForModel puts every non-third-party model, including a plain
+  // 'Orchestrator', in Gemini's group. Third-party names are checked first, so
+  // 'Orchestrator (Claude ...)' stays '3p'.
+  if (/orchestrat/.test(tag)) return 'gemini';
   return '';
+}
+
+// A quota map's key (e.g. 'gpt-5h'), kept beside any embedded id so an opaque
+// id (e.g. 'bucket-17') cannot hide the group or window the key names.
+const MAP_KEY = Symbol('quotaMapKey');
+
+// Checks each identifying field in precedence order, so an opaque id or map
+// key (e.g. 'bucket-17') does not hide a recognizable name or label.
+function inferBucketGroup(bucket) {
+  if (!bucket || typeof bucket !== 'object') return '';
+  for (const field of ['group', 'model', 'id', MAP_KEY, 'name', 'label']) {
+    const group = quotaGroupForTag(bucket[field]);
+    if (group) return group;
+  }
+  return '';
+}
+
+// A window field only ever names a window, so any 7d/wk/week substring counts
+// (e.g. 'rolling7days', '7dRolling').
+const WEEKLY_WINDOW_RE = /week|wk|7\s*[-_]?\s*d/;
+// Ids, map keys, labels and names may be opaque, so 'wk' there must end the
+// word and not continue a hex run ('3p_wk', not 'wkspace-1' or 'a3wk').
+const WEEKLY_WORD_RE = /week|(?:^|[^a-f0-9])wk(?:ly)?(?:[^a-z0-9]|$)/;
+const SEVEN_DAY_RE = /7\s*[-_]?\s*d(?:ays?)?/g;
+
+// A camelCase hump also ends a word, so 'wk' there counts when it is a whole
+// word: 'gemini-wkRolling', 'quotaWk', 'WKRolling'. 'wkspace-1' has no such
+// word, and neither does an opaque mixed-case id like 'xYwkQ2'.
+function hasWeeklyCamelWord(raw) {
+  return raw
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .some((word) => word === 'wk' || word === 'wkly');
+}
+
+// A 7d token in an id, map key, label or name counts even when glued to a
+// word ('usage7d', '7dRolling', 'rolling7days', 'P7D'), but not inside an
+// opaque id: touching another digit ('bucket-a7d9', or '17d', which is not
+// seven days) or within an all-hex run ('3f7d2a1b', 'fa7dce').
+function hasSevenDayToken(tag) {
+  for (const m of tag.matchAll(SEVEN_DAY_RE)) {
+    const before = /[a-z0-9]*$/.exec(tag.slice(0, m.index))[0];
+    const after = /^[a-z0-9]*/.exec(tag.slice(m.index + m[0].length))[0];
+    if (/\d$/.test(before) || /^\d/.test(after)) continue;
+    if ((before || after) && /^[a-f0-9]+$/.test(before + m[0] + after)) continue;
+    return true;
+  }
+  return false;
+}
+
+function quotaWindowForTag(raw, explicit) {
+  const tag = typeof raw === 'string' ? raw.toLowerCase() : '';
+  if (!tag) return '';
+  const weekly = explicit
+    ? WEEKLY_WINDOW_RE.test(tag)
+    : WEEKLY_WORD_RE.test(tag) || hasWeeklyCamelWord(raw) || hasSevenDayToken(tag);
+  if (weekly) return 'weekly';
+  if (/hour|five|(?:^|[^a-z0-9])5\s*h(?:rs?)?(?:[^a-z0-9]|$)/.test(tag)) return 'fiveHour';
+  return '';
+}
+
+// An explicit window wins; otherwise the first id, map key, label or name that
+// names a window decides, so an opaque id does not hide a weekly label.
+// Unrecognized buckets count as five-hour.
+function inferBucketWindow(bucket) {
+  const explicit = quotaWindowForTag(bucket.window, true);
+  if (explicit) return explicit;
+  for (const field of ['id', MAP_KEY, 'label', 'name']) {
+    const win = quotaWindowForTag(bucket[field], false);
+    if (win) return win;
+  }
+  return 'fiveHour';
 }
 
 export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.now()) {
@@ -258,8 +338,7 @@ export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.
     if (readBucketFraction(rawQuota) != null) {
       const win = normalizeQuotaWindow(rawQuota, nowMs);
       if (!win) return null;
-      const isWeekly = /week|7d|wk/i.test(String(rawQuota.window || rawQuota.id || rawQuota.label || ''));
-      return isWeekly ? { fiveHour: null, weekly: win } : { fiveHour: win, weekly: null };
+      return inferBucketWindow(rawQuota) === 'weekly' ? { fiveHour: null, weekly: win } : { fiveHour: win, weekly: null };
     }
   }
 
@@ -272,7 +351,7 @@ export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.
   } else {
     for (const [k, v] of Object.entries(rawQuota)) {
       if (v && typeof v === 'object' && !Array.isArray(v)) {
-        buckets.push({ id: k, ...v });
+        buckets.push({ ...v, [MAP_KEY]: k });
       }
     }
   }
@@ -293,8 +372,7 @@ export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.
   for (const b of selected) {
     const win = normalizeQuotaWindow(b, nowMs);
     if (!win) continue;
-    const isWeekly = /week|7d|wk/i.test(String(b.window || b.id || b.label || b.name || ''));
-    if (isWeekly) {
+    if (inferBucketWindow(b) === 'weekly') {
       if (!weekly || win.remainingFraction < weekly.remainingFraction) weekly = win;
     } else if (!fiveHour || win.remainingFraction < fiveHour.remainingFraction) {
       fiveHour = win;
