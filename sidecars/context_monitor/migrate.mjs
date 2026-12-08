@@ -89,6 +89,42 @@ function isGone(path) {
   }
 }
 
+function gitOriginUrl(gitDir) {
+  try {
+    const text = readFileSync(join(gitDir, 'config'), 'utf-8');
+    const sec = /\[remote\s+"origin"\]([\s\S]*?)(?:\n\[|$)/.exec(text);
+    const m = sec && /^\s*url\s*=\s*(.+)$/m.exec(sec[1]);
+    return m ? normRepo(m[1]) : '';
+  } catch {
+    return '';
+  }
+}
+
+function isImportedByAgy({ home }) {
+  const manifest = readJson(join(home, '.gemini', 'config', 'import_manifest.json'));
+  return Array.isArray(manifest?.imports) && manifest.imports.some((entry) => entry?.name === LEGACY_PLUGIN_NAME);
+}
+
+/**
+ * True when a `.git` entry inside the old plugin folder matches an agy
+ * URL install (shallow clone of OUR_REPOS recorded in import_manifest.json),
+ * rather than a developer's in-place git clone or worktree. Returns null when
+ * no `.git` entry exists.
+ */
+function isAgyManagedClone(pluginDir, home) {
+  const gitDir = join(pluginDir, '.git');
+  let gitSt;
+  try {
+    gitSt = lstatSync(gitDir);
+  } catch (err) {
+    return err?.code === 'ENOENT' ? null : false;
+  }
+  if (!gitSt.isDirectory()) return false;
+  if (!existsSync(join(gitDir, 'shallow'))) return false;
+  if (!OUR_REPOS.includes(gitOriginUrl(gitDir))) return false;
+  return isImportedByAgy({ home });
+}
+
 /**
  * What sits at plugins/context-monitor, from this copy's point of view:
  * 'absent'; 'linked' (a symlink, left alone); 'checkout' (an in-place git
@@ -112,12 +148,8 @@ export function legacyKind({ root = DEFAULT_ROOT, home = homedir() } = {}) {
   } catch {
     return 'foreign';
   }
-  try {
-    lstatSync(join(path, '.git'));
-    return 'checkout';
-  } catch (err) {
-    if (err?.code !== 'ENOENT') return 'foreign';
-  }
+  const clone = isAgyManagedClone(path, home);
+  if (clone === false) return 'checkout';
   const manifest = readJson(join(path, 'plugin.json'));
   if (manifest?.name !== LEGACY_PLUGIN_NAME) return 'foreign';
   // Ours only if a URL names this project and none names another one (a fork
@@ -421,9 +453,16 @@ function resolveStaticWordPath(word, home) {
   return '';
 }
 
+const RELATIVE_LEGACY_RE = new RegExp(`(?:^|/)(?:\\.gemini/config/plugins|config/plugins|plugins)/${LEGACY_PLUGIN_NAME}(?:$|/)`, 'i');
+
 function wordPointsIntoLegacy(word, homeInfo) {
   const resolved = resolveStaticWordPath(word, homeInfo.home);
-  if (!resolved) return false;
+  if (!resolved) {
+    const cleaned = String(word || '').replace(/^[^\\/]+=/, '');
+    if (!cleaned) return false;
+    const normRel = posix.normalize(cleaned.replace(/\\/g, '/'));
+    return RELATIVE_LEGACY_RE.test(normRel);
+  }
   const ci = process.platform === 'win32' || /^[a-z]:|^\\\\/i.test(resolved);
   const norm = normFsPath(resolved, ci);
   const oldSet = ci ? homeInfo.oldLower : homeInfo.oldExact;
@@ -779,6 +818,21 @@ function releaseLock({ home, token }) {
   }
 }
 
+function runGit(dir, args) {
+  return new Promise((resolvePromise) => {
+    execFile('git', ['-C', dir, ...args], { timeout: AGY_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+      resolvePromise({ ok: !err, stdout: String(stdout || '') });
+    });
+  });
+}
+
+async function isCleanSingleCommitClone(dir) {
+  const status = await runGit(dir, ['status', '--porcelain']);
+  if (!status.ok || status.stdout.trim() !== '') return false;
+  const count = await runGit(dir, ['rev-list', '--count', 'HEAD']);
+  return count.ok && count.stdout.trim() === '1';
+}
+
 /**
  * Runs the migration once. Resolves to the recorded state:
  * { status: 'done' | 'waiting' | 'failed' | 'skipped', detail, steps, lastAttemptMs }.
@@ -789,6 +843,7 @@ export async function runMigration({
   env = process.env,
   agyBin,
   execFileImpl = execFile,
+  gitCheckImpl = isCleanSingleCommitClone,
   nowMs = Date.now(),
 } = {}) {
   const kind = legacyKind({ root, home });
@@ -812,6 +867,9 @@ export async function runMigration({
     const now = legacyKind({ root, home });
     if (now === 'absent') return record('done', `moved from ${LEGACY_PLUGIN_NAME} to ${PLUGIN_NAME}`);
     if (now !== 'ours') return record('skipped', `old copy is ${now}`);
+    if (existsSync(join(legacyPath({ home }), '.git')) && !(await gitCheckImpl(legacyPath({ home })))) {
+      return record('skipped', 'old copy has local git changes');
+    }
     const opts = { bin: agyBin || findAgyBinary({ env, home }), env, home, execFileImpl };
     const disabled = await agy(['plugin', 'disable', LEGACY_PLUGIN_NAME], opts);
     steps.push({ step: 'disable', ok: disabled.ok, output: disabled.output || disabled.error });

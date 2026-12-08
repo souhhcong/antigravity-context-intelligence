@@ -3,6 +3,7 @@
 // plugin_data copy, and the agy disable -> uninstall sequence.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -633,7 +634,8 @@ test('paths outside the active home install are left untouched and do not block 
   );
 });
 
-test('in-place git checkouts (.git dir or worktree file) are skipped by automatic migration', async (t) => {
+test('in-place git checkouts are skipped, while clean agy shallow clones migrate', async (t) => {
+  // 1. Developer checkouts (.git dir without shallow/manifest, or .git worktree file) are skipped.
   for (const kind of ['dir', 'file']) {
     const { home, root, old } = setup(t);
     const gitEntry = join(old, '.git');
@@ -647,6 +649,86 @@ test('in-place git checkouts (.git dir or worktree file) are skipped by automati
     assert.deepEqual(agy.calls, [], kind);
     assert.equal(existsSync(gitEntry), true, kind);
   }
+
+  // 2. Real shallow clone matching `agy plugin install <GitHub URL>` migrates cleanly.
+  const srcRepo = mkdtempSync(join(tmpdir(), 'agy-src-repo-'));
+  t.after(() => rmSync(srcRepo, { recursive: true, force: true }));
+  mkdirSync(join(srcRepo, 'cli'), { recursive: true });
+  writeFileSync(join(srcRepo, 'plugin.json'), JSON.stringify({ name: LEGACY_PLUGIN_NAME, version: '1.4.1', repository: OUR_REPOS[0] }));
+  writeFileSync(join(srcRepo, 'cli', 'statusline.mjs'), '');
+  execFileSync('git', ['init', '-q'], { cwd: srcRepo });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: srcRepo });
+  execFileSync('git', ['add', '.'], { cwd: srcRepo });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: srcRepo });
+
+  const makeAgyClone = () => {
+    const { home, root, old } = setup(t, { legacy: 'none' });
+    execFileSync('git', ['clone', '--depth', '1', '-q', `file://${srcRepo}`, old]);
+    execFileSync('git', ['-C', old, 'remote', 'set-url', 'origin', `${OUR_REPOS[0]}.git`]);
+    writeFileSync(
+      join(home, '.gemini', 'config', 'import_manifest.json'),
+      JSON.stringify({ imports: [{ name: LEGACY_PLUGIN_NAME, source: 'antigravity' }] }),
+    );
+    return { home, root, old };
+  };
+
+  // Without import_manifest.json, even a shallow clone is treated as a developer checkout.
+  {
+    const { home, root } = makeAgyClone();
+    rmSync(join(home, '.gemini', 'config', 'import_manifest.json'));
+    assert.equal(legacyKind({ root, home }), 'checkout');
+  }
+
+  // Clean agy-managed shallow clone migrates.
+  {
+    const { home, root, old } = makeAgyClone();
+    assert.equal(legacyKind({ root, home }), 'ours');
+    assert.equal(needsMigration({ root, home, nowMs: 5, env: {} }), true);
+    const agy = fakeAgy({ home });
+    const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+    assert.equal(res.status, 'done', res.detail);
+    assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`, `plugin uninstall ${LEGACY_PLUGIN_NAME}`]);
+    assert.equal(existsSync(old), false);
+  }
+
+  // An agy-managed shallow clone with local uncommitted edits is preserved.
+  {
+    const { home, root, old } = makeAgyClone();
+    const localEdit = join(old, 'local-work.txt');
+    writeFileSync(localEdit, 'keep me');
+    const agy = fakeAgy({ home });
+    const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+    assert.equal(res.status, 'skipped', res.detail);
+    assert.deepEqual(agy.calls, []);
+    assert.equal(existsSync(localEdit), true);
+  }
+});
+
+test('relative legacy statusline paths keep the old copy disabled', async (t) => {
+  const { home, root, old } = setup(t);
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+
+  for (const cmd of [
+    'cd "$HOME" && node .gemini/config/plugins/context-monitor/cli/statusline.mjs',
+    'cd "$HOME/.gemini" && node config/plugins/context-monitor/cli/statusline.mjs',
+    'cd "$HOME/.gemini/config" && node plugins/context-monitor/cli/statusline.mjs',
+    'cd "$HOME" && node ./.gemini/config/plugins/./context-monitor/cli/statusline.mjs',
+  ]) {
+    const original = JSON.stringify({ statusLine: { command: cmd } });
+    writeFileSync(file, original);
+    assert.equal(settingsStillReferenceLegacy({ home }), true, cmd);
+    assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [file], unresolved: ['<non-canonical path>'] }, cmd);
+    assert.equal(readFileSync(file, 'utf8'), original, cmd);
+  }
+
+  const agy = fakeAgy({ home });
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+  assert.equal(res.status, 'waiting', res.detail);
+  assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`]);
+  assert.equal(existsSync(join(old, 'cli', 'statusline.mjs')), true);
 });
 
 test('directory and relative-wrapper statusline commands keep the old copy disabled', async (t) => {
