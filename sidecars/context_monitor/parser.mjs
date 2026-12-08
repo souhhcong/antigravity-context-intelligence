@@ -2215,15 +2215,17 @@ export function setCachedAccountUsage(usage, nowMs = usage?.fetchedAtMs || Date.
 
 /**
  * Trigger an asynchronous `agy usage --json` refresh if stale: past its TTL,
- * or a window has reset since the last attempt. Never throws and is safe to
- * call fire-and-forget from polling loops or request handlers.
+ * or a window has reset since the reading was taken. Failed fetches back off
+ * before retrying. Never throws and is safe to call fire-and-forget from
+ * polling loops or request handlers.
  */
 export function refreshAccountUsage({ force = false, agyBin, nowMs = Date.now(), signal, env = process.env, home = homedir() } = {}) {
   if (env.AGY_CTX_DISABLE_USAGE === '1') return Promise.resolve(null);
   if (accountUsageState.inFlight) return accountUsageState.inFlight;
-  const resetSinceAttempt = lastPassedQuotaReset(accountUsageState.data, nowMs) > accountUsageState.lastAttemptMs;
-  if (!force && accountUsageState.data && nowMs - accountUsageState.fetchedAtMs < USAGE_TTL_MS && !resetSinceAttempt) {
-    return Promise.resolve(accountUsageState.data);
+  const { data, fetchedAtMs } = accountUsageState;
+  const fresh = data && nowMs - fetchedAtMs < USAGE_TTL_MS && lastPassedQuotaReset(data, nowMs) <= fetchedAtMs;
+  if (!force && fresh) {
+    return Promise.resolve(data);
   }
   if (!force && accountUsageState.lastErrorMs && nowMs - accountUsageState.lastErrorMs < USAGE_ERROR_BACKOFF_MS) {
     return Promise.resolve(accountUsageState.data);

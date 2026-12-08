@@ -321,51 +321,86 @@ test('a quota window that resets after its reading reads as unavailable until a 
   assert.equal(fresh.cost.quota.weekly.remainingFraction, 0.39);
 });
 
-test('refreshAccountUsage fetches again once a window resets, without retrying a reading that is still behind', { skip: process.platform === 'win32' }, async (t) => {
+/**
+ * A fake POSIX-sh `agy` that prints the reading set with `report()`
+ * (failing while none is set) and counts its calls. Readings it
+ * returns are stamped with the real clock, so tests pass `nowMs` close to it.
+ */
+function fakeAgy(t) {
   clearParserCaches();
   const dir = mkdtempSync(join(tmpdir(), 'agy-usage-'));
   t.after(() => {
     clearParserCaches();
     rmSync(dir, { recursive: true, force: true });
   });
-  const T = Date.now();
   const output = join(dir, 'usage.json');
   const calls = join(dir, 'calls');
   const agyBin = join(dir, 'agy');
   writeFileSync(agyBin, `#!/bin/sh\necho x >> "${calls}"\ncat "${output}"\n`, { mode: 0o755 });
-  const callCount = () => (existsSync(calls) ? readFileSync(calls, 'utf-8').trim().split('\n').length : 0);
-  const agyOutput = (fiveHourReset) => JSON.stringify({
-    command: {
-      data: {
-        groups: [{
-          name: 'Gemini Models',
-          buckets: [
-            { id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, reset_time: new Date(fiveHourReset).toISOString() },
-            { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5, reset_time: new Date(T + 86_400_000).toISOString() },
-          ],
-        }],
-      },
+  const bucket = (id, window, [remaining, resetMs]) => ({ id, window, remaining_fraction: remaining, reset_time: new Date(resetMs).toISOString() });
+  return {
+    refresh: (nowMs) => refreshAccountUsage({ agyBin, nowMs, env: {} }),
+    calls: () => (existsSync(calls) ? readFileSync(calls, 'utf-8').trim().split('\n').length : 0),
+    report(reading) {
+      if (!reading) return rmSync(output, { force: true });
+      const buckets = [bucket('gemini-5h', '5h', reading.fiveHour), bucket('gemini-weekly', 'weekly', reading.weekly)];
+      writeFileSync(output, JSON.stringify({ command: { data: { groups: [{ name: 'Gemini Models', buckets }] } } }));
     },
-  });
-  const refresh = (nowMs) => refreshAccountUsage({ agyBin, nowMs, env: {} });
+  };
+}
 
-  const stale = setCachedAccountUsage(geminiReading({ fetchedAtMs: T, fiveHour: [0.05, T + 1_000], weekly: [0.5, T + 86_400_000] }));
-  assert.equal(await refresh(T + 500), stale, 'within the TTL and before the reset, the reading stands');
-  assert.equal(callCount(), 0);
+const skipOnWindows = { skip: process.platform === 'win32' };
 
-  // agy still reports the old window (its reset time is already behind us).
-  writeFileSync(output, agyOutput(T + 1_500));
-  const behind = await refresh(T + 2_000);
-  assert.equal(callCount(), 1, 'the reset makes the reading stale before its TTL');
+test('refreshAccountUsage fetches again once a window resets, without retrying a reading that is still behind', skipOnWindows, async (t) => {
+  const agy = fakeAgy(t);
+  const now = Date.now();
+  const weekly = [0.5, now + 86_400_000];
+  const stale = setCachedAccountUsage(geminiReading({ fetchedAtMs: now - 60_000, fiveHour: [0.05, now - 1_000], weekly }));
+
+  assert.equal(await agy.refresh(now - 2_000), stale, 'within the TTL and before the reset, the reading stands');
+  assert.equal(agy.calls(), 0);
+
+  // agy still reports the old window, whose reset is already behind us.
+  agy.report({ fiveHour: [0.05, now - 1_000], weekly });
+  const behind = await agy.refresh(now);
+  assert.equal(agy.calls(), 1, 'the reset makes the reading stale before its TTL');
   assert.notEqual(behind, stale);
-  assert.equal(await refresh(T + 3_000), behind, 'a reading still behind the reset is not fetched again at once');
-  assert.equal(callCount(), 1);
+  assert.equal(await agy.refresh(now + 1_000), behind, 'a reading taken after the reset is not fetched again at once');
+  assert.equal(agy.calls(), 1);
+});
 
-  // The next reset after that attempt triggers another fetch, which brings the new window.
-  writeFileSync(output, agyOutput(T + 5 * 3_600_000));
-  setCachedAccountUsage(geminiReading({ fetchedAtMs: T + 4_000, fiveHour: [0.05, T + 5_000], weekly: [0.5, T + 86_400_000] }));
-  const fresh = await refresh(T + 6_000);
-  assert.equal(callCount(), 2);
-  assert.equal(fresh.groups.gemini.fiveHour.remainingFraction, 0.9);
-  assert.equal(fresh.groups.gemini.fiveHour.resetTimeMs, T + 5 * 3_600_000);
+test('polling retries a failed fetch after a reset once the error backoff ends, before the old reading\'s TTL', skipOnWindows, async (t) => {
+  const { appDir, id } = quotaSession(t);
+  const agy = fakeAgy(t);
+  const now = Date.now();
+  const opts = { appDataDirs: [appDir], quotaOverrides: {} };
+  // Taken a minute ago, so its TTL runs out at now + 120s; the 5h window reset a second ago.
+  setCachedAccountUsage(geminiReading({ fetchedAtMs: now - 60_000, fiveHour: [0.05, now - 1_000], weekly: [0.4, now + 86_400_000] }));
+  // Polls as the sidecar makes them: never forced, always with the last etag.
+  let etag = 'first';
+  const poll = async (nowMs) => {
+    await agy.refresh(nowMs);
+    const snap = readContextSnapshot(id, { ...opts, etag, nowMs });
+    etag = snap.etag;
+    return snap;
+  };
+
+  // agy fails on the first fetch after the reset.
+  const failed = await poll(now);
+  assert.equal(agy.calls(), 1);
+  assert.equal(failed.cost.quota.fiveHour.expired, true);
+  assert.equal(failed.cost.quota.fiveHour.remainingFraction, null);
+
+  // agy recovers, but polls inside the error backoff wait.
+  agy.report({ fiveHour: [0.97, now + 5 * 3_600_000], weekly: [0.39, now + 86_400_000] });
+  assert.equal((await poll(now + 30_000)).unchanged, true);
+  assert.equal(agy.calls(), 1, 'no retry inside the error backoff');
+
+  // After the backoff (and well before the old TTL), the next poll shows the fresh balance.
+  const recovered = await poll(now + 65_000);
+  assert.equal(agy.calls(), 2);
+  assert.notEqual(recovered.unchanged, true);
+  assert.equal(recovered.cost.quota.fiveHour.expired, false);
+  assert.equal(recovered.cost.quota.fiveHour.remainingFraction, 0.97);
+  assert.equal(recovered.cost.quota.weekly.remainingFraction, 0.39);
 });
