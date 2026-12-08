@@ -23,6 +23,7 @@ import {
   parseTuiSlashCommand,
 } from '../hooks/context-hooks.mjs';
 import { PLUGIN_NAME, REPO_URL } from '../sidecars/context_monitor/updates.mjs';
+import { LEGACY_PLUGIN_NAME } from '../sidecars/context_monitor/migrate.mjs';
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(repo, p), 'utf8');
@@ -118,7 +119,7 @@ test('install paths and slash commands in docs use the plugin id agy installs un
   assert.ok(readme.includes(`agy plugin install ${REPO_URL}`), 'README install URL drifted from REPO_URL');
   let paths = 0;
   let commands = 0;
-  for (const file of DOCS) {
+  for (const file of [...DOCS, 'skills/context-intelligence/SKILL.md', 'skills/tui/SKILL.md']) {
     const text = read(file);
     for (const [, dir] of text.matchAll(/~\/\.gemini\/config\/plugins\/([\w.-]+)\//g)) {
       paths++;
@@ -126,11 +127,22 @@ test('install paths and slash commands in docs use the plugin id agy installs un
     }
     for (const [, ns] of text.matchAll(/(?<![\w/])\/([\w.-]+):tui\b/g)) {
       commands++;
+      // The manual's migration note names the old command it replaces.
+      if (file === 'docs/MANUAL.md' && ns === LEGACY_PLUGIN_NAME) continue;
       assert.equal(ns, id, `${file} names slash command /${ns}:tui`);
     }
   }
   assert.ok(paths > 0 && commands > 0, 'found no install paths or /<id>:tui commands; did the extraction break?');
   assert.equal(parseTuiSlashCommand(`/${id}:tui`).matched, true, 'PreInvocation hook does not intercept /<id>:tui');
+  assert.equal(parseTuiSlashCommand(`/${LEGACY_PLUGIN_NAME}:tui`).matched, true, 'the old command stopped working');
+  assert.ok(manual.includes(`agy plugin uninstall ${LEGACY_PLUGIN_NAME}`), 'the manual no longer explains the move from the old id');
+  // An old copy's Update checks the version in its own folder, which an install
+  // under the new id never changes. The manual must quote what released
+  // v1.3.2-v1.4.1 updaters then say (fixed text: those builds can't change).
+  assert.ok(
+    manual.includes('`agy finished, but the installed version is still v<old version>. Try again.`'),
+    'the manual must say what the old Update button reports across the rename',
+  );
 });
 
 test('"zero npm dependencies": no manifest declares any, and code imports only node: builtins or host APIs', () => {

@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import * as initialParserMod from './parser.mjs';
 import { checkForUpdate, runUpdate } from './updates.mjs';
+import { startMigration } from './migrate.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PARSER_PATH = join(__dirname, 'parser.mjs');
@@ -93,3 +94,6 @@ app.api('/api/update-status', (data) => checkForUpdate({ force: data?.force === 
 app.api('/api/update', (data) => runUpdate({ requested: typeof data?.expected === 'string' ? data.expected : undefined }), 'POST');
 
 app.run();
+
+// Moves a copy installed under the old id, in the background (no-op once done).
+startMigration();

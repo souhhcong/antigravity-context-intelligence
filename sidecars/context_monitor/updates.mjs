@@ -11,11 +11,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findAgyBinary } from './parser.mjs';
 
-// The plugin id from plugin.json. agy installs to plugins/<id> and namespaces
-// skills as /<id>:<skill>, so this stays 'context-monitor' after the product
-// rename: changing it would make Update install a second copy beside the old
-// one and strand users' /statusline paths.
-export const PLUGIN_NAME = 'context-monitor';
+// The plugin id from plugin.json: agy installs to plugins/<id> and namespaces
+// skills as /<id>:<skill>. It was 'context-monitor' before the rename; migrate.mjs
+// moves installs made under that id.
+export const PLUGIN_NAME = 'context-intelligence';
 export const REPO_URL = 'https://github.com/souhhcong/antigravity-context-intelligence';
 export const LATEST_RELEASE_API = 'https://api.github.com/repos/souhhcong/antigravity-context-intelligence/releases/latest';
 export const CHECK_TTL_MS = 6 * 3_600_000;
@@ -80,6 +79,13 @@ export function installKind({ root = DEFAULT_ROOT, home = homedir() } = {}) {
     if (lstatSync(target).isSymbolicLink()) return 'linked';
     return realpathSync(target) === realpathSync(root) ? 'managed' : 'unmanaged';
   } catch {
+    // A checkout still linked under the id it had before the rename is a developer setup too.
+    try {
+      const legacy = join(home, '.gemini', 'config', 'plugins', 'context-monitor');
+      if (lstatSync(legacy).isSymbolicLink() && realpathSync(legacy) === realpathSync(root)) return 'linked';
+    } catch {
+      // Neither install path exists.
+    }
     return 'unmanaged';
   }
 }

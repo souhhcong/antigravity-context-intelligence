@@ -47,13 +47,13 @@ Open **Plugins → Context** via **Toggle Side Panels** or **Toggle Overview Pan
 
 ```bash
 # Inside agy: register the compact statusline
-/statusline node ~/.gemini/config/plugins/context-monitor/cli/statusline.mjs
+/statusline node ~/.gemini/config/plugins/context-intelligence/cli/statusline.mjs
 
 # Inside agy: launch the 4-tab TUI directly (0 LLM turns, auto-opens in tmux/Zellij/WezTerm/Kitty/iTerm2/Ghostty/Terminal)
-/context-monitor:tui
+/context-intelligence:tui
 
 # Or launch manually in any split pane
-node ~/.gemini/config/plugins/context-monitor/cli/tui.mjs
+node ~/.gemini/config/plugins/context-intelligence/cli/tui.mjs
 ```
 
 **Antigravity IDE / VS Code:** install **Antigravity Context Intelligence** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor) or [Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor) ([extension docs](vscode-extension/README.md)):

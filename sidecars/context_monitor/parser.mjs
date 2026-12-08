@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -2267,14 +2267,28 @@ export function parseAgyUsageOutput(text, nowMs = Date.now()) {
 export function findAgyBinary({ env = process.env, home = homedir(), platform = process.platform } = {}) {
   if (env.AGY_BIN) return env.AGY_BIN;
   const exe = platform === 'win32' ? 'agy.exe' : 'agy';
+  const winCandidates =
+    platform === 'win32'
+      ? [
+          ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, 'agy', 'bin', exe)] : []),
+          join(home, 'AppData', 'Local', 'agy', 'bin', exe),
+        ]
+      : [];
   const candidates = [
     join(home, '.local', 'bin', exe),
+    join(home, '.gemini', 'bin', exe),
+    ...winCandidates,
     join(home, '.antigravity', 'bin', exe),
-    '/opt/homebrew/bin/agy',
-    '/usr/local/bin/agy',
+    ...(platform === 'win32' ? [] : ['/opt/homebrew/bin/agy', '/usr/local/bin/agy']),
   ];
   for (const p of candidates) {
-    if (existsSync(p)) return p;
+    try {
+      if (!statSync(p).isFile()) continue;
+      if (platform !== 'win32') accessSync(p, constants.X_OK);
+      return p;
+    } catch {
+      // Missing, unreadable, or non-executable candidate; try the next one.
+    }
   }
   return exe;
 }

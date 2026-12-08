@@ -97,7 +97,7 @@ export function parseBenchArgs(argv = []) {
           model: '',
           effort: '',
           maxUsd: 1.0,
-          pluginName: 'context-monitor',
+          pluginName: 'context-intelligence',
           stageName: '',
           pluginSource: DEFAULT_PLUGIN_SOURCE,
           agyBin: 'agy',
@@ -222,7 +222,7 @@ export function benchUsageText() {
     '  --max-usd <amount>         Stop before starting new runs once USD reaches cap (default: 1.00)',
     '  --model <name>             Pin model for all runs',
     '  --effort <level>           Pin reasoning effort (low|medium|high|xhigh|max)',
-    '  --plugin-name <name>       Plugin name checked in user profile (default: context-monitor)',
+    '  --plugin-name <name>       Plugin name checked in user profile (default: context-intelligence)',
   '  --stage-name <name>        Directory/manifest name staged in treatment workspace (default: <plugin-name>-bench)',
     '  --plugin-source <dir>      Plugin checkout the treatment arm runs (default: this repository)',
     '  --agy-bin <path>           Path to agy CLI or mock script (default: agy)',
@@ -1892,7 +1892,7 @@ function invokeAgy(agyBin, args, cwd, env = process.env) {
 export function validatePluginName(name, flagName = '--plugin-name') {
   const n = String(name ?? '');
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(n) || n.includes('..')) {
-    throw new Error(`Invalid ${flagName} "${n}": use a single directory name such as context-monitor`);
+    throw new Error(`Invalid ${flagName} "${n}": use a single directory name such as context-intelligence`);
   }
   return n;
 }
@@ -1954,6 +1954,9 @@ export function stagePlugin(source, workDir, name) {
  * Both arms would load a copy installed and enabled in the user's profile, so
  * the control would not be a control. Refuse to run rather than mis-measure.
  */
+/** Every id this plugin has had, and the default bench stage name of each: any of them loads the plugin. */
+const PLUGIN_IDS_EVER = ['context-intelligence', 'context-monitor'].flatMap((id) => [id, `${id}-bench`]);
+
 export function assertPluginNotInstalled(opts) {
   const res = invokeAgy(opts.agyBin, ['plugin', 'list', '--json'], process.cwd());
   let list;
@@ -1962,7 +1965,8 @@ export function assertPluginNotInstalled(opts) {
   } catch {
     throw new Error(`Could not read installed plugins with \`${opts.agyBin} plugin list --json\`: ${(res.stderr || res.stdout || '').trim()}`);
   }
-  const names = new Set([opts.pluginName, resolvedStageName(opts)]);
+  // A copy installed under the other id (or staged under either) loads just the same.
+  const names = new Set([opts.pluginName, resolvedStageName(opts), ...PLUGIN_IDS_EVER]);
   const hit = (Array.isArray(list) ? list : []).find((p) => names.has(p?.name) && p?.enabled !== false);
   if (hit) {
     throw new Error(
@@ -2288,8 +2292,10 @@ export function runBenchmark(opts) {
             // A copy already in the workspace (committed, or left in a plain
             // folder) would load in the control arm too: start every arm clean.
             // rmSync removes a symlink itself rather than what it points to.
-            rmSync(pluginStageDir(workDir, opts.pluginName), { recursive: true, force: true });
-            rmSync(pluginStageDir(workDir, stageName), { recursive: true, force: true });
+            // Copies staged under the other id count too.
+            for (const name of new Set([opts.pluginName, stageName, ...PLUGIN_IDS_EVER])) {
+              rmSync(pluginStageDir(workDir, name), { recursive: true, force: true });
+            }
             if (enabled) stagePlugin(opts.pluginSource, workDir, stageName);
             if (Array.isArray(scenario.setupFixtures) && scenario.setupFixtures.length) {
               materializeSetupFixtures(workDir, scenario.setupFixtures);
