@@ -167,7 +167,7 @@ function settingsReferenceLegacy(text, homeInfo) {
   try {
     return hasActiveLegacyInValue(JSON.parse(text), homeInfo);
   } catch {
-    return activeMatches(String(text).replace(/\\\//g, '/'), homeInfo).length > 0;
+    return hasActiveLegacyInString(String(text).replace(/\\\//g, '/'), homeInfo);
   }
 }
 
@@ -342,11 +342,69 @@ function activeMatches(str, homeInfo) {
   return hits;
 }
 
+function splitShellWords(str) {
+  const words = [];
+  let cur = '';
+  let hasWord = false;
+  let quoted = false;
+  let quote = null;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote === null) {
+      if (/[\s;|&<>()\r\n]/.test(ch)) {
+        if (hasWord) {
+          words.push({ text: cur, quoted });
+          cur = '';
+          hasWord = false;
+          quoted = false;
+        }
+        continue;
+      }
+      hasWord = true;
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        quoted = true;
+      } else if (ch === '\\' && i + 1 < str.length && !/^[a-z]:[\\/]|^\\\\/i.test(cur) && str[i + 1] !== '/' && str[i + 1] !== '\\') {
+        cur += str[++i];
+      } else {
+        cur += ch;
+      }
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+    } else if (ch === '\\' && i + 1 < str.length && str[i + 1] === '"') {
+      cur += str[++i];
+    } else if (ch === '"') {
+      quote = null;
+    } else {
+      cur += ch;
+    }
+  }
+  if (hasWord) words.push({ text: cur, quoted });
+  return words;
+}
+
+function countDequotedActiveMatches(str, homeInfo, depth = 0) {
+  let total = 0;
+  for (const { text, quoted } of splitShellWords(String(str))) {
+    let count = activeMatches(text, homeInfo).length;
+    if (depth === 0 && quoted && /[\s"'`;|&<>()]/.test(text)) {
+      count = Math.max(count, countDequotedActiveMatches(text, homeInfo, 1));
+    }
+    total += count;
+  }
+  return total;
+}
+
+function hasActiveLegacyInString(str, homeInfo) {
+  return activeMatches(str, homeInfo).length > 0 || countDequotedActiveMatches(str, homeInfo) > 0;
+}
+
 function hasActiveLegacyInValue(value, homeInfo) {
-  if (typeof value === 'string') return activeMatches(value, homeInfo).length > 0;
+  if (typeof value === 'string') return hasActiveLegacyInString(value, homeInfo);
   if (Array.isArray(value)) return value.some((item) => hasActiveLegacyInValue(item, homeInfo));
   if (value && typeof value === 'object') {
-    return Object.entries(value).some(([k, v]) => activeMatches(k, homeInfo).length > 0 || hasActiveLegacyInValue(v, homeInfo));
+    return Object.entries(value).some(([k, v]) => hasActiveLegacyInString(k, homeInfo) || hasActiveLegacyInValue(v, homeInfo));
   }
   return false;
 }
@@ -424,6 +482,11 @@ function isTargetDirectory(targetRoot, subpath) {
 
 function rewriteVerifiedString(str, targetRoot, homeInfo, unresolved) {
   const hits = activeMatches(str, homeInfo);
+  const shellHits = countDequotedActiveMatches(str, homeInfo);
+  if (shellHits > hits.length) {
+    unresolved.add('<quoted path>');
+    return { value: str, changed: false };
+  }
   if (!hits.length) return { value: str, changed: false };
   const missing = [];
   for (const { m, ctx } of hits) {

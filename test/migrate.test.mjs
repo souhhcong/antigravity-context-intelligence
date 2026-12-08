@@ -736,3 +736,40 @@ test('dynamic paths do not leak command text into the migration log, and the log
     if (prev !== null) process.umask(prev);
   }
 });
+
+test('statusline paths split across shell quotes or escapes keep the old copy disabled', async (t) => {
+  const { home, root, old } = setup(t);
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+
+  for (const cmd of [
+    'node "$HOME/.gemini/config/plugins"/context-monitor/cli/statusline.mjs',
+    'node "$HOME"/.gemini/\'config\'/plugins/context-monitor/cli/statusline.mjs',
+    'node ~/.gemini/config/plugins/context\\-monitor/cli/statusline.mjs',
+    'bash -c "node \\"$HOME/.gemini/config/plugins\\"/context-monitor/cli/statusline.mjs"',
+  ]) {
+    const original = JSON.stringify({ statusLine: { command: cmd } });
+    writeFileSync(file, original);
+    assert.equal(settingsStillReferenceLegacy({ home }), true, cmd);
+    assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [file], unresolved: ['<quoted path>'] }, cmd);
+    assert.equal(readFileSync(file, 'utf8'), original, cmd);
+  }
+
+  const splitCmd = 'node "$HOME/.gemini/config/plugins"/context-monitor/cli/statusline.mjs';
+  writeFileSync(file, JSON.stringify({ statusLine: { command: splitCmd } }));
+  const agy = fakeAgy({ home });
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
+  assert.equal(res.status, 'waiting', res.detail);
+  assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`]);
+  assert.equal(existsSync(join(old, 'cli', 'statusline.mjs')), true);
+  assert.deepEqual(res.steps.find((s) => s.step === 'settings')?.unresolved, ['<quoted path>']);
+
+  // An external-profile split-quoted path is still ignored and left untouched.
+  const otherTree = mkdtempSync(join(tmpdir(), 'agy-other-split-'));
+  t.after(() => rmSync(otherTree, { recursive: true, force: true }));
+  const externalSplit = `node "${otherTree}/.gemini/config/plugins"/context-monitor/cli/statusline.mjs`;
+  writeFileSync(file, JSON.stringify({ statusLine: { command: externalSplit } }));
+  assert.equal(settingsStillReferenceLegacy({ home }), false);
+  assert.deepEqual(migrateSettings({ home }), { rewritten: [], stillReferenced: [], unresolved: [] });
+});
