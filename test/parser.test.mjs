@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  analyzeTranscriptSteps,
   buildSurvivalSummary,
   classifyTool,
   clearParserCaches,
@@ -13,6 +14,7 @@ import {
   estimateTtlProfile,
   extractConversationTitle,
   extractModelEffort,
+  findSubagentLinks,
   formatHeaderModelName,
   formatModelName,
   effectiveContextLimit,
@@ -1760,6 +1762,62 @@ test('a small dip after the cache expires is a cache miss, not a compaction', ()
   assert.equal(res.compactionCount, 0);
   assert.equal(res.growth.turnsSinceCompact, 8, 'growth history survives the dip');
   assert.equal(res.growth.models[0].perTurn, 10_000);
+});
+
+test('a failed request with no token counts keeps the last measured context and is not a compaction', () => {
+  const user = JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi', created_at: '2026-12-06T10:00:00Z' });
+  const at = (sec) => new Date(Date.parse('2026-12-06T10:00:00Z') + sec * 1000).toISOString();
+  const step = (i, sec, input, cached, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(sec), model: 'gemini-4-hydrogen-high', input_tokens: input, cache_read_tokens: cached, output_tokens: 50, ...extra });
+  const failed = (i, sec, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', status: 'ERROR', created_at: at(sec), model: 'gemini-4-neon-high', input_tokens: 0, cache_read_tokens: 0, output_tokens: 0, ...extra });
+  const error = (i, sec) => JSON.stringify({ step_index: i, type: 'ERROR_MESSAGE', created_at: at(sec), content: 'model request failed' });
+
+  // 60K, 82K, then a failed request logged with zero token counts.
+  const head = [user, step(1, 10, 60_000, 0), step(2, 20, 22_000, 60_000), failed(3, 30), error(4, 31)];
+  const res = parseTranscript(head.join('\n'));
+  assert.equal(res.currentContext, 82_000, 'Overview keeps the last measured context');
+  assert.equal(res.turns.length, 2, 'the failed request is not a turn');
+  assert.ok(res.turns.every((t) => !t.compacted && !t.compaction && t.cacheEvent !== 'compacted'));
+  assert.equal(res.compactionCount, 0);
+  assert.equal(res.rawModel, 'gemini-4-hydrogen-high', 'the failed model does not become the active one');
+
+  // The retry measures against the 82K before the failure: growth, not a rebound from zero.
+  const retried = parseTranscript([...head, step(5, 40, 2_000, 82_000)].join('\n'));
+  const retry = retried.turns[2];
+  assert.equal(retried.turns.length, 3);
+  assert.equal(retry.deltaTokens, 2_000);
+  assert.equal(retry.compacted, false);
+  assert.equal(retry.cacheEvent, null);
+  assert.equal(retried.currentContext, 84_000);
+  assert.equal(retried.growth.turnsSinceCompact, 3, 'growth history survives the failure');
+
+  // Missing token fields or a request still marked DONE are just as unmeasured.
+  for (const variant of [failed(3, 30, { status: 'DONE' }), failed(3, 30, { input_tokens: null, cache_read_tokens: undefined })]) {
+    const v = parseTranscript([user, step(1, 10, 60_000, 0), step(2, 20, 22_000, 60_000), variant].join('\n'));
+    assert.equal(v.currentContext, 82_000);
+    assert.equal(v.turns.length, 2);
+    assert.ok(v.turns.every((t) => !t.compacted));
+  }
+
+  // A checkpoint is still evidence of a compaction, whatever fails around it.
+  const checkpoint = JSON.stringify({ step_index: 5, type: 'CHECKPOINT', status: 'DONE', created_at: at(35), output_tokens: 4_000 });
+  const compacted = parseTranscript([...head, checkpoint, failed(6, 38), step(7, 40, 6_000, 0)].join('\n'));
+  assert.equal(compacted.turns.length, 3);
+  assert.equal(compacted.turns[2].compacted, true);
+  assert.equal(compacted.turns[2].compaction.beforeTokens, 82_000);
+  assert.equal(compacted.currentContext, 6_000);
+});
+
+test('subagent turn numbers skip failed requests', () => {
+  const steps = [
+    { step_index: 0, type: 'PLANNER_RESPONSE', input_tokens: 10_000, cache_read_tokens: 0 },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'ERROR', input_tokens: 0, cache_read_tokens: 0 },
+    { step_index: 2, type: 'PLANNER_RESPONSE', input_tokens: 1_000, cache_read_tokens: 10_000, tool_calls: [{ name: 'invoke_subagent', args: { Role: '"Checker"' } }] },
+    { step_index: 3, type: 'TOOL_RESULT', content: '{"conversationId":"0123abcd-0000-0000-0000-000000000000"}' },
+  ];
+  assert.equal(findSubagentLinks(steps)[0].turn, 2);
+  assert.equal(analyzeTranscriptSteps(steps).turns.length, 2);
 });
 
 test('parseTranscript reports growth alongside turns', () => {
