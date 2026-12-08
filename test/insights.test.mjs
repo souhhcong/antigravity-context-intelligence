@@ -238,6 +238,32 @@ test('a 60s miss in a session whose 90s gaps hit the cache is an eviction, not a
   assert.ok(res.cost.lost > 0, 'the re-prefill still costs money');
 });
 
+test('a cache drop on a shrunken context counts only the tokens the new request re-sent', () => {
+  // 100K cached, then a cold 71K request (no compaction) right after a 60s run.
+  const res = parseTranscript(
+    jsonl([
+      planner(0, 0, 100_000),
+      { step_index: 1, type: 'GENERIC', status: 'DONE', created_at: at(60), content: 'x' },
+      planner(2, 62, 71_000, { input_tokens: 71_000, cache_read_tokens: 0 }),
+    ]),
+  );
+  assert.equal(res.turns[1].compacted, false);
+  assert.equal(res.turns[1].cacheEvent, 'cache_evicted');
+  assert.equal(res.turns[1].missedCacheTokens, 71_000);
+  assert.equal(res.cache.busts.wastedTokens, 71_000);
+  assert.equal(res.cache.survival.selfEvictions.wastedTokens, 71_000);
+  const { input, cachedInput } = res.cost.models[0].pricing;
+  assert.ok(Math.abs(res.cost.lost - (71_000 * (input - cachedInput)) / 1e6) < 1e-12);
+
+  // A partly cached shrink only re-bills the uncached rest of what was re-sent.
+  const partial = parseTranscript(
+    jsonl([planner(0, 0, 100_000), planner(1, 5, 80_000, { input_tokens: 65_000, cache_read_tokens: 15_000 })]),
+  );
+  assert.equal(partial.turns[1].compacted, false);
+  assert.equal(partial.turns[1].missedCacheTokens, 65_000);
+  assert.equal(partial.cache.busts.wastedTokens, 65_000);
+});
+
 test('a visible prefix mutation is kept out of TTL learning and the survival curve', () => {
   const steps = [
     planner(0, 0, 50_000),

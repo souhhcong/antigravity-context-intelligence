@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 21;
+const PARSER_VERSION = 22;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -3305,6 +3305,10 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
       prevTurnIdx >= 0 && turnModelKey === prevModelKey && phase === prevPhase;
 
     const retention = prevSame && prevSame.ctx > 0 ? Math.min(1, Math.max(0, cacheRead / prevSame.ctx)) : 0;
+    // Tokens a lost cache made this request pay full price for again: the part
+    // of the previous prompt it re-sent uncached. When the context shrank,
+    // whatever was dropped from the prompt was never processed again.
+    const rebilledTokens = prevSame ? Math.max(0, Math.min(prevSame.ctx, ctx) - cacheRead) : 0;
     const isEffortSwitch = Boolean(
       !compacted &&
         !isIncompleteTurn &&
@@ -3345,7 +3349,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
           prevRunMs,
           warm: retention >= 0.5,
           retention,
-          missedTokens: Math.max(0, prevSame.ctx - cacheRead),
+          missedTokens: rebilledTokens,
           observedAtMs: turnMs,
         });
       } else if ((retention >= 0.5 || retention < 0.1) && !(retention < 0.1 && PREFIX_BREAK_KINDS.has(findBreak().kind))) {
@@ -3361,7 +3365,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
           prevRunMs,
           warm,
           retention,
-          missedTokens: warm ? 0 : Math.max(0, prevSame.ctx - cacheRead),
+          missedTokens: warm ? 0 : rebilledTokens,
           selfEviction,
           observedAtMs: turnMs,
         });
@@ -3407,7 +3411,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
       prevSame.ctx >= 4096 &&
       retention < 0.25
     ) {
-      missedCacheTokens = Math.max(0, prevSame.ctx - cacheRead);
+      missedCacheTokens = rebilledTokens;
       busts.wastedTokens += missedCacheTokens;
       // Look for a visible prefix change whatever the gap: a skill load or a
       // rewind after a minute is still a mutation, not an expiry.
@@ -3433,7 +3437,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
       turnGapMs < 30_000
     ) {
       // Not a bust (the harness rewrote the prompt on purpose), but say why the cache reset.
-      cacheBreak = explainBreak(Math.max(0, prevSame.ctx - cacheRead));
+      cacheBreak = explainBreak(rebilledTokens);
     }
 
     if (turnModelName) {
