@@ -424,11 +424,14 @@ test('PreInvocation end to end: a runaway tool output injects one prefixed syste
 // ---------------------------------------------------------------------------
 // Duplicate read guard
 
-function readSnap(path, { range = { start: 1, end: 50 }, turn = 2, createdAt = '2026-12-03T15:00:10Z' } = {}) {
+// Turn 1 issued the read at 15:00:00; turn 2, ten seconds later, first held its result.
+const ISSUED_AT = '2026-12-03T15:00:00Z';
+
+function readSnap(path, { range = { start: 1, end: 50 }, turn = 2, issuedAt = ISSUED_AT } = {}) {
   return {
     // Keyed like the parser keys it: on Windows that is lowercased with forward slashes.
-    liveReads: [{ key: normalizeFilePath(path), path, range, label: 'a.js', tokens: 1_962, turn }],
-    turns: [{ turn, createdAt, contextTokens: 12_000 }],
+    liveReads: [{ key: normalizeFilePath(path), path, range, label: 'a.js', tokens: 1_962, turn, issuedAt }],
+    turns: [{ turn, createdAt: '2026-12-03T15:00:10Z', contextTokens: 12_000 }],
   };
 }
 
@@ -469,30 +472,36 @@ test('duplicate read guard allows reads that are not already live and unchanged'
     'flag off',
   );
 
-  // On disk: a file modified after the read turn goes through; an untouched one is blocked.
+  // On disk: a file modified after the read goes through; an untouched one is blocked.
   const root = tempRoot(t);
   const file = join(root, 'a.js');
   writeFileSync(file, 'x');
   const onDisk = readSnap(file);
-  const readAt = Date.parse('2026-12-03T15:00:10Z') / 1000;
-  utimesSync(file, readAt + 60, readAt + 60);
-  assert.deepEqual(allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: onDisk, checkDisk: true }), PASS_THROUGH);
-  utimesSync(file, readAt - 60, readAt - 60);
-  assert.equal(allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: onDisk, checkDisk: true }).decision, 'deny');
+  const reRead = (snap = onDisk) => allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: snap, checkDisk: true });
+  const issuedAt = Date.parse(ISSUED_AT) / 1000;
+  utimesSync(file, issuedAt + 60, issuedAt + 60);
+  assert.deepEqual(reRead(), PASS_THROUGH, 'changed after the turn that first held the read');
+  // Changed after the read but before turn 2 (15:00:10) first held it: the held copy is already stale.
+  utimesSync(file, issuedAt + 5, issuedAt + 5);
+  assert.deepEqual(reRead(), PASS_THROUGH, 'changed between the read and the next turn');
+  assert.deepEqual(reRead(readSnap(file, { issuedAt: null })), PASS_THROUGH, 'read time unknown');
+  utimesSync(file, issuedAt - 60, issuedAt - 60);
+  assert.equal(reRead().decision, 'deny');
 });
 
-test('PreToolUse end to end: re-reading a live range is denied once, the retry passes', (t) => {
+/** A transcript where turn 1 reads lines 1-50 of a file at 15:00:00 and turn 2 (15:00:10) holds the result. */
+function guardScenario(t, fileMtimeIso) {
   const root = tempRoot(t);
   const appData = join(root, 'appdata');
   const file = join(root, 'src', 'a.js');
   mkdirSync(join(root, 'src'), { recursive: true });
   writeFileSync(file, 'const a = 1;\n');
-  const readAt = Date.parse('2026-12-03T15:00:00Z') / 1000;
-  utimesSync(file, readAt - 3600, readAt - 3600);
+  const mtime = Date.parse(fileMtimeIso) / 1000;
+  utimesSync(file, mtime, mtime);
   const path = writeTranscript(appData, CONV, [
     { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' },
     planner(1, '2026-12-03T15:00:00Z', 10_000, 0, [{ name: 'view_file', args: { AbsolutePath: file, StartLine: 1, EndLine: 50 } }]),
-    { step_index: 2, type: 'VIEW_FILE', content: 'x'.repeat(4000) },
+    { step_index: 2, type: 'VIEW_FILE', created_at: '2026-12-03T15:00:01Z', content: 'x'.repeat(4000) },
     planner(3, '2026-12-03T15:00:10Z', 2_000, 10_000, []),
   ]);
   const env = envFor(root, { duplicateReadGuard: true });
@@ -503,6 +512,11 @@ test('PreToolUse end to end: re-reading a live range is denied once, the retry p
     toolCall: { id: 't1', name: 'view_file', args: { AbsolutePath: file, StartLine: 5, EndLine: 20 } },
   };
   const run = () => JSON.parse(execFileSync(process.execPath, [HOOK_SCRIPT, 'PreToolUse'], { input: JSON.stringify(payload), env, encoding: 'utf8' }));
+  return { file, path, env, payload, run };
+}
+
+test('PreToolUse end to end: re-reading a live range is denied once, the retry passes', (t) => {
+  const { env, payload, run } = guardScenario(t, '2026-12-03T14:00:00Z');
   const first = run();
   assert.equal(first.decision, 'deny');
   assert.match(first.reason, /a\.js lines 5-20 is already in your context from turn 2/);
@@ -510,6 +524,18 @@ test('PreToolUse end to end: re-reading a live range is denied once, the retry p
 
   // Other read tools and other events are untouched.
   assert.deepEqual(runHook({ ...payload, toolCall: { name: 'list_dir', args: {} } }, { env }), PASS_THROUGH);
+});
+
+test('PreToolUse end to end: a file changed after the read but before the next turn reads fresh', (t) => {
+  // Changed at 15:00:05: after turn 1 read it, before turn 2 (15:00:10) held the copy.
+  const { path, env, run } = guardScenario(t, '2026-12-03T15:00:05Z');
+  const snap = analyzeTranscriptSteps(readFileSync(path, 'utf8').trim().split('\n').map((l) => JSON.parse(l)));
+  assert.equal(snap.liveReads.length, 1);
+  assert.equal(snap.liveReads[0].turn, 2, 'turn 2 first held the result');
+  assert.equal(snap.liveReads[0].issuedAt, '2026-12-03T15:00:00Z', 'turn 1 issued the read');
+
+  assert.deepEqual(run(), PASS_THROUGH);
+  assert.deepEqual(loadHookState(CONV, { env }).retries || {}, {}, 'no retry allowance spent on a fresh read');
 });
 
 test('duplicate read guard keeps a retry allowance per file range', () => {

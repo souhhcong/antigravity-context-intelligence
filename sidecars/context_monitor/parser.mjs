@@ -132,8 +132,12 @@ function createDeadWeightTracker() {
     reset() {
       reads.length = 0;
     },
-    /** `turn`: the turn whose context first held this read's result. */
-    read(tc, tokens, turn = null) {
+    /**
+     * `turn`: the turn whose context first held this read's result.
+     * `issuedAt`: the timestamp of the turn that made the call, which is never
+     * later than the read itself (null when unknown).
+     */
+    read(tc, tokens, turn = null, issuedAt = null) {
       const key = normalizeFilePath(readPathArg(tc?.args));
       if (!key) return;
       const range = readLineRange(tc.args);
@@ -151,6 +155,7 @@ function createDeadWeightTracker() {
         tokens: Math.max(0, tokens || 0),
         status: 'live',
         turn,
+        issuedAt,
         supersededTurn: null,
       });
     },
@@ -169,7 +174,7 @@ function createDeadWeightTracker() {
     live() {
       return reads
         .filter((r) => r.status === 'live')
-        .map(({ key, path, range, label, tokens, turn }) => ({ key, path, range, label, tokens, turn }));
+        .map(({ key, path, range, label, tokens, turn, issuedAt }) => ({ key, path, range, label, tokens, turn, issuedAt }));
     },
     summarize(cap) {
       let live = 0;
@@ -3231,7 +3236,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
     for (let j = 0; j < prevToolCalls.length; j++) {
       const tc = prevToolCalls[j];
       if (readEst.has(j)) {
-        if (readScale > 0) deadWeight.read(tc, Math.round(readEst.get(j) * readScale), turnNumber);
+        if (readScale > 0) deadWeight.read(tc, Math.round(readEst.get(j) * readScale), turnNumber, prevStep.created_at || null);
         roi.read(tc, Math.round(readEst.get(j) * (readScale > 0 ? readScale : 1)), turnNumber);
         touch(tc, readPathArg);
       } else if (EDIT_TOOLS.has(tc?.name)) {

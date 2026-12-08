@@ -316,13 +316,11 @@ function rangeText(range) {
   return range.end != null ? ` lines ${range.start}-${range.end}` : ` from line ${range.start}`;
 }
 
-/** Wall-clock ms of a turn's request, or NaN. */
-function turnMs(snapshot, turnNumber) {
-  const t = (snapshot?.turns || []).find((x) => x.turn === turnNumber && !x.isCheckpoint);
-  return t?.createdAt ? Date.parse(t.createdAt) : NaN;
-}
-
-/** True when the file changed on disk after the turn that first held the read. */
+/**
+ * True when the file changed on disk after `sinceMs`, the time the read was
+ * issued. The next turn's time is too late: a change between the read and
+ * that turn is not in the copy the agent holds.
+ */
 function changedOnDisk(path, sinceMs) {
   if (!Number.isFinite(sinceMs)) return true;
   try {
@@ -364,7 +362,7 @@ export function evaluatePreToolUse({ cfg, toolCall, snapshot, state, nowMs = Dat
   const live = (snapshot?.liveReads || []).filter((r) => r.key === key && rangeCovers(r.range, range));
   const hit = live[live.length - 1];
   if (!hit) return pass;
-  if (checkDisk && changedOnDisk(hit.path || key, turnMs(snapshot, hit.turn))) return pass;
+  if (checkDisk && changedOnDisk(hit.path || key, Date.parse(hit.issuedAt))) return pass;
 
   next.retries = { ...retries, [sig]: nowMs };
   const reason =
