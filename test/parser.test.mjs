@@ -1471,6 +1471,41 @@ test('delegation after a planner switch counts only execution turns, priced at t
   close(roles.cost.total, d3.orchestratorCost + d3.executorCost);
 });
 
+test('delegation treats a case-and-effort variant of the planner id as the planner, not an executor', () => {
+  const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const turn = (i, model, input, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 0, ...extra });
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+
+  const res = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      turn(2, 'GEMINI-4-NEON-LOW', 32_000),
+      turn(3, 'gemini-4-hydrogen-high', 32_000),
+    ].join('\n'),
+  );
+  // Both execution turns are tagged; the variant's label differs from the planner's.
+  assert.deepEqual(
+    res.turns.map((t) => [t.modelName, t.delegatedBy]),
+    [
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+      ['GEMINI 4 NEON', 1],
+      ['Gemini 4 Hydrogen', 1],
+    ],
+  );
+  const d = res.cost.delegation;
+  assert.equal(d.executorTurns, 1, 'only the Hydrogen turn ran on a different model');
+  assert.deepEqual(d.executors, ['Gemini 4 Hydrogen']);
+  // Executor: 32K on Hydrogen = $0.04, or $0.128 on Neon.
+  close(d.executorCost, 0.04);
+  close(d.executorAtOrchestratorCost, 0.128);
+  close(d.saved, 0.088);
+  // Planner's own: 10K + 32K on Neon = $0.168.
+  close(d.orchestratorCost, 0.168);
+  close(res.cost.total, d.orchestratorCost + d.executorCost);
+});
+
 test('delegation survives a compaction between exit_plan_mode and the executor turns', () => {
   const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
   const turn = (i, model, input, extra = {}) =>

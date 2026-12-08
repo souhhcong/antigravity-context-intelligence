@@ -1865,12 +1865,14 @@ export function computeCostSummary(turns = [], { overrides = {} } = {}) {
   for (const t of turns || []) {
     if (t && Number.isFinite(t.turn)) byTurn.set(t.turn, t);
   }
-  // The planner turn that handed t to a different model, if any.
+  // The planner turn that handed t to a different model, if any. Models are
+  // compared by normalized id (case and effort ignored), not display label.
   const delegatorOf = (t) => {
     if (t.delegatedBy == null) return null;
     const planner = byTurn.get(t.delegatedBy);
-    return planner?.model && formatModelName(planner.model) !== formatModelName(t.model) ? planner : null;
+    return planner?.model && normalizeModelKey(planner.model) !== normalizeModelKey(t.model) ? planner : null;
   };
+  const plannerKeys = new Set();
   const plannerNames = new Set();
   const executorNames = new Set();
   let lastPlanner = '';
@@ -1890,6 +1892,7 @@ export function computeCostSummary(turns = [], { overrides = {} } = {}) {
     executorNames.add(t.modelName || t.model);
     lastPlanner = planner.modelName || planner.model;
     plannerNames.add(lastPlanner);
+    plannerKeys.add(normalizeModelKey(planner.model));
   }
   let delegation = null;
   if (executorTurns > 0) {
@@ -1897,7 +1900,7 @@ export function computeCostSummary(turns = [], { overrides = {} } = {}) {
     // they ran as another planner's executor, which executorCost already holds.
     let orchestratorCost = 0;
     for (const t of turns) {
-      if (!t || t.isCheckpoint || !t.model || !plannerNames.has(t.modelName || t.model) || delegatorOf(t)) continue;
+      if (!t || t.isCheckpoint || !t.model || !plannerKeys.has(normalizeModelKey(t.model)) || delegatorOf(t)) continue;
       const p = pricingOf(t.model);
       if (p) orchestratorCost += priceTurn(t, p);
     }

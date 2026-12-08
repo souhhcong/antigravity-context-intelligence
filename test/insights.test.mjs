@@ -410,6 +410,27 @@ test('computeCostSummary prices turns, cache savings, drops and the Orchestrator
   close(rd.orchestratorCost, 6);
   close(rd.executorCost, 5);
   close(roleChange.total, rd.orchestratorCost + rd.executorCost);
+
+  // A case-and-effort variant of the planner's id is the planner itself, even
+  // though its display label differs; only the Hydrogen turn is delegation.
+  const variant = computeCostSummary(
+    [
+      t(1, 'gemini-4-neon-high', 'Orchestrator (Gemini 4 Neon)', 1_000_000, 0, 0),
+      t(2, 'GEMINI-4-NEON-LOW', 'GEMINI 4 NEON', 1_000_000, 0, 0, { delegatedBy: 1 }),
+      t(3, 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0, { delegatedBy: 1 }),
+    ],
+    { overrides },
+  );
+  const vd = variant.delegation;
+  assert.equal(vd.executorTurns, 1);
+  assert.deepEqual(vd.executors, ['Gemini 4 Hydrogen']);
+  assert.deepEqual(vd.orchestrators, ['Orchestrator (Gemini 4 Neon)']);
+  close(vd.executorCost, 1);
+  close(vd.executorAtOrchestratorCost, 4);
+  close(vd.saved, 3);
+  // Both Neon turns (1M×4 each) are the planner's own spend.
+  close(vd.orchestratorCost, 8);
+  close(variant.total, vd.orchestratorCost + vd.executorCost);
 });
 
 test('loadPricingOverrides reads the pricing file named by AGY_CTX_PRICING_FILE', () => {
