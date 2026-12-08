@@ -1593,7 +1593,7 @@ export function clearParserCaches() {
   pricingFileCache = { path: '', sig: '', overrides: {} };
   quotaFileCache = { path: '', sig: '', overrides: {} };
   quotaCalibrationCache.clear();
-  accountUsageState = { data: null, fetchedAtMs: 0, lastAttemptMs: 0, lastErrorMs: 0, inFlight: null };
+  accountUsageState = { data: null, fetchedAtMs: 0, sampledAtMs: 0, lastAttemptMs: 0, lastErrorMs: 0, inFlight: null };
   lineCache.clear();
   parserStats.fullReads = 0;
   parserStats.incrementalReads = 0;
@@ -2046,7 +2046,7 @@ const USAGE_ERROR_BACKOFF_MS = 60_000;
 
 let quotaFileCache = { path: '', sig: '', overrides: {} };
 const quotaCalibrationCache = new Map();
-let accountUsageState = { data: null, fetchedAtMs: 0, lastAttemptMs: 0, lastErrorMs: 0, inFlight: null };
+let accountUsageState = { data: null, fetchedAtMs: 0, sampledAtMs: 0, lastAttemptMs: 0, lastErrorMs: 0, inFlight: null };
 
 /** Map a raw or formatted model name onto its Antigravity quota bucket group. */
 export function quotaGroupForModel(rawModel) {
@@ -2208,6 +2208,7 @@ export function getCachedAccountUsage() {
 export function setCachedAccountUsage(usage, nowMs = usage?.fetchedAtMs || Date.now()) {
   accountUsageState.data = usage || null;
   accountUsageState.fetchedAtMs = usage ? nowMs : 0;
+  accountUsageState.sampledAtMs = usage ? nowMs : 0;
   accountUsageState.lastAttemptMs = usage ? nowMs : 0;
   accountUsageState.lastErrorMs = 0;
   return accountUsageState.data;
@@ -2215,15 +2216,18 @@ export function setCachedAccountUsage(usage, nowMs = usage?.fetchedAtMs || Date.
 
 /**
  * Trigger an asynchronous `agy usage --json` refresh if stale: past its TTL,
- * or a window has reset since the reading was taken. Failed fetches back off
+ * or a window has reset since its fetch started. Failed fetches back off
  * before retrying. Never throws and is safe to call fire-and-forget from
  * polling loops or request handlers.
  */
 export function refreshAccountUsage({ force = false, agyBin, nowMs = Date.now(), signal, env = process.env, home = homedir() } = {}) {
   if (env.AGY_CTX_DISABLE_USAGE === '1') return Promise.resolve(null);
   if (accountUsageState.inFlight) return accountUsageState.inFlight;
-  const { data, fetchedAtMs } = accountUsageState;
-  const fresh = data && nowMs - fetchedAtMs < USAGE_TTL_MS && lastPassedQuotaReset(data, nowMs) <= fetchedAtMs;
+  const { data, fetchedAtMs, sampledAtMs } = accountUsageState;
+  // The TTL counts from when the reading arrived; a reset counts against when
+  // its fetch started, since agy may have sampled the balance before a reset
+  // that passed while the command ran.
+  const fresh = data && nowMs - fetchedAtMs < USAGE_TTL_MS && lastPassedQuotaReset(data, nowMs) <= sampledAtMs;
   if (!force && fresh) {
     return Promise.resolve(data);
   }
@@ -2243,6 +2247,7 @@ export function refreshAccountUsage({ force = false, agyBin, nowMs = Date.now(),
           if (parsed) {
             accountUsageState.data = parsed;
             accountUsageState.fetchedAtMs = parsed.fetchedAtMs;
+            accountUsageState.sampledAtMs = nowMs;
             accountUsageState.lastErrorMs = 0;
             resolve(parsed);
             return;

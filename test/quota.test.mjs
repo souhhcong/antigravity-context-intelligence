@@ -323,10 +323,12 @@ test('a quota window that resets after its reading reads as unavailable until a 
 
 /**
  * A fake POSIX-sh `agy` that prints the reading set with `report()`
- * (failing while none is set) and counts its calls. Readings it
- * returns are stamped with the real clock, so tests pass `nowMs` close to it.
+ * (failing while none is set) and counts its calls. It reads the reading
+ * first and prints it `sleepSec` later, like a command that samples the
+ * balance and then takes a while to return. Readings it returns are stamped
+ * with the real clock, so tests pass `nowMs` close to it.
  */
-function fakeAgy(t) {
+function fakeAgy(t, { sleepSec = 0 } = {}) {
   clearParserCaches();
   const dir = mkdtempSync(join(tmpdir(), 'agy-usage-'));
   t.after(() => {
@@ -336,7 +338,8 @@ function fakeAgy(t) {
   const output = join(dir, 'usage.json');
   const calls = join(dir, 'calls');
   const agyBin = join(dir, 'agy');
-  writeFileSync(agyBin, `#!/bin/sh\necho x >> "${calls}"\ncat "${output}"\n`, { mode: 0o755 });
+  const wait = sleepSec > 0 ? `sleep ${sleepSec}\n` : '';
+  writeFileSync(agyBin, `#!/bin/sh\necho x >> "${calls}"\nout=$(cat "${output}") || exit 1\n${wait}printf '%s' "$out"\n`, { mode: 0o755 });
   const bucket = (id, window, [remaining, resetMs]) => ({ id, window, remaining_fraction: remaining, reset_time: new Date(resetMs).toISOString() });
   return {
     refresh: (nowMs) => refreshAccountUsage({ agyBin, nowMs, env: {} }),
@@ -403,4 +406,41 @@ test('polling retries a failed fetch after a reset once the error backoff ends, 
   assert.equal(recovered.cost.quota.fiveHour.expired, false);
   assert.equal(recovered.cost.quota.fiveHour.remainingFraction, 0.97);
   assert.equal(recovered.cost.quota.weekly.remainingFraction, 0.39);
+});
+
+test('a fetch that samples the balance before a reset and returns after it is fetched again on the next poll', skipOnWindows, async (t) => {
+  const { appDir, id } = quotaSession(t);
+  const agy = fakeAgy(t, { sleepSec: 0.8 });
+  let etag = 'first';
+  const poll = async () => {
+    await agy.refresh();
+    const snap = readContextSnapshot(id, { appDataDirs: [appDir], quotaOverrides: {}, etag, nowMs: Date.now() });
+    etag = snap.etag;
+    return snap;
+  };
+  const start = Date.now();
+  const reset = start + 300;
+  const weekly = [0.4, start + 86_400_000];
+  // A reading past its TTL, so the next poll fetches; agy still sees the old 5h window.
+  setCachedAccountUsage(geminiReading({ fetchedAtMs: start - 200_000, fiveHour: [0.1, reset], weekly }));
+  agy.report({ fiveHour: [0.05, reset], weekly });
+
+  // The command starts before the reset and returns 0.8s later, after it.
+  const spanning = await poll();
+  assert.ok(Date.now() > reset);
+  assert.equal(agy.calls(), 1);
+  assert.equal(spanning.cost.quota.fiveHour.expired, true);
+  assert.equal(spanning.cost.quota.fiveHour.remainingFraction, null);
+
+  // Its reading predates the reset, so the next poll fetches the new window at once.
+  agy.report({ fiveHour: [0.97, Date.now() + 5 * 3_600_000], weekly });
+  const current = await poll();
+  assert.equal(agy.calls(), 2);
+  assert.notEqual(current.unchanged, true);
+  assert.equal(current.cost.quota.fiveHour.expired, false);
+  assert.equal(current.cost.quota.fiveHour.remainingFraction, 0.97);
+
+  // A current reading is kept for its TTL.
+  assert.equal((await poll()).unchanged, true);
+  assert.equal(agy.calls(), 2);
 });
