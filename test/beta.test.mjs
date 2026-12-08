@@ -3,9 +3,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
 import { bootApp, flush } from './helpers/dom.mjs';
 import {
@@ -437,6 +437,24 @@ function readSnap(path, { range = { start: 1, end: 50 }, turn = 2, issuedAt = IS
 
 const view = (path, args = {}) => ({ name: 'view_file', args: { AbsolutePath: path, ...args } });
 
+// On-disk checks compare against the file's real ctime, which no test can set
+// back. A read issued `ahead` whole seconds from now comes after every status
+// change the test makes first, so only the mtime the test sets decides.
+const secondsFromNow = (ahead) => (Math.floor(Date.now() / 1000) + ahead) * 1000;
+const iso = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
+const setMtime = (file, ms) => utimesSync(file, ms / 1000, ms / 1000);
+
+/** `cp -p`: new contents, old timestamps. Windows has no cp, so copy and restore the times there. */
+function copyKeepingTimes(src, dest) {
+  if (process.platform !== 'win32') {
+    execFileSync('cp', ['-p', src, dest]);
+    return;
+  }
+  const { atime, mtime } = statSync(src);
+  copyFileSync(src, dest);
+  utimesSync(dest, atime, mtime);
+}
+
 test('duplicate read guard blocks a covered live read once, then lets the retry through', () => {
   const cfg = only('duplicateReadGuard');
   const snapshot = readSnap('/r/a.js');
@@ -476,40 +494,48 @@ test('duplicate read guard allows reads that are not already live and unchanged'
   const root = tempRoot(t);
   const file = join(root, 'a.js');
   writeFileSync(file, 'x');
-  const onDisk = readSnap(file);
+  const issuedAt = secondsFromNow(60);
+  const onDisk = readSnap(file, { issuedAt: iso(issuedAt) });
   const reRead = (snap = onDisk) => allow(view(file, { StartLine: 1, EndLine: 10 }), { snapshot: snap, checkDisk: true });
-  const issuedAt = Date.parse(ISSUED_AT) / 1000;
-  utimesSync(file, issuedAt + 60, issuedAt + 60);
+  setMtime(file, issuedAt + 60_000);
   assert.deepEqual(reRead(), PASS_THROUGH, 'changed after the turn that first held the read');
-  // Changed after the read but before turn 2 (15:00:10) first held it: the held copy is already stale.
-  utimesSync(file, issuedAt + 5, issuedAt + 5);
+  // Changed after the read but before turn 2 (ten seconds on) first held it: the held copy is already stale.
+  setMtime(file, issuedAt + 5_000);
   assert.deepEqual(reRead(), PASS_THROUGH, 'changed between the read and the next turn');
-  // Stamps are truncated to the second, so the read ran somewhere in 15:00:00.000-.999.
-  for (const offset of [0, 0.5, 0.999]) {
-    utimesSync(file, issuedAt + offset, issuedAt + offset);
-    assert.deepEqual(reRead(), PASS_THROUGH, `changed ${offset * 1000} ms into the issuing second`);
+  // Stamps are truncated to the second, so the read ran somewhere in that second.
+  for (const offset of [0, 500, 999]) {
+    setMtime(file, issuedAt + offset);
+    assert.deepEqual(reRead(), PASS_THROUGH, `changed ${offset} ms into the issuing second`);
   }
   assert.deepEqual(reRead(readSnap(file, { issuedAt: null })), PASS_THROUGH, 'read time unknown');
-  utimesSync(file, issuedAt - 0.001, issuedAt - 0.001);
+  setMtime(file, issuedAt - 1);
   assert.equal(reRead().decision, 'deny', 'last changed just before the read was issued');
-  utimesSync(file, issuedAt - 60, issuedAt - 60);
+  setMtime(file, issuedAt - 60_000);
   assert.equal(reRead().decision, 'deny');
+
+  // An old mtime does not hide a later change: the status-change time (ctime) moved past the read.
+  setMtime(file, Date.now() - 3_600_000);
+  const ctimeSecond = Math.floor(statSync(file).ctimeMs / 1000) * 1000;
+  assert.deepEqual(reRead(readSnap(file, { issuedAt: iso(ctimeSecond) })), PASS_THROUGH, 'ctime at or after the read');
 });
 
-/** A transcript where turn 1 reads lines 1-50 of a file at 15:00:00 and turn 2 (15:00:10) holds the result. */
-function guardScenario(t, fileMtimeIso) {
+/**
+ * A transcript where turn 1 reads lines 1-50 of a file at `issuedAt` and turn 2,
+ * ten seconds later, holds the result. The file's mtime is set `mtimeOffset` ms
+ * from `issuedAt`; the default read time comes after the file's ctime.
+ */
+function guardScenario(t, { issuedAt = secondsFromNow(60), mtimeOffset = -3_600_000 } = {}) {
   const root = tempRoot(t);
   const appData = join(root, 'appdata');
   const file = join(root, 'src', 'a.js');
   mkdirSync(join(root, 'src'), { recursive: true });
   writeFileSync(file, 'const a = 1;\n');
-  const mtime = Date.parse(fileMtimeIso) / 1000;
-  utimesSync(file, mtime, mtime);
+  setMtime(file, issuedAt + mtimeOffset);
   const path = writeTranscript(appData, CONV, [
     { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' },
-    planner(1, '2026-12-03T15:00:00Z', 10_000, 0, [{ name: 'view_file', args: { AbsolutePath: file, StartLine: 1, EndLine: 50 } }]),
-    { step_index: 2, type: 'VIEW_FILE', created_at: '2026-12-03T15:00:01Z', content: 'x'.repeat(4000) },
-    planner(3, '2026-12-03T15:00:10Z', 2_000, 10_000, []),
+    planner(1, iso(issuedAt), 10_000, 0, [{ name: 'view_file', args: { AbsolutePath: file, StartLine: 1, EndLine: 50 } }]),
+    { step_index: 2, type: 'VIEW_FILE', created_at: iso(issuedAt + 1_000), content: 'x'.repeat(4000) },
+    planner(3, iso(issuedAt + 10_000), 2_000, 10_000, []),
   ]);
   const env = envFor(root, { duplicateReadGuard: true });
   const payload = {
@@ -518,12 +544,13 @@ function guardScenario(t, fileMtimeIso) {
     hookEventName: 'PreToolUse',
     toolCall: { id: 't1', name: 'view_file', args: { AbsolutePath: file, StartLine: 5, EndLine: 20 } },
   };
-  const run = () => JSON.parse(execFileSync(process.execPath, [HOOK_SCRIPT, 'PreToolUse'], { input: JSON.stringify(payload), env, encoding: 'utf8' }));
+  const run = (args = payload.toolCall.args) =>
+    JSON.parse(execFileSync(process.execPath, [HOOK_SCRIPT, 'PreToolUse'], { input: JSON.stringify({ ...payload, toolCall: { ...payload.toolCall, args } }), env, encoding: 'utf8' }));
   return { file, path, env, payload, run };
 }
 
 test('PreToolUse end to end: re-reading a live range is denied once, the retry passes', (t) => {
-  const { env, payload, run } = guardScenario(t, '2026-12-03T14:00:00Z');
+  const { env, payload, run } = guardScenario(t);
   const first = run();
   assert.equal(first.decision, 'deny');
   assert.match(first.reason, /a\.js lines 5-20 is already in your context from turn 2/);
@@ -534,20 +561,45 @@ test('PreToolUse end to end: re-reading a live range is denied once, the retry p
 });
 
 test('PreToolUse end to end: a file changed after the read but before the next turn reads fresh', async (t) => {
-  // Turn 1 issued the read at 15:00:00 and turn 2 (15:00:10) holds the copy. Changed
+  // Turn 1 issued the read and turn 2, ten seconds later, holds the copy. Changed
   // 500 ms after issuance (inside the stamp's one-second window) or 5 s after it.
-  for (const changedAt of ['2026-12-03T15:00:00.500Z', '2026-12-03T15:00:05Z']) {
-    await t.test(`changed at ${changedAt}`, (st) => {
-      const { path, env, run } = guardScenario(st, changedAt);
+  for (const mtimeOffset of [500, 5_000]) {
+    await t.test(`changed ${mtimeOffset} ms after the read was issued`, (st) => {
+      const issuedAt = secondsFromNow(60);
+      const { path, env, run } = guardScenario(st, { issuedAt, mtimeOffset });
       const snap = analyzeTranscriptSteps(readFileSync(path, 'utf8').trim().split('\n').map((l) => JSON.parse(l)));
       assert.equal(snap.liveReads.length, 1);
       assert.equal(snap.liveReads[0].turn, 2, 'turn 2 first held the result');
-      assert.equal(snap.liveReads[0].issuedAt, '2026-12-03T15:00:00Z', 'turn 1 issued the read');
+      assert.equal(snap.liveReads[0].issuedAt, iso(issuedAt), 'turn 1 issued the read');
 
       assert.deepEqual(run(), PASS_THROUGH);
       assert.deepEqual(loadHookState(CONV, { env }).retries || {}, {}, 'no retry allowance spent on a fresh read');
     });
   }
+});
+
+test('PreToolUse end to end: a replacement that keeps the old mtime (cp -p) reads fresh', async (t) => {
+  // Revision A is in place (mtime an hour old) before the read is issued, two whole seconds on.
+  const issuedAt = secondsFromNow(2);
+  const { file, env, run } = guardScenario(t, { issuedAt });
+  const before = statSync(file);
+  assert.ok(before.ctimeMs < issuedAt && before.mtimeMs < issuedAt, 'revision A predates the read');
+  assert.equal(run().decision, 'deny', 'unchanged since the read: lines 5-20 are blocked');
+
+  // After the read, copy revision B over it with the same old timestamps.
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, issuedAt + 50 - Date.now())));
+  const revB = join(dirname(file), 'b.js');
+  writeFileSync(revB, 'const a = 2;\n');
+  utimesSync(revB, before.atime, before.mtime);
+  copyKeepingTimes(revB, file);
+  const after = statSync(file);
+  assert.equal(readFileSync(file, 'utf8'), 'const a = 2;\n');
+  assert.ok(after.mtimeMs < issuedAt, 'the copy kept the old mtime');
+  assert.ok(after.ctimeMs >= issuedAt, 'but its ctime moved past the read');
+
+  // A first read of another covered range (no retry allowance for it) goes through.
+  assert.deepEqual(run({ AbsolutePath: file, StartLine: 6, EndLine: 21 }), PASS_THROUGH);
+  assert.deepEqual(Object.keys(loadHookState(CONV, { env }).retries), [`${normalizeFilePath(file)}#5-20`], 'only the earlier block left an allowance');
 });
 
 test('duplicate read guard keeps a retry allowance per file range', () => {

@@ -324,10 +324,14 @@ function rangeText(range) {
 function changedOnDisk(path, sinceMs) {
   if (!Number.isFinite(sinceMs)) return true;
   try {
+    const st = statSync(path);
     // Transcript timestamps are truncated to whole seconds, so the read ran at
     // or after `sinceMs`: a change anywhere from that second on may be newer
-    // than the copy the agent holds.
-    return statSync(path).mtimeMs >= sinceMs;
+    // than the copy the agent holds. mtime can be carried over or set back
+    // (cp -p, tar, rsync -t, touch -d); ctime cannot, so a replacement that
+    // keeps an old mtime still counts. A metadata-only change (chmod) costs
+    // at most one extra read.
+    return Math.max(st.mtimeMs, st.ctimeMs) >= sinceMs;
   } catch {
     return true;
   }
