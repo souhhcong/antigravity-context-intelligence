@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 18;
+const PARSER_VERSION = 19;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -1872,10 +1872,23 @@ export function computeCostSummary(turns = [], { overrides = {} } = {}) {
     const planner = byTurn.get(t.delegatedBy);
     return planner?.model && normalizeModelKey(planner.model) !== normalizeModelKey(t.model) ? planner : null;
   };
-  const plannerKeys = new Set();
-  const plannerNames = new Set();
-  const executorNames = new Set();
-  let lastPlanner = '';
+  // Planners and executors are grouped by normalized model id, so case and
+  // effort variants of one model are one entry. Like the header, each is named
+  // by its latest turn in that role: planning turns (no delegatedBy) for a
+  // planner, delegated turns for an executor.
+  const plannerName = new Map();
+  const executorName = new Map();
+  for (const t of turns || []) {
+    if (!t || t.isCheckpoint || !t.model) continue;
+    const name = t.modelName || t.model;
+    if (delegatorOf(t)) executorName.set(normalizeModelKey(t.model), name);
+    else if (t.delegatedBy == null) plannerName.set(normalizeModelKey(t.model), name);
+  }
+  const plannerSpend = new Map();
+  const executorSpend = new Map();
+  const addSpend = (bySpend, key, cost) => bySpend.set(key, (bySpend.get(key) || 0) + cost);
+  const namesBySpend = (bySpend, names) => [...bySpend].sort((a, b) => b[1] - a[1]).map(([key]) => names.get(key));
+  let lastPlannerKey = '';
   let executorCost = 0;
   let executorAtOrch = 0;
   let executorTurns = 0;
@@ -1886,13 +1899,14 @@ export function computeCostSummary(turns = [], { overrides = {} } = {}) {
     const p = pricingOf(t.model);
     const plannerPricing = pricingOf(planner.model);
     if (!p || !plannerPricing) continue;
+    const cost = priceTurn(t, p);
     executorTurns += 1;
-    executorCost += priceTurn(t, p);
+    executorCost += cost;
     executorAtOrch += priceTurn(t, plannerPricing);
-    executorNames.add(t.modelName || t.model);
-    lastPlanner = planner.modelName || planner.model;
-    plannerNames.add(lastPlanner);
-    plannerKeys.add(normalizeModelKey(planner.model));
+    addSpend(executorSpend, normalizeModelKey(t.model), cost);
+    lastPlannerKey = normalizeModelKey(planner.model);
+    addSpend(plannerSpend, lastPlannerKey, 0);
+    if (!plannerName.has(lastPlannerKey)) plannerName.set(lastPlannerKey, planner.modelName || planner.model);
   }
   let delegation = null;
   if (executorTurns > 0) {
@@ -1900,14 +1914,18 @@ export function computeCostSummary(turns = [], { overrides = {} } = {}) {
     // they ran as another planner's executor, which executorCost already holds.
     let orchestratorCost = 0;
     for (const t of turns) {
-      if (!t || t.isCheckpoint || !t.model || !plannerKeys.has(normalizeModelKey(t.model)) || delegatorOf(t)) continue;
-      const p = pricingOf(t.model);
-      if (p) orchestratorCost += priceTurn(t, p);
+      if (!t || t.isCheckpoint || !t.model || delegatorOf(t)) continue;
+      const key = normalizeModelKey(t.model);
+      const p = plannerSpend.has(key) && pricingOf(t.model);
+      if (!p) continue;
+      const cost = priceTurn(t, p);
+      orchestratorCost += cost;
+      addSpend(plannerSpend, key, cost);
     }
     delegation = {
-      orchestrator: lastPlanner,
-      orchestrators: models.filter((m) => plannerNames.has(m.modelName)).map((m) => m.modelName),
-      executors: models.filter((m) => executorNames.has(m.modelName)).map((m) => m.modelName),
+      orchestrator: plannerName.get(lastPlannerKey),
+      orchestrators: namesBySpend(plannerSpend, plannerName),
+      executors: namesBySpend(executorSpend, executorName),
       orchestratorCost,
       executorCost,
       executorTurns,

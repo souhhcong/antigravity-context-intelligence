@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { buildSurvivalSummary } from '../sidecars/context_monitor/parser.mjs';
+import { buildSurvivalSummary, parseTranscript } from '../sidecars/context_monitor/parser.mjs';
 import { bootApp, flush, key, pointer, texts } from './helpers/dom.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
@@ -1478,6 +1478,30 @@ test('the cost section shows estimated cost, cache savings and the delegation sp
   assert.equal(
     app.$('kv-delegation').title,
     'Delegation runs routine execution turns on a cheaper model.\nGemini 4 Hydrogen ran 172 turns for $10.3; on the planners that delegated them (Claude Opus 4.6, Orchestrator (Gemini 4 Neon)) the same tokens would cost $31.2. Those planners themselves: $22.2',
+  );
+
+  // A planner and executor that switch case and effort mid-session are still one of each.
+  const step = (i, model, input, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 0, ...extra });
+  const go = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const delegate = { tool_calls: [{ name: 'exit_plan_mode' }] };
+  const variants = parseTranscript(
+    [
+      go(0),
+      step(1, 'gemini-4-neon-high', 10_000, delegate),
+      step(2, 'gemini-4-hydrogen-high', 32_000),
+      go(3),
+      step(4, 'GEMINI-4-NEON-low', 10_000, delegate),
+      step(5, 'Gemini-4-HYDROGEN-low', 32_000),
+      go(6),
+      step(7, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  app.setSnapshot(snap({ cost: variants.cost }));
+  await app.pollNow();
+  assert.equal(
+    app.$('kv-delegation').title,
+    'Delegation runs routine execution turns on a cheaper model.\nGemini 4 HYDROGEN ran 2 turns for $0.08; on Orchestrator (Gemini 4 Neon) the same tokens would cost $0.26. Orchestrator (Gemini 4 Neon) itself: $0.12',
   );
 
   // Exact prices, no cache activity, no hand-off.

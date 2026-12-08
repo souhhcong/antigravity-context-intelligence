@@ -1506,6 +1506,53 @@ test('delegation treats a case-and-effort variant of the planner id as the plann
   close(res.cost.total, d.orchestratorCost + d.executorCost);
 });
 
+test('delegation names one planner and one executor per model id across case and effort variants', () => {
+  const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const turn = (i, model, input, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 0, ...extra });
+  const delegate = { tool_calls: [{ name: 'exit_plan_mode' }] };
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+
+  // Neon delegates to Hydrogen in two phases, the second under another case
+  // and effort of both ids, then plans again under its first id.
+  const res = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, delegate),
+      turn(2, 'gemini-4-hydrogen-high', 32_000),
+      user(3),
+      turn(4, 'GEMINI-4-NEON-low', 10_000, delegate),
+      turn(5, 'Gemini-4-HYDROGEN-low', 32_000),
+      user(6),
+      turn(7, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  // Each variant gets its own display label.
+  assert.deepEqual(
+    res.turns.map((t) => [t.modelName, t.delegatedBy]),
+    [
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+      ['Gemini 4 Hydrogen', 1],
+      ['GEMINI 4 NEON', undefined],
+      ['Gemini 4 HYDROGEN', 3],
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+    ],
+  );
+  const d = res.cost.delegation;
+  assert.equal(d.executorTurns, 2);
+  // One planner and one executor, each named by its latest turn in that role, as the header names them.
+  assert.deepEqual(d.orchestrators, ['Orchestrator (Gemini 4 Neon)']);
+  assert.equal(d.orchestrator, res.plannerModelName);
+  assert.deepEqual(d.executors, ['Gemini 4 HYDROGEN']);
+  assert.equal(d.executors[0], res.executorModelName);
+  // 64K on Hydrogen = $0.08, or $0.256 on Neon; Neon's own 30K = $0.12.
+  close(d.executorCost, 0.08);
+  close(d.executorAtOrchestratorCost, 0.256);
+  close(d.saved, 0.176);
+  close(d.orchestratorCost, 0.12);
+  close(res.cost.total, d.orchestratorCost + d.executorCost);
+});
+
 test('delegation survives a compaction between exit_plan_mode and the executor turns', () => {
   const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
   const turn = (i, model, input, extra = {}) =>
