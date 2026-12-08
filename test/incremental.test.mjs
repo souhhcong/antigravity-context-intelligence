@@ -434,6 +434,34 @@ test('with the learning cache full, a new session costs one parse, not a re-pars
   assert.equal(parserCacheStats().siblingParses, 81);
 });
 
+test('viewed sessions re-entering a full learning cache reuse their analysis instead of evicting other siblings', (t) => {
+  // Unbudgeted (the sidecar) and budgeted (CLI, hooks, extension) callers.
+  for (const siblingBudgetMs of [Infinity, 0]) {
+    clearParserCaches();
+    const { appDir, write, small } = largeHistory(t, [0, ...Array.from({ length: 39 }, (_, i) => 100_000 + i * 1000)]);
+    const [active, ...older] = small;
+    // Every older session but the oldest is viewed, so its snapshot is cached.
+    // The oldest is only ever a sibling: it comes back below with just its
+    // learning entry (the one spare slot the cache keeps it in), which
+    // switching to a session the cache lacks must not evict.
+    for (const s of older.slice(0, -1)) readContextSnapshot(s.id, { appDataDirs: [appDir] });
+    readContextSnapshot(active.id, { appDataDirs: [appDir] });
+    assert.equal(parserCacheStats().siblingParses, 79);
+
+    // 39 newer sessions push the older ones out of the selection...
+    const recent = Array.from({ length: 39 }, (_, i) => write(0x3000 + i, { ageMs: 10_000 + i * 1000 }));
+    readContextSnapshot(active.id, { appDataDirs: [appDir] });
+    assert.equal(parserCacheStats().siblingParses, 79 + 39);
+
+    // ...and archiving them brings the older ones back. Switching to one of
+    // them, every selected sibling's analysis is already known.
+    for (const r of recent) rmSync(join(appDir, 'brain', r.id), { recursive: true, force: true });
+    const back = readContextSnapshot(older[0].id, { appDataDirs: [appDir], siblingBudgetMs });
+    assert.equal(back.learningPending, 0, `budget ${siblingBudgetMs}`);
+    assert.equal(parserCacheStats().siblingParses, 79 + 39, `budget ${siblingBudgetMs}: no unchanged sibling is re-parsed`);
+  }
+});
+
 test('a subagent-detection budget reads a batch per call and converges on excluding the child', (t) => {
   clearParserCaches();
   const root = mkdtempSync(join(tmpdir(), 'agy-sub-budget-'));

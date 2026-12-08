@@ -3896,22 +3896,24 @@ function siblingRevision(dirs, activePath, opts) {
   return hashString(scan.filesSig.filter((_, i) => scan.files[i].path !== activePath).sort().join('|'));
 }
 
-/** A sibling transcript's learning entry when it is already known, else null (it needs a parse). */
+/** A sibling transcript's entry in the learning cache (marked recently used), else null. */
 function cachedSiblingEntry(file) {
   const fileKey = `v${PARSER_VERSION}:${file.ino}:${file.size}:${file.mtimeMs}`;
   const obsEntry = ttlObsCache.get(file.path);
-  if (obsEntry && obsEntry.key === fileKey) {
-    ttlObsCache.delete(file.path);
-    ttlObsCache.set(file.path, obsEntry);
-    return obsEntry;
-  }
+  if (!obsEntry || obsEntry.key !== fileKey) return null;
+  ttlObsCache.delete(file.path);
+  ttlObsCache.set(file.path, obsEntry);
+  return obsEntry;
+}
+
+/** A sibling transcript's learning entry taken from its cached snapshot (and cached), else null (it needs a parse). */
+function snapshotSiblingEntry(file) {
+  const fileKey = `v${PARSER_VERSION}:${file.ino}:${file.size}:${file.mtimeMs}`;
   const snapCached = snapshotCache.get(file.path);
-  if (snapCached && snapCached.key === fileKey) {
-    const entry = learningEntry(fileKey, snapCached.snapshot, file.id);
-    setLruCache(ttlObsCache, file.path, entry, MAX_LEARNING_ENTRIES);
-    return entry;
-  }
-  return null;
+  if (!snapCached || snapCached.key !== fileKey) return null;
+  const entry = learningEntry(fileKey, snapCached.snapshot, file.id);
+  setLruCache(ttlObsCache, file.path, entry, MAX_LEARNING_ENTRIES);
+  return entry;
 }
 
 /** Read and parse a sibling transcript for its learning entry (the slow path). */
@@ -3931,10 +3933,11 @@ function parseSiblingEntry(file) {
 
 /**
  * Learning entries for the sibling transcripts in `files` (all but
- * `activePath`), by path. Known entries are all looked up (and so marked
- * recently used) before any missing one is parsed, so a parse only evicts
- * transcripts outside this selection. Missing ones are parsed until `deadline`
- * (a `performance.now()` value) passes, after at least `minParses` of them;
+ * `activePath`), by path. Every entry already in the learning cache is looked
+ * up (and so marked recently used) before any is added, so adding one only
+ * evicts transcripts outside this selection. Missing entries come from cached
+ * snapshots where possible, else from parsing until `deadline` (a
+ * `performance.now()` value) passes, after at least `minParses` parses;
  * `pending` counts the ones still waiting.
  */
 function learnSiblings(files, activePath, { deadline = Infinity, minParses = 0 } = {}) {
@@ -3946,13 +3949,19 @@ function learnSiblings(files, activePath, { deadline = Infinity, minParses = 0 }
     if (entry) entries.set(file.path, entry);
     else missing.push(file);
   }
-  let parsed = 0;
+  const unparsed = [];
   for (const file of missing) {
+    const entry = snapshotSiblingEntry(file);
+    if (entry) entries.set(file.path, entry);
+    else unparsed.push(file);
+  }
+  let parsed = 0;
+  for (const file of unparsed) {
     if (parsed >= minParses && performance.now() >= deadline) break;
     entries.set(file.path, parseSiblingEntry(file));
     parsed += 1;
   }
-  return { entries, pending: missing.length - parsed };
+  return { entries, pending: unparsed.length - parsed };
 }
 
 /** Parse a batch of the siblings cross-session learning has not seen yet (see `learnSiblings`); returns how many are still waiting. */
@@ -3969,7 +3978,6 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
   const activeObservations = activeEntry.observations;
   const activeSurvivalEvents = activeEntry.survivalEvents;
   const activeCompactions = activeEntry.compactionCount;
-  setLruCache(ttlObsCache, activePath, activeEntry, MAX_LEARNING_ENTRIES);
 
   // The caller's clock (readContextSnapshot's nowMs) also ages TTL observations.
   const nowMs = Number.isFinite(scanOpts.nowMs) ? scanOpts.nowMs : Date.now();
@@ -3998,6 +4006,8 @@ function getCrossSessionCacheLearning(dirs, activePath, activeKey, activeSnapsho
 
   const parseMissing = scanOpts.parseMissing !== false;
   const { entries } = learnSiblings(scanEntry.files, activePath, parseMissing ? {} : { deadline: -Infinity });
+  // Cached after the siblings were looked up, so it only evicts a transcript outside the selection.
+  setLruCache(ttlObsCache, activePath, activeEntry, MAX_LEARNING_ENTRIES);
   for (const file of scanEntry.files) {
     const obsEntry = entries.get(file.path);
     if (!obsEntry) continue;
