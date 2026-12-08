@@ -484,7 +484,14 @@ test('duplicate read guard allows reads that are not already live and unchanged'
   // Changed after the read but before turn 2 (15:00:10) first held it: the held copy is already stale.
   utimesSync(file, issuedAt + 5, issuedAt + 5);
   assert.deepEqual(reRead(), PASS_THROUGH, 'changed between the read and the next turn');
+  // Stamps are truncated to the second, so the read ran somewhere in 15:00:00.000-.999.
+  for (const offset of [0, 0.5, 0.999]) {
+    utimesSync(file, issuedAt + offset, issuedAt + offset);
+    assert.deepEqual(reRead(), PASS_THROUGH, `changed ${offset * 1000} ms into the issuing second`);
+  }
   assert.deepEqual(reRead(readSnap(file, { issuedAt: null })), PASS_THROUGH, 'read time unknown');
+  utimesSync(file, issuedAt - 0.001, issuedAt - 0.001);
+  assert.equal(reRead().decision, 'deny', 'last changed just before the read was issued');
   utimesSync(file, issuedAt - 60, issuedAt - 60);
   assert.equal(reRead().decision, 'deny');
 });
@@ -526,16 +533,21 @@ test('PreToolUse end to end: re-reading a live range is denied once, the retry p
   assert.deepEqual(runHook({ ...payload, toolCall: { name: 'list_dir', args: {} } }, { env }), PASS_THROUGH);
 });
 
-test('PreToolUse end to end: a file changed after the read but before the next turn reads fresh', (t) => {
-  // Changed at 15:00:05: after turn 1 read it, before turn 2 (15:00:10) held the copy.
-  const { path, env, run } = guardScenario(t, '2026-12-03T15:00:05Z');
-  const snap = analyzeTranscriptSteps(readFileSync(path, 'utf8').trim().split('\n').map((l) => JSON.parse(l)));
-  assert.equal(snap.liveReads.length, 1);
-  assert.equal(snap.liveReads[0].turn, 2, 'turn 2 first held the result');
-  assert.equal(snap.liveReads[0].issuedAt, '2026-12-03T15:00:00Z', 'turn 1 issued the read');
+test('PreToolUse end to end: a file changed after the read but before the next turn reads fresh', async (t) => {
+  // Turn 1 issued the read at 15:00:00 and turn 2 (15:00:10) holds the copy. Changed
+  // 500 ms after issuance (inside the stamp's one-second window) or 5 s after it.
+  for (const changedAt of ['2026-12-03T15:00:00.500Z', '2026-12-03T15:00:05Z']) {
+    await t.test(`changed at ${changedAt}`, (st) => {
+      const { path, env, run } = guardScenario(st, changedAt);
+      const snap = analyzeTranscriptSteps(readFileSync(path, 'utf8').trim().split('\n').map((l) => JSON.parse(l)));
+      assert.equal(snap.liveReads.length, 1);
+      assert.equal(snap.liveReads[0].turn, 2, 'turn 2 first held the result');
+      assert.equal(snap.liveReads[0].issuedAt, '2026-12-03T15:00:00Z', 'turn 1 issued the read');
 
-  assert.deepEqual(run(), PASS_THROUGH);
-  assert.deepEqual(loadHookState(CONV, { env }).retries || {}, {}, 'no retry allowance spent on a fresh read');
+      assert.deepEqual(run(), PASS_THROUGH);
+      assert.deepEqual(loadHookState(CONV, { env }).retries || {}, {}, 'no retry allowance spent on a fresh read');
+    });
+  }
 });
 
 test('duplicate read guard keeps a retry allowance per file range', () => {

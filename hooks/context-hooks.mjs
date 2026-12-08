@@ -317,15 +317,17 @@ function rangeText(range) {
 }
 
 /**
- * True when the file changed on disk after `sinceMs`, the time the read was
- * issued. The next turn's time is too late: a change between the read and
- * that turn is not in the copy the agent holds.
+ * True when the file may have changed on disk since `sinceMs`, the time the
+ * read was issued. The next turn's time is too late: a change between the
+ * read and that turn is not in the copy the agent holds.
  */
 function changedOnDisk(path, sinceMs) {
   if (!Number.isFinite(sinceMs)) return true;
   try {
-    // Transcript timestamps have one-second resolution.
-    return statSync(path).mtimeMs > sinceMs + 1000;
+    // Transcript timestamps are truncated to whole seconds, so the read ran at
+    // or after `sinceMs`: a change anywhere from that second on may be newer
+    // than the copy the agent holds.
+    return statSync(path).mtimeMs >= sinceMs;
   } catch {
     return true;
   }
