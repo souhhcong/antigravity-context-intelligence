@@ -2183,6 +2183,22 @@ export function findAgyBinary({ env = process.env, home = homedir(), platform = 
   return exe;
 }
 
+/** True once a window's reset time has passed: its balance refilled since the reading. */
+function quotaWindowExpired(bucket, nowMs) {
+  return Number.isFinite(bucket?.resetTimeMs) && bucket.resetTimeMs <= nowMs;
+}
+
+/** The latest window reset in an `agy usage` reading that has already passed, or 0. */
+function lastPassedQuotaReset(usage, nowMs) {
+  let last = 0;
+  for (const entry of Object.values(usage?.groups || {})) {
+    for (const bucket of [entry?.fiveHour, entry?.weekly]) {
+      if (quotaWindowExpired(bucket, nowMs)) last = Math.max(last, bucket.resetTimeMs);
+    }
+  }
+  return last;
+}
+
 /** Most recently fetched (or injected) `agy usage --json` snapshot, or null. */
 export function getCachedAccountUsage() {
   return accountUsageState.data;
@@ -2198,13 +2214,15 @@ export function setCachedAccountUsage(usage, nowMs = usage?.fetchedAtMs || Date.
 }
 
 /**
- * Trigger an asynchronous `agy usage --json` refresh if stale. Never throws
- * and is safe to call fire-and-forget from polling loops or request handlers.
+ * Trigger an asynchronous `agy usage --json` refresh if stale: past its TTL,
+ * or a window has reset since the last attempt. Never throws and is safe to
+ * call fire-and-forget from polling loops or request handlers.
  */
 export function refreshAccountUsage({ force = false, agyBin, nowMs = Date.now(), signal, env = process.env, home = homedir() } = {}) {
   if (env.AGY_CTX_DISABLE_USAGE === '1') return Promise.resolve(null);
   if (accountUsageState.inFlight) return accountUsageState.inFlight;
-  if (!force && accountUsageState.data && nowMs - accountUsageState.fetchedAtMs < USAGE_TTL_MS) {
+  const resetSinceAttempt = lastPassedQuotaReset(accountUsageState.data, nowMs) > accountUsageState.lastAttemptMs;
+  if (!force && accountUsageState.data && nowMs - accountUsageState.fetchedAtMs < USAGE_TTL_MS && !resetSinceAttempt) {
     return Promise.resolve(accountUsageState.data);
   }
   if (!force && accountUsageState.lastErrorMs && nowMs - accountUsageState.lastErrorMs < USAGE_ERROR_BACKOFF_MS) {
@@ -2290,10 +2308,8 @@ export function quotaBalanceForModel(accountUsage, model, nowMs = Date.now()) {
   const win = (bucket) => {
     // No coercion: an unknown (null) fraction must not read as 0% left.
     const rem = bucket && typeof bucket === 'object' ? bucket.remainingFraction : undefined;
-    if (typeof rem !== 'number' || !Number.isFinite(rem)) return null;
-    const resetTimeMs = Number.isFinite(bucket.resetTimeMs) ? bucket.resetTimeMs : null;
-    if (resetTimeMs != null && resetTimeMs <= nowMs) return null;
-    return { remainingFraction: rem, resetTimeMs };
+    if (typeof rem !== 'number' || !Number.isFinite(rem) || quotaWindowExpired(bucket, nowMs)) return null;
+    return { remainingFraction: rem, resetTimeMs: Number.isFinite(bucket.resetTimeMs) ? bucket.resetTimeMs : null };
   };
   const fiveHour = win(entry.fiveHour);
   const weekly = win(entry.weekly);
@@ -2304,9 +2320,11 @@ export function quotaBalanceForModel(accountUsage, model, nowMs = Date.now()) {
 /**
  * Express a session's estimated dollar spend as fractions of its rolling 5-hour
  * and weekly quota limits by pairing `agy usage --json` remaining fractions
- * with cross-session transcript spend over each active window. The summary
- * covers the group this session spent most in; for the balance of the model
- * in use now, see `quotaBalanceForModel`.
+ * with cross-session transcript spend over each active window. A window that
+ * reset since the reading comes back `expired`, with its balance unknown
+ * (null) until a fresh reading arrives. The summary covers the group this
+ * session spent most in; for the balance of the model in use now, see
+ * `quotaBalanceForModel`.
  */
 export function computeQuotaSummary({
   cost,
@@ -2347,8 +2365,14 @@ export function computeQuotaSummary({
   let dirty = false;
   const nextCalibration = calibration && typeof calibration === 'object' ? structuredClone(calibration) : {};
   const calcWindow = (winKey, durationMs) => {
-    const bucket = accountUsage?.groups?.[group]?.[winKey] || null;
-    const windowStartMs = bucket?.windowStartMs ?? nowMs - durationMs;
+    const reading = accountUsage?.groups?.[group]?.[winKey] || null;
+    // A reading from before the window reset no longer says what is left, and
+    // the current window opened no earlier than that reset.
+    const expired = quotaWindowExpired(reading, nowMs);
+    const bucket = expired ? null : reading;
+    const windowStartMs = expired
+      ? Math.max(reading.resetTimeMs, nowMs - durationMs)
+      : (bucket?.windowStartMs ?? nowMs - durationMs);
     const fetchedAtMs = accountUsage?.fetchedAtMs ?? null;
     let windowSpend = 0;
     let windowTurns = 0;
@@ -2405,6 +2429,7 @@ export function computeQuotaSummary({
       source,
       windowSpend: Number(windowSpend.toFixed(2)),
       windowTurns,
+      expired,
       remainingFraction: bucket?.remainingFraction ?? null,
       usedFraction: bucket?.usedFraction ?? null,
       resetTimeMs: bucket?.resetTimeMs ?? null,
@@ -4191,7 +4216,11 @@ export function readContextSnapshot(
   const warm = (parsedActive) =>
     budgeted ? warmSiblingLearning(dirs, path, { deadline, minParses: parsedActive ? 0 : 1, scanOpts }) : 0;
   const qSig = quotaOverridesSignature(qOverrides);
-  const usageSig = [usage?.fetchedAtMs ? `u${usage.fetchedAtMs}` : '', qSig ? `q${qSig}` : ''].filter(Boolean).join('|');
+  // A window reset changes the balance shown even without a new reading.
+  const passedReset = lastPassedQuotaReset(usage, nowMs);
+  const usageSig = [usage?.fetchedAtMs ? `u${usage.fetchedAtMs}` : '', passedReset ? `r${passedReset}` : '', qSig ? `q${qSig}` : '']
+    .filter(Boolean)
+    .join('|');
   const fullEtag = (snap, pending) => {
     const extra = [
       pricingSignature(prices),

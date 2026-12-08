@@ -1332,7 +1332,9 @@
     const fmtWin = (label, w) => {
       if (!w) return '';
       const bits = [];
-      if (w.remainingFraction != null) {
+      if (w.expired) {
+        bits.push('balance unavailable (reset since the last reading)');
+      } else if (w.remainingFraction != null) {
         const usedPct = Math.round((w.usedFraction || 0) * 100);
         const remPct = Math.round(w.remainingFraction * 100);
         bits.push(`${usedPct}% used (${remPct}% left)`);
