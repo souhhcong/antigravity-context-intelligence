@@ -325,21 +325,22 @@ function autoSelectFixture(t) {
   const appDataDir = join(root, 'antigravity');
   const home = join(root, 'home');
   const dataDir = join(appDataDir, 'sidecar_data', 'context_monitor');
-  const write = (id, text, at) => {
-    const logs = join(appDataDir, 'brain', id, '.system_generated', 'logs');
+  const write = (id, text, at, dir = appDataDir) => {
+    const logs = join(dir, 'brain', id, '.system_generated', 'logs');
     mkdirSync(logs, { recursive: true });
     const file = join(logs, 'transcript_full.jsonl');
     writeFileSync(file, text);
     utimesSync(file, at, at);
     return file;
   };
-  const inspect = (args) =>
-    spawnSync(process.execPath, [INSPECT_SCRIPT, '--app-data-dir', appDataDir, ...args], {
+  // `dirs`: the --app-data-dir flags, in order (`appDataDir` by default).
+  const inspect = (args, { dirs = [appDataDir] } = {}) =>
+    spawnSync(process.execPath, [INSPECT_SCRIPT, ...dirs.flatMap((d) => ['--app-data-dir', d]), ...args], {
       encoding: 'utf8',
       env: { ...process.env, HOME: home, USERPROFILE: home, ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir },
     });
   clearParserCaches();
-  return { appDataDir, home, write, inspect, env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir } };
+  return { root, appDataDir, home, write, inspect, env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir } };
 }
 
 test('without --conversation the CLI reports the most recent non-subagent session', (t) => {
@@ -477,4 +478,30 @@ test('a fresh CLI process passes over subagents whose parent is behind 40 newer 
   const child = inspect(['--conversation', kids.at(-1), '--json']);
   assert.equal(child.status, 0, child.stderr);
   assert.equal(JSON.parse(child.stdout).session.conversationId, kids.at(-1));
+});
+
+test('without --conversation the newest copy of a conversation is reported, whichever app data folder holds it', (t) => {
+  const { root, appDataDir, write, inspect } = autoSelectFixture(t);
+  const otherDir = join(root, 'antigravity-cli');
+  const shared = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const unrelated = 'cccccccc-1111-2222-3333-444444444444';
+  const prompt = JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Just asked' });
+  write(unrelated, sampleTranscriptLines(), new Date('2026-12-03T09:00:00Z'));
+  // The first folder searched holds a copy with no model turns yet...
+  write(shared, prompt, new Date('2026-12-03T09:30:00Z'));
+  // ...and the second holds the newest copy, which has them.
+  write(shared, sampleTranscriptLines(), new Date('2026-12-03T10:00:00Z'), otherDir);
+
+  const auto = inspect(['--json'], { dirs: [appDataDir, otherDir] });
+  assert.equal(auto.status, 0, auto.stderr);
+  assert.equal(JSON.parse(auto.stdout).session.conversationId, shared);
+  assert.equal(JSON.parse(auto.stdout).window.currentTokens, 152000);
+
+  // An explicit ID still means the first folder that holds it, as before.
+  const firstFolder = inspect(['--conversation', shared, '--json'], { dirs: [appDataDir, otherDir] });
+  assert.equal(firstFolder.status, 1);
+  assert.match(firstFolder.stderr, /has no recorded model turns yet/);
+  const otherFirst = inspect(['--conversation', shared, '--json'], { dirs: [otherDir, appDataDir] });
+  assert.equal(otherFirst.status, 0, otherFirst.stderr);
+  assert.equal(JSON.parse(otherFirst.stdout).window.currentTokens, 152000);
 });

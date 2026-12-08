@@ -182,7 +182,8 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
     };
   }
 
-  const read = (conversationId) => readSession(conversationId, candidateDirs, { noSiblings: opts.noSiblings, nowMs });
+  const read = (conversationId, transcriptPath = '') =>
+    readSession(conversationId, candidateDirs, { transcriptPath, noSiblings: opts.noSiblings, nowMs });
 
   const conversationId = opts.conversation || '';
   if (conversationId) {
@@ -214,7 +215,9 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
         // Parse this transcript alone first: learning from the other sessions
         // is only worth its time for the one that gets reported.
         if (!analyzeTranscriptSteps(readTranscriptSteps(path)).hasData) continue;
-        const session = read(id);
+        // The same ID can exist in more than one app data folder; report the
+        // copy that was just checked, not the first one found by ID.
+        const session = read(id, path);
         if (session?.snapshot?.hasData) return { ...session, source: 'latest', conversationId: id };
       } catch (err) {
         unreadable += 1;
@@ -233,9 +236,11 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
 /**
  * Read one conversation's snapshot, or null when its transcript is not in any
  * of `candidateDirs`. The snapshot may have no model turns yet (`hasData`).
+ * `transcriptPath` reads that copy of the conversation; without it the first
+ * of `candidateDirs` that holds the conversation is used.
  */
-function readSession(conversationId, candidateDirs, { noSiblings = false, nowMs = Date.now() } = {}) {
-  const found = findTranscriptFile(conversationId, candidateDirs);
+function readSession(conversationId, candidateDirs, { transcriptPath = '', noSiblings = false, nowMs = Date.now() } = {}) {
+  const found = transcriptPath ? { path: transcriptPath } : findTranscriptFile(conversationId, candidateDirs);
   if (!found) return null;
 
   const resolvedAppDataDir = appDataDirFromTranscriptPath(found.path) || candidateDirs[0] || '';
