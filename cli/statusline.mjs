@@ -251,6 +251,25 @@ function inferBucketGroup(bucket) {
   return '';
 }
 
+function quotaWindowForTag(raw) {
+  const tag = typeof raw === 'string' ? raw.toLowerCase() : '';
+  if (!tag) return '';
+  if (/week|(?:^|[^a-z0-9])(?:7d|wk)(?:[^a-z0-9]|$)/.test(tag)) return 'weekly';
+  if (/hour|five|(?:^|[^a-z0-9])5\s*h(?:rs?)?(?:[^a-z0-9]|$)/.test(tag)) return 'fiveHour';
+  return '';
+}
+
+// An explicit window wins; otherwise the first id, label or name that names a
+// window decides, so an opaque id does not hide a weekly label. Unrecognized
+// buckets count as five-hour.
+function inferBucketWindow(bucket) {
+  for (const field of ['window', 'id', 'label', 'name']) {
+    const win = quotaWindowForTag(bucket[field]);
+    if (win) return win;
+  }
+  return 'fiveHour';
+}
+
 export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.now()) {
   if (!rawQuota || typeof rawQuota !== 'object') return null;
 
@@ -271,8 +290,7 @@ export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.
     if (readBucketFraction(rawQuota) != null) {
       const win = normalizeQuotaWindow(rawQuota, nowMs);
       if (!win) return null;
-      const isWeekly = /week|7d|wk/i.test(String(rawQuota.window || rawQuota.id || rawQuota.label || ''));
-      return isWeekly ? { fiveHour: null, weekly: win } : { fiveHour: win, weekly: null };
+      return inferBucketWindow(rawQuota) === 'weekly' ? { fiveHour: null, weekly: win } : { fiveHour: win, weekly: null };
     }
   }
 
@@ -306,8 +324,7 @@ export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.
   for (const b of selected) {
     const win = normalizeQuotaWindow(b, nowMs);
     if (!win) continue;
-    const isWeekly = /week|7d|wk/i.test(String(b.window || b.id || b.label || b.name || ''));
-    if (isWeekly) {
+    if (inferBucketWindow(b) === 'weekly') {
       if (!weekly || win.remainingFraction < weekly.remainingFraction) weekly = win;
     } else if (!fiveHour || win.remainingFraction < fiveHour.remainingFraction) {
       fiveHour = win;

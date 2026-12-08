@@ -767,6 +767,49 @@ test('named Claude and GPT quota buckets warn like the equivalent grouped payloa
       assert.ok(!out.includes(notWant), `${model} opaque ${kind}: ${out}`);
     }
   }
+
+  // Opaque ids / map keys must not hide a weekly name or label either: the
+  // 5h and weekly warnings must match the grouped payload's.
+  const alertLine = (out) => out.split('\n').find((l) => l.includes('Quota')) || '';
+  const groupedWindows = {
+    groups: {
+      gemini: {
+        fiveHour: { remainingFraction: 0.6, resetTimeMs: reset },
+        weekly: { remainingFraction: 0.15, resetTimeMs: reset },
+      },
+      '3p': {
+        fiveHour: { remainingFraction: 0.2, resetTimeMs: reset },
+        weekly: { remainingFraction: 0.1, resetTimeMs: reset },
+      },
+    },
+  };
+  const windowArray = [
+    { id: 'bucket-1', name: 'Gemini 5h', remaining_fraction: 0.6, reset_time_ms: reset },
+    { id: 'bucket-2', name: 'Gemini weekly', remaining_fraction: 0.15, reset_time_ms: reset },
+    { id: 'bucket-3', name: 'Claude and GPT five-hour', remaining_fraction: 0.2, reset_time_ms: reset },
+    { id: 'bucket-4', name: 'Claude and GPT weekly', remaining_fraction: 0.1, reset_time_ms: reset },
+  ];
+  const windowMap = {
+    'bucket-1': { group: 'gemini', label: '5h', remaining_fraction: 0.6, reset_time_ms: reset },
+    'bucket-2': { group: 'gemini', label: 'Weekly', remaining_fraction: 0.15, reset_time_ms: reset },
+    'bucket-3': { group: '3p', label: '5h', remaining_fraction: 0.2, reset_time_ms: reset },
+    'bucket-4': { group: '3p', label: 'Weekly', remaining_fraction: 0.1, reset_time_ms: reset },
+  };
+  for (const [model, want] of [
+    ['claude-sonnet-4-5', 'Quota 5h 20% wk 10%'],
+    ['gpt-5', 'Quota 5h 20% wk 10%'],
+    ['gemini-3-pro', 'Quota wk 15%'],
+  ]) {
+    const groupedLine = alertLine(render(model, groupedWindows));
+    assert.ok(groupedLine.includes(want), `${model} grouped windows: ${groupedLine}`);
+    for (const [kind, quota] of [
+      ['array', windowArray],
+      ['map', windowMap],
+    ]) {
+      const line = alertLine(render(model, quota));
+      assert.equal(line, groupedLine, `${model} opaque ${kind} windows`);
+    }
+  }
 });
 
 test('normalizeIncomingQuota maps every Claude and GPT bucket tag to the shared 3p group', () => {
@@ -803,4 +846,31 @@ test('normalizeIncomingQuota maps every Claude and GPT bucket tag to the shared 
       assert.equal(q?.fiveHour?.remainingFraction, 0.1, `${model} ${JSON.stringify(thirdParty)}`);
     }
   }
+});
+
+test('normalizeIncomingQuota honors an explicit window, then scans id, label and name', () => {
+  const now = Date.now();
+  // Explicit window beats a contradicting name.
+  const explicit = normalizeIncomingQuota(
+    [{ group: '3p', window: '5h', name: 'resets weekly', remaining_fraction: 0.2 }],
+    'gpt-5',
+    now,
+  );
+  assert.equal(explicit?.fiveHour?.remainingFraction, 0.2);
+  assert.equal(explicit?.weekly, null);
+  // Opaque id: the label decides.
+  const labelled = normalizeIncomingQuota(
+    [
+      { id: 'bucket-3', group: '3p', label: '5 hour', remaining_fraction: 0.2 },
+      { id: 'bucket-4', group: '3p', label: 'Weekly', remaining_fraction: 0.1 },
+    ],
+    'claude-sonnet-4-5',
+    now,
+  );
+  assert.equal(labelled?.fiveHour?.remainingFraction, 0.2);
+  assert.equal(labelled?.weekly?.remainingFraction, 0.1);
+  // Single bucket with an opaque id and a weekly name.
+  const single = normalizeIncomingQuota({ id: 'bucket-9', name: 'Weekly', remaining_fraction: 0.1 }, 'gpt-5', now);
+  assert.equal(single?.weekly?.remainingFraction, 0.1);
+  assert.equal(single?.fiveHour, null);
 });
