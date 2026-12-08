@@ -319,9 +319,9 @@ function rangeText(range) {
   return range.end != null ? ` lines ${range.start}-${range.end}` : ` from line ${range.start}`;
 }
 
-/** The file a read call opens: its path argument as given, or the path a file:// URL names. */
+/** The file a read call opens: its path argument as given, whitespace and all, or the path a file:// URL names. */
 function nativeReadPath(raw) {
-  const p = unquoteArg(raw).trim();
+  const p = unquoteArg(raw);
   if (!/^file:\/\//i.test(p)) return p;
   try {
     return fileURLToPath(p);
@@ -389,16 +389,7 @@ function copyIsCurrent(copy, text, range, sameRange) {
  * file now: a change after that read, or a path that reached another file for
  * it, lets the read through. Returns `{ output, state }`.
  */
-export function evaluatePreToolUse({
-  cfg,
-  toolCall,
-  snapshot,
-  steps = [],
-  state,
-  nowMs = Date.now(),
-  checkDisk = true,
-  platform = process.platform,
-}) {
+export function evaluatePreToolUse({ cfg, toolCall, snapshot, steps = [], state, nowMs = Date.now(), checkDisk = true }) {
   const next = { ...emptyState(), ...state };
   // One retry allowance per file range, so blocking A then B never cancels A's.
   const retries = {};
@@ -410,11 +401,13 @@ export function evaluatePreToolUse({
   if (!cfg.duplicateReadGuard || !READ_TOOLS.has(toolCall?.name)) return pass;
   const args = toolCall.args || {};
   const rawPath = readPathArg(args);
-  // On POSIX a backslash is part of a filename, so `a\b` and `a/b`, one key to
-  // the parser, are two files with their own copies and retry allowances.
-  const posix = platform !== 'win32';
-  const key = normalizeFilePath(rawPath, { posix });
-  if (!key) return pass;
+  // Keyed as the parser keys live reads: on POSIX `d\a.js` and `d/a.js`, or
+  // `a.js ` and `a.js`, are two files with their own copies and retry allowances.
+  const key = normalizeFilePath(rawPath);
+  // Whether the host trims a path's surrounding whitespace is unknown, so for
+  // such a path the guard cannot tell which file a fresh read would open.
+  const given = unquoteArg(rawPath);
+  if (!key || given !== given.trim()) return pass;
   const range = readLineRange(args);
   const sig = readSignature(key, range);
 
@@ -424,7 +417,7 @@ export function evaluatePreToolUse({
     return pass;
   }
 
-  const live = (snapshot?.liveReads || []).filter((r) => normalizeFilePath(r.path, { posix }) === key && rangeCovers(r.range, range));
+  const live = (snapshot?.liveReads || []).filter((r) => r.key === key && rangeCovers(r.range, range));
   const hit = live[live.length - 1];
   if (!hit) return pass;
   if (checkDisk) {

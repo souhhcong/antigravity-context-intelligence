@@ -636,19 +636,46 @@ test('duplicate read guard: a copy cut at the line limit covers only the lines i
   assert.equal(decide({}, whole, short), 'allow', 'a final newline added');
 });
 
-test('duplicate read guard matches native paths: on POSIX a backslash names another file', () => {
-  const cfg = only('duplicateReadGuard');
-  const decide = (readPath, livePath, platform) =>
-    evaluatePreToolUse({ cfg, toolCall: view(readPath, { StartLine: 1, EndLine: 10 }), snapshot: readSnap(livePath), state: {}, nowMs: NOW, checkDisk: false, platform }).output.decision;
-  assert.equal(normalizeFilePath('/r/d\\a.js'), normalizeFilePath('/r/d/a.js'), 'one key to the parser');
-  assert.equal(normalizeFilePath('/r/d\\a.js', { posix: true }), '/r/d\\a.js');
-  assert.equal(normalizeFilePath('file:///r//d/./a.js/', { posix: true }), '/r/d/a.js');
+test('path keys: a POSIX path keeps backslashes and surrounding whitespace, a Windows path folds', () => {
+  assert.equal(normalizeFilePath('/r/d\\a.js'), '/r/d\\a.js');
+  assert.notEqual(normalizeFilePath('/r/d\\a.js'), normalizeFilePath('/r/d/a.js'));
+  assert.equal(normalizeFilePath('/r/space.js '), '/r/space.js ');
+  assert.equal(normalizeFilePath('file:///r//d/./a.js/'), '/r/d/a.js');
+  assert.equal(normalizeFilePath('"/r/d/a.js"'), '/r/d/a.js', 'JSON-quoted argument');
+  for (const win of ['C:\\R\\a.js', 'c:/r/a.js', ' C:\\R\\a.js ', 'file:///C:/R/a.js', '/C:\\R\\a.js']) {
+    assert.equal(normalizeFilePath(win), 'c:/r/a.js', win);
+  }
+  assert.equal(normalizeFilePath('src\\a.js'), 'src/a.js', 'a relative path folds as before');
+});
 
-  assert.equal(decide('/r/d\\a.js', '/r/d/a.js', 'linux'), 'allow', 'the copy came from d/a.js');
-  assert.equal(decide('/r/d/a.js', '/r/d\\a.js', 'darwin'), 'allow', 'the copy came from d\\a.js');
-  assert.equal(decide('/r/d\\a.js', '/r/d\\a.js', 'linux'), 'deny');
-  assert.equal(decide('file:///r//d/a.js', '/r/d/a.js', 'linux'), 'deny', 'spellings of one POSIX path still match');
-  assert.equal(decide('C:\\r\\a.js', 'c:/r/a.js', 'win32'), 'deny', 'on Windows both spellings name one file');
+test('duplicate read guard matches reads by the same path key, and lets edge-whitespace paths through', () => {
+  const cfg = only('duplicateReadGuard');
+  const decide = (readPath, livePath) =>
+    evaluatePreToolUse({ cfg, toolCall: view(readPath, { StartLine: 1, EndLine: 10 }), snapshot: readSnap(livePath), state: {}, nowMs: NOW, checkDisk: false }).output.decision;
+  assert.equal(decide('/r/d\\a.js', '/r/d/a.js'), 'allow', 'the copy came from d/a.js');
+  assert.equal(decide('/r/d/a.js', '/r/d\\a.js'), 'allow', 'the copy came from d\\a.js');
+  assert.equal(decide('/r/d\\a.js', '/r/d\\a.js'), 'deny');
+  assert.equal(decide('file:///r//d/a.js', '/r/d/a.js'), 'deny', 'spellings of one POSIX path still match');
+  assert.equal(decide('C:\\r\\a.js', 'c:/r/a.js'), 'deny', 'both spellings of a Windows path name one file');
+  assert.equal(decide('/r/space.js', '/r/space.js '), 'allow', 'the copy came from space.js with a trailing space');
+  // The host may trim the argument or open it as given, so either file could be read.
+  assert.equal(decide('/r/space.js ', '/r/space.js '), 'allow', 'trailing space');
+  assert.equal(decide(' /r/a.js', ' /r/a.js'), 'allow', 'leading space');
+});
+
+test('the parser keeps live reads of d\\a.js and d/a.js apart, and an edit of one leaves the other', () => {
+  const user = { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' };
+  const result = (i) => ({ step_index: i, type: 'GENERIC', status: 'DONE', content: readResult(source('A'), { end: 50 }) });
+  const liveKeys = (steps) => analyzeTranscriptSteps(steps).liveReads.map((r) => r.key);
+  const batch = (a, b) => [user, planner(1, '2026-12-03T15:00:00Z', 10_000, 0, [view(a, lines50), view(b, lines50)]), result(2), result(3), planner(4, '2026-12-03T15:00:10Z', 2_000, 10_000)];
+
+  const posix = batch('/r/d\\a.js', '/r/d/a.js');
+  assert.deepEqual(liveKeys(posix), ['/r/d\\a.js', '/r/d/a.js'], 'two files: neither read supersedes the other');
+  assert.deepEqual(liveKeys(batch('C:\\r\\a.js', 'c:/R/a.js')), ['c:/r/a.js'], 'one Windows file: the later read supersedes');
+
+  posix[4] = planner(4, '2026-12-03T15:00:10Z', 2_000, 10_000, [{ name: 'replace_file_content', args: { TargetFile: '/r/d/a.js' } }]);
+  posix.push({ step_index: 5, type: 'GENERIC', status: 'DONE', content: 'ok' }, planner(6, '2026-12-03T15:00:20Z', 2_500, 12_000));
+  assert.deepEqual(liveKeys(posix), ['/r/d\\a.js'], 'the edit of d/a.js leaves the copy of d\\a.js live');
 });
 
 test('PreToolUse end to end: re-reading a live range is denied once, the retry passes', (t) => {
@@ -727,6 +754,46 @@ test('PreToolUse end to end: on POSIX a filename with a backslash is its own fil
   writeFileSync(backslashed, source('B'));
   assert.deepEqual(preToolUse(root, path, backslashed, { StartLine: 6, EndLine: 21 }), PASS_THROUGH);
   assert.equal(readFileSync(slashed, 'utf8'), source('A'));
+});
+
+test('PreToolUse end to end: one batch reads d\\a.js and d/a.js; each is blocked once, then retried', { skip: process.platform === 'win32' && 'a Windows path cannot hold a backslash' }, (t) => {
+  const root = tempRoot(t);
+  mkdirSync(join(root, 'd'));
+  const slashed = join(root, 'd', 'a.js');
+  const backslashed = `${root}/d\\a.js`;
+  writeFileSync(slashed, source('A'));
+  writeFileSync(backslashed, source('B'));
+  const path = readTranscript(root, [
+    { path: backslashed, result: readResult(readFileSync(backslashed, 'utf8'), { end: 50 }) },
+    { path: slashed, result: readResult(readFileSync(slashed, 'utf8'), { end: 50 }) },
+  ]);
+  assert.equal(analyzeFile(path).liveReads.length, 2, 'both reads stay live');
+
+  assert.equal(preToolUse(root, path, backslashed).decision, 'deny');
+  assert.equal(preToolUse(root, path, slashed).decision, 'deny');
+  assert.deepEqual(preToolUse(root, path, backslashed), PASS_THROUGH, 'd\\a.js retried');
+  assert.deepEqual(preToolUse(root, path, slashed), PASS_THROUGH, 'd/a.js retried');
+  assert.deepEqual(retriesLeft(root), []);
+});
+
+test('PreToolUse end to end: a filename ending in a space is not its trimmed sibling', { skip: process.platform === 'win32' && 'Windows drops trailing spaces from filenames' }, (t) => {
+  const root = tempRoot(t);
+  const spaced = join(root, 'space.js ');
+  const plain = join(root, 'space.js');
+  for (const p of [spaced, plain]) writeFileSync(p, source('A'));
+  assert.notEqual(statSync(spaced).ino, statSync(plain).ino, 'two files');
+  const path = readTranscript(root, [{ path: spaced, result: readResult(readFileSync(spaced, 'utf8'), { end: 50 }) }]);
+  assert.equal(analyzeFile(path).liveReads[0].key, normalizeFilePath(spaced));
+  assert.ok(normalizeFilePath(spaced).endsWith('space.js '), 'the key keeps the space');
+
+  // Edit `space.js `; `space.js` keeps the text the copy shows.
+  writeFileSync(spaced, source('B'));
+  assert.deepEqual(preToolUse(root, path, spaced), PASS_THROUGH, 'the file the copy came from changed');
+  assert.deepEqual(preToolUse(root, path, plain), PASS_THROUGH, 'space.js holds that text, but the copy came from `space.js `');
+  // Even unedited: the host may trim the argument or not, so the guard cannot tell which file a fresh read opens.
+  writeFileSync(spaced, source('A'));
+  assert.deepEqual(preToolUse(root, path, spaced), PASS_THROUGH);
+  assert.deepEqual(retriesLeft(root), [], 'no retry allowance spent');
 });
 
 test('PreToolUse end to end: the copy is what the read opened, though the link moved around the open', { skip: NO_SYMLINKS }, (t) => {

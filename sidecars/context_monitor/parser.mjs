@@ -80,19 +80,24 @@ const CONTENT_READ_TOOLS = new Set(['read_file', 'view_file']);
 
 /**
  * A comparable key for a file path: forward slashes, no file:// prefix, no
- * trailing slash. `posix`: keep backslashes, an ordinary filename character on
- * POSIX, and skip the Windows drive rules.
+ * trailing slash. A POSIX path (rooted at / with no drive letter) keeps its
+ * backslashes and surrounding whitespace, which are filename characters there,
+ * so `/r/d\a.js` and `/r/d/a.js`, or `/r/a.js ` and `/r/a.js`, stay apart. A
+ * Windows path folds backslashes to slashes and its drive letter to lower case.
+ * The shape decides, not the platform parsing it, so a sidecar under WSL keys a
+ * Windows-side session the way Windows would.
  */
-export function normalizeFilePath(raw, { posix = false } = {}) {
-  let p = unquoteArg(raw).trim();
-  if (!p) return '';
-  p = p.replace(/^file:\/\//i, '');
-  if (!posix) p = p.replace(/\\/g, '/');
-  if (!posix && /^\/[a-z]:\//i.test(p)) p = p.slice(1);
+export function normalizeFilePath(raw) {
+  const given = unquoteArg(raw);
+  const trimmed = given.trim().replace(/^file:\/\//i, '');
+  if (!trimmed) return '';
+  const posix = trimmed.startsWith('/') && !/^\/[a-z]:[\\/]/i.test(trimmed);
+  let p = posix ? given.replace(/^file:\/\//i, '') : trimmed.replace(/\\/g, '/');
+  if (/^\/[a-z]:\//i.test(p)) p = p.slice(1);
   p = p.replace(/\/{2,}/g, '/').replace(/\/\.(?=\/|$)/g, '');
   if (p.length > 1) p = p.replace(/\/+$/, '');
   // Windows drive paths are case-insensitive.
-  if (!posix && /^[a-z]:\//i.test(p)) p = p.toLowerCase();
+  if (/^[a-z]:\//i.test(p)) p = p.toLowerCase();
   return p;
 }
 
