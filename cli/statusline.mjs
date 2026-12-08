@@ -267,6 +267,18 @@ const WEEKLY_WINDOW_RE = /week|wk|7\s*[-_]?\s*d/;
 const WEEKLY_WORD_RE = /week|(?:^|[^a-f0-9])wk(?:ly)?(?:[^a-z0-9]|$)/;
 const SEVEN_DAY_RE = /7\s*[-_]?\s*d(?:ays?)?/g;
 
+// A camelCase hump also ends a word, so 'wk' there counts when it is a whole
+// word: 'gemini-wkRolling', 'quotaWk', 'WKRolling'. 'wkspace-1' has no such
+// word, and neither does an opaque mixed-case id like 'xYwkQ2'.
+function hasWeeklyCamelWord(raw) {
+  return raw
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .some((word) => word === 'wk' || word === 'wkly');
+}
+
 // A 7d token in an id, map key, label or name counts even when glued to a
 // word ('usage7d', '7dRolling', 'rolling7days', 'P7D'), but not inside an
 // opaque id: touching another digit ('bucket-a7d9', or '17d', which is not
@@ -285,7 +297,10 @@ function hasSevenDayToken(tag) {
 function quotaWindowForTag(raw, explicit) {
   const tag = typeof raw === 'string' ? raw.toLowerCase() : '';
   if (!tag) return '';
-  if (explicit ? WEEKLY_WINDOW_RE.test(tag) : WEEKLY_WORD_RE.test(tag) || hasSevenDayToken(tag)) return 'weekly';
+  const weekly = explicit
+    ? WEEKLY_WINDOW_RE.test(tag)
+    : WEEKLY_WORD_RE.test(tag) || hasWeeklyCamelWord(raw) || hasSevenDayToken(tag);
+  if (weekly) return 'weekly';
   if (/hour|five|(?:^|[^a-z0-9])5\s*h(?:rs?)?(?:[^a-z0-9]|$)/.test(tag)) return 'fiveHour';
   return '';
 }
