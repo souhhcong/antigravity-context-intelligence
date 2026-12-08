@@ -1431,13 +1431,17 @@
     if (d && d.executorTurns > 0) {
       delegRow.classList.remove('hidden');
       const who = d.executors.length === 1 ? d.executors[0] : 'Executors';
+      const planners = Array.isArray(d.orchestrators) && d.orchestrators.length > 1 ? d.orchestrators : null;
       const el = $('kv-delegation');
       el.textContent = d.saved >= 0 ? `${approx}${fmtUsd(d.saved)} saved` : `${approx}${fmtUsd(-d.saved)} extra`;
       const delegTitle =
         `Delegation runs routine execution turns on a cheaper model.\n` +
         `${who} ran ${d.executorTurns} turn${d.executorTurns === 1 ? '' : 's'} for ${fmtUsd(d.executorCost)}; ` +
-        `on ${d.orchestrator} the same tokens would cost ${fmtUsd(d.executorAtOrchestratorCost)}. ` +
-        `${d.orchestrator} itself: ${fmtUsd(d.orchestratorCost)}`;
+        (planners
+          ? `on the planners that delegated them (${planners.join(', ')}) the same tokens would cost ${fmtUsd(d.executorAtOrchestratorCost)}. ` +
+            `Those planners themselves: ${fmtUsd(d.orchestratorCost)}`
+          : `on ${d.orchestrator} the same tokens would cost ${fmtUsd(d.executorAtOrchestratorCost)}. ` +
+            `${d.orchestrator} itself: ${fmtUsd(d.orchestratorCost)}`);
       el.title = delegTitle;
       delegRow.title = delegTitle;
     } else {

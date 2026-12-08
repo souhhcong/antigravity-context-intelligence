@@ -1466,6 +1466,20 @@ test('the cost section shows estimated cost, cache savings and the delegation sp
   assert.equal(app.$('kv-last-out').textContent, '400');
   assert.equal(app.$('kv-total-out').textContent, '1.2K');
 
+  // Two planners delegated after a planner switch: each turn is compared with its own planner.
+  const twoPlanners = costSummary();
+  twoPlanners.delegation = {
+    ...twoPlanners.delegation,
+    orchestrator: 'Orchestrator (Gemini 4 Neon)',
+    orchestrators: ['Claude Opus 4.6', 'Orchestrator (Gemini 4 Neon)'],
+  };
+  app.setSnapshot(snap({ cost: twoPlanners }));
+  await app.pollNow();
+  assert.equal(
+    app.$('kv-delegation').title,
+    'Delegation runs routine execution turns on a cheaper model.\nGemini 4 Hydrogen ran 172 turns for $10.3; on the planners that delegated them (Claude Opus 4.6, Orchestrator (Gemini 4 Neon)) the same tokens would cost $31.2. Those planners themselves: $22.2',
+  );
+
   // Exact prices, no cache activity, no hand-off.
   app.setSnapshot(
     snap({ cost: costSummary({ estimated: false, saved: 0, lost: 0, delegation: null, total: 0.004, models: [costSummary().models[1]] }) }),

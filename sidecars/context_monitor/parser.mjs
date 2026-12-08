@@ -1802,15 +1802,16 @@ export function resolveModelPricing(rawModel, overrides = {}) {
   return null;
 }
 
-const ORCHESTRATOR_NAME = 'Orchestrator';
-
 /**
  * Dollar cost of a session's turns: spend, what cache hits saved, what cache
  * drops cost, per model, and (for Orchestrator sessions) what running the
- * executor turns on cheaper models saved versus running them all on the
- * Orchestrator.
+ * delegated execution turns on cheaper models saved versus running each on
+ * the planner that delegated it. Only turns the parser tagged `delegatedBy`
+ * (the turn number of the planner turn that called exit_plan_mode) on a
+ * different model count, so turns from an earlier planner are never mistaken
+ * for execution after the planning model changes.
  */
-export function computeCostSummary(turns = [], { overrides = {}, plannerModelName = '', usedPlanExecute = false } = {}) {
+export function computeCostSummary(turns = [], { overrides = {} } = {}) {
   const byModel = new Map();
   let estimated = false;
   const rateFor = new Map();
@@ -1860,37 +1861,43 @@ export function computeCostSummary(turns = [], { overrides = {}, plannerModelNam
   const saved = models.reduce((a, m) => a + m.saved, 0);
   const lost = models.reduce((a, m) => a + m.lost, 0);
 
+  const byTurn = new Map();
+  for (const t of turns || []) {
+    if (t && Number.isFinite(t.turn)) byTurn.set(t.turn, t);
+  }
+  const plannerNames = new Set();
+  const executorNames = new Set();
+  let lastPlanner = '';
+  let executorCost = 0;
+  let executorAtOrch = 0;
+  let executorTurns = 0;
+  for (const t of turns || []) {
+    if (!t || t.isCheckpoint || !t.model || t.delegatedBy == null) continue;
+    const planner = byTurn.get(t.delegatedBy);
+    if (!planner?.model || formatModelName(planner.model) === formatModelName(t.model)) continue;
+    const p = pricingOf(t.model);
+    const plannerPricing = pricingOf(planner.model);
+    if (!p || !plannerPricing) continue;
+    executorTurns += 1;
+    executorCost += priceTurn(t, p);
+    executorAtOrch += priceTurn(t, plannerPricing);
+    executorNames.add(t.modelName || t.model);
+    lastPlanner = planner.modelName || planner.model;
+    plannerNames.add(lastPlanner);
+  }
   let delegation = null;
-  const orchName =
-    [...byModel.keys()].find((k) => typeof k === 'string' && (k === ORCHESTRATOR_NAME || k.startsWith(`${ORCHESTRATOR_NAME} (`))) ||
-    (usedPlanExecute && plannerModelName && byModel.has(plannerModelName) && byModel.size > 1
-      ? plannerModelName
-      : '');
-  if (orchName) {
-    const orch = byModel.get(orchName);
-    let executorCost = 0;
-    let executorAtOrch = 0;
-    let executorTurns = 0;
-    for (const t of turns || []) {
-      if (!t || t.isCheckpoint || !t.model || (t.modelName || t.model) === orchName) continue;
-      const p = pricingOf(t.model);
-      if (!p) continue;
-      executorTurns += 1;
-      executorCost += priceTurn(t, p);
-      executorAtOrch += priceTurn(t, orch.pricing);
-    }
-    if (executorTurns > 0) {
-      const executors = models.filter((m) => m.modelName !== orchName).map((m) => m.modelName);
-      delegation = {
-        orchestrator: orchName,
-        executors,
-        orchestratorCost: orch.cost,
-        executorCost,
-        executorTurns,
-        executorAtOrchestratorCost: executorAtOrch,
-        saved: executorAtOrch - executorCost,
-      };
-    }
+  if (executorTurns > 0) {
+    const orchestrators = models.filter((m) => plannerNames.has(m.modelName));
+    delegation = {
+      orchestrator: lastPlanner,
+      orchestrators: orchestrators.map((m) => m.modelName),
+      executors: models.filter((m) => executorNames.has(m.modelName)).map((m) => m.modelName),
+      orchestratorCost: orchestrators.reduce((a, m) => a + m.cost, 0),
+      executorCost,
+      executorTurns,
+      executorAtOrchestratorCost: executorAtOrch,
+      saved: executorAtOrch - executorCost,
+    };
   }
 
   return {
@@ -2767,6 +2774,8 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
   let rawModel = '';
   let inExecutionPhase = false;
   let usedPlanExecute = false;
+  // Turn number of the planner turn whose exit_plan_mode started the current execution phase.
+  let delegatorTurn = 0;
   let plannerModel = '';
   let executorModel = '';
   let pendingCheckpoint = null;
@@ -3378,6 +3387,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
       ...(missUnattributed ? { missUnattributed } : {}),
       gapMs: turnGapMs,
       missedCacheTokens,
+      ...(phase === 'exec' && delegatorTurn ? { delegatedBy: delegatorTurn } : {}),
       ...(topContributors ? { topContributors } : {}),
       ...(compaction ? { compaction } : {}),
       ...(cacheBreak ? { cacheBreak } : {}),
@@ -3387,6 +3397,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
       for (const tc of step.tool_calls) countTaskTool(taskMix, tc);
       for (const tc of step.tool_calls) {
         if (tc?.name === 'exit_plan_mode') {
+          if (phase === 'plan') delegatorTurn = turnNumber;
           inExecutionPhase = true;
           usedPlanExecute = true;
         } else if (tc?.name === 'enter_plan_mode') {
@@ -3546,7 +3557,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
   });
   Object.assign(busts, classified.busts);
 
-  const cost = computeCostSummary(turns, { plannerModelName, usedPlanExecute });
+  const cost = computeCostSummary(turns);
   const compactionLearning = buildCompactionLearning(turns, {
     model: cost.models[0]?.modelName || '',
     repeatDistances,
@@ -3995,7 +4006,6 @@ export function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {
           modelName: snap.modelName || '',
           turns: real,
           turnCount: real.length,
-          plannerModelName: snap.plannerModelName || '',
           inputTokens: real.reduce((a, t) => a + (t.contextTokens || 0), 0),
           cachedTokens: real.reduce((a, t) => a + (t.cacheReadTokens || 0), 0),
           outputTokens: snap.cache.totalOutput || 0,
@@ -4014,7 +4024,7 @@ export function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {
       items.push({ ...base, found: false, modelName: '', turns: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheRate: 0, peakContext: 0, cost: 0 });
       continue;
     }
-    const cost = computeCostSummary(sm.turns, { overrides: pricing, plannerModelName: sm.plannerModelName, usedPlanExecute: Boolean(sm.executorModelName) });
+    const cost = computeCostSummary(sm.turns, { overrides: pricing });
     items.push({
       ...base,
       found: true,
@@ -4151,7 +4161,7 @@ export function readContextSnapshot(
   }
 
   const cost = Object.keys(prices).length
-    ? computeCostSummary(snapshot.turns, { overrides: prices, plannerModelName: snapshot.plannerModelName, usedPlanExecute: Boolean(snapshot.executorModelName) })
+    ? computeCostSummary(snapshot.turns, { overrides: prices })
     : snapshot.cost;
   // The compaction plan is priced at the model that costs the most.
   const { subagentLinks, turnUsages, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs, {
@@ -4206,11 +4216,7 @@ export function readDirectTranscriptSnapshot(
   const snap = analyzeTranscriptSteps(steps, stat.size, stat.mtimeMs);
   const prices = loadPricingOverrides({ env, home });
   const cost = Object.keys(prices).length
-    ? computeCostSummary(snap.turns, {
-        overrides: prices,
-        plannerModelName: snap.plannerModelName,
-        usedPlanExecute: Boolean(snap.executorModelName),
-      })
+    ? computeCostSummary(snap.turns, { overrides: prices })
     : snap.cost;
   const inferredDir = appDataDirFromTranscriptPath(resolved);
   const subDirs = inferredDir ? [inferredDir, ...appDataDirs.filter((d) => d !== inferredDir)] : appDataDirs;

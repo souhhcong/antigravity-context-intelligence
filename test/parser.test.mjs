@@ -1392,6 +1392,63 @@ test('hand-offs between models: attribution uses the model\'s own context, and a
   assert.equal(shrink.turns[2].compacted, true);
 });
 
+test('delegation after a planner switch counts only execution turns, priced at the planner that delegated them', () => {
+  const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const turn = (i, model, input, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 0, ...extra });
+  const delegate = { tool_calls: [{ name: 'exit_plan_mode' }] };
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+
+  // Opus plans, the user switches the planner to Neon, Neon delegates one turn to Hydrogen.
+  const res = parseTranscript(
+    [
+      user(0),
+      turn(1, 'claude-opus-4-6', 200_000),
+      user(2),
+      turn(3, 'gemini-4-neon-high', 10_000, delegate),
+      turn(4, 'gemini-4-hydrogen-high', 32_000),
+      user(5),
+      turn(6, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(
+    res.turns.map((t) => [t.modelName, t.delegatedBy]),
+    [
+      ['Claude Opus 4.6', undefined],
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+      ['Gemini 4 Hydrogen', 2],
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+    ],
+  );
+  const d = res.cost.delegation;
+  assert.equal(d.executorTurns, 1, 'the earlier Opus planning turn is not execution');
+  assert.deepEqual(d.executors, ['Gemini 4 Hydrogen']);
+  assert.equal(d.orchestrator, 'Orchestrator (Gemini 4 Neon)');
+  // 32K new input: $0.04 on Hydrogen ($1.25/MTok) vs $0.128 on Neon ($4/MTok).
+  close(d.executorCost, 0.04);
+  close(d.executorAtOrchestratorCost, 0.128);
+  close(d.saved, 0.088);
+
+  // Two planners each delegate: each executor turn is compared with its own planner.
+  const both = parseTranscript(
+    [
+      user(0),
+      turn(1, 'claude-opus-4-6', 10_000, delegate),
+      turn(2, 'gemini-4-hydrogen-high', 100_000),
+      user(3),
+      turn(4, 'gemini-4-neon-high', 10_000, delegate),
+      turn(5, 'gemini-4-hydrogen-high', 100_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(both.turns.map((t) => t.delegatedBy), [undefined, 1, undefined, 3]);
+  const d2 = both.cost.delegation;
+  assert.equal(d2.executorTurns, 2);
+  assert.deepEqual(d2.orchestrators.sort(), ['Claude Opus 4.6', 'Orchestrator (Gemini 4 Neon)']);
+  // 100K on Opus ($5) + 100K on Neon ($4) = $0.90, versus 200K on Hydrogen = $0.25.
+  close(d2.executorAtOrchestratorCost, 0.9);
+  close(d2.saved, 0.65);
+});
+
 test('a small same-model drop served from cache is not a compaction and keeps the growth window', () => {
   const user = JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' });
   const step = (i, input, cached) =>
