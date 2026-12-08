@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
@@ -331,6 +331,7 @@ function autoSelectFixture(t) {
     const file = join(logs, 'transcript_full.jsonl');
     writeFileSync(file, text);
     utimesSync(file, at, at);
+    return file;
   };
   const inspect = (args) =>
     spawnSync(process.execPath, [INSPECT_SCRIPT, '--app-data-dir', appDataDir, ...args], {
@@ -392,4 +393,88 @@ test('without --conversation a newer session with no model turns yet is passed o
   const explicit = inspect(['--conversation', promptOnly, '--json']);
   assert.equal(explicit.status, 1);
   assert.match(explicit.stderr, /Transcript for conversation bbbbbbbb-1111-2222-3333-444444444444 has no recorded model turns yet\./);
+});
+
+test('without --conversation the CLI looks past more newer turnless sessions than one listing holds', (t) => {
+  const { write, inspect } = autoSelectFixture(t);
+  const withTurns = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const prompt = JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Just asked' });
+  write(withTurns, sampleTranscriptLines(), new Date('2026-12-03T09:00:00Z'));
+  // 20 newer sessions still waiting for a model turn: a full 20-entry listing.
+  for (let i = 0; i < 20; i++) {
+    write(`${(0xb0000000 + i).toString(16)}-1111-2222-3333-444444444444`, prompt, new Date(Date.parse('2026-12-03T10:00:00Z') + i * 1000));
+  }
+
+  const auto = inspect(['--json']);
+  assert.equal(auto.status, 0, auto.stderr);
+  assert.equal(JSON.parse(auto.stdout).session.conversationId, withTurns);
+});
+
+test('without --conversation an unreadable newer transcript is passed over, but named explicitly its error shows', (t) => {
+  const { write, inspect, appDataDir } = autoSelectFixture(t);
+  const readable = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const locked = 'bbbbbbbb-1111-2222-3333-444444444444';
+  write(readable, sampleTranscriptLines(), new Date('2026-12-03T09:00:00Z'));
+  const lockedFile = write(locked, sampleTranscriptLines(), new Date('2026-12-03T10:00:00Z'));
+  chmodSync(lockedFile, 0o000);
+  let readableAnyway = true;
+  try {
+    readFileSync(lockedFile);
+  } catch {
+    readableAnyway = false;
+  }
+  if (readableAnyway) return t.skip('this platform or user can read the file anyway');
+
+  const auto = inspect(['--json']);
+  assert.equal(auto.status, 0, auto.stderr);
+  assert.equal(JSON.parse(auto.stdout).session.conversationId, readable);
+
+  const explicit = inspect(['--conversation', locked, '--json']);
+  assert.equal(explicit.status, 1);
+  assert.match(explicit.stderr, /EACCES|EPERM|permission denied/i);
+
+  // With nothing else left, the error says which transcript could not be read.
+  rmSync(join(appDataDir, 'brain', readable), { recursive: true, force: true });
+  const none = inspect(['--json']);
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /No recent conversation has recorded model turns yet \(1 could not be read, first bbbbbbbb-1111-2222-3333-444444444444: E(ACCES|PERM)/);
+});
+
+test('a fresh CLI process passes over subagents whose parent is behind 40 newer children', (t) => {
+  const { write, inspect } = autoSelectFixture(t);
+  const parent = 'aaaaaaaa-1111-2222-3333-444444444444';
+  // Enough newer children to push the parent out of the 40 newest
+  // transcripts that are scanned for invoke_subagent results.
+  const kids = Array.from({ length: 40 }, (_, i) => `${(0xb0000000 + i).toString(16)}-1111-2222-3333-444444444444`);
+  const spawned = kids
+    .flatMap((id, i) => [
+      { step_index: 7 + 2 * i, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'invoke_subagent', args: { Role: `"Checker ${i}"` } }] },
+      { step_index: 8 + 2 * i, type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{ "conversationId": "${id}" }` },
+    ])
+    .map((s) => JSON.stringify(s))
+    .join('\n');
+  const t0 = Date.parse('2026-12-03T10:00:00Z');
+  write(parent, `${sampleTranscriptLines()}\n${spawned}`, new Date(t0));
+  // Antigravity opens a subagent's transcript with the message its parent sent it.
+  const opening = (i) =>
+    JSON.stringify({
+      step_index: 0,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      content:
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n' +
+        `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-03T10:00:00Z sender=${parent} priority=MESSAGE_PRIORITY_HIGH content=Check part ${i}\n</SYSTEM_MESSAGE>`,
+    });
+  const childTurns = sampleTranscriptLines().split('\n').slice(1).join('\n');
+  kids.forEach((id, i) => write(id, `${opening(i)}\n${childTurns}`, new Date(t0 + (i + 1) * 1000)));
+
+  const auto = inspect(['--json']);
+  assert.equal(auto.status, 0, auto.stderr);
+  assert.equal(JSON.parse(auto.stdout).session.conversationId, parent);
+
+  // A subagent can still be inspected by its own ID.
+  const child = inspect(['--conversation', kids.at(-1), '--json']);
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(JSON.parse(child.stdout).session.conversationId, kids.at(-1));
 });

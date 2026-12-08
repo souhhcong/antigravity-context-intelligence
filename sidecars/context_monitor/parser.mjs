@@ -1247,33 +1247,108 @@ function knownSubagentIds(candidates, { deadline = Infinity } = {}) {
   return knownChildIds;
 }
 
+// A subagent's transcript opens with the message its parent sent it
+// (`[Message] ... sender=<parent id>`); a top-level session opens with the
+// user's prompt. Step 0 never changes, so the answer is cached per file.
+const OPENER_CHUNK_BYTES = 64 * 1024;
+const OPENER_MAX_BYTES = 1024 * 1024;
+const openerCache = new Map();
+
 /**
- * List recent Antigravity conversations across app data directories, newest first.
- *
- * Subagent transcripts (children a recent conversation spawned with
- * `invoke_subagent`) are left out by default: a child writes last while its
- * parent waits, so "latest" would otherwise jump to the child. Pass
- * `excludeSubagents: false` to list them too, flagged `isSubagent: true`.
- *
- * `budgetMs` caps how long one call may spend reading transcripts it has not
- * seen yet to find those children (at least one is read per call); the rest
- * are read on later calls, so on a cold start a child can briefly count as a
- * top-level session. By default every recent transcript is read.
+ * The conversation that sent a transcript its first step, or '' for a
+ * top-level session (or one whose first step is unreadable or not written yet).
+ * Needs no other transcript, so it holds however far the parent has fallen
+ * behind newer sessions.
  */
-export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit = 20, excludeSubagents = true, budgetMs = Infinity } = {}) {
+function openingSender(c) {
+  const cached = openerCache.get(c.path);
+  if (cached && cached.ino === c.ino) return cached.sender;
+  let line = '';
+  // Reached the end of the first line (or the read cap), so it cannot change.
+  let settled = false;
+  let fd;
+  try {
+    fd = openSync(c.path, 'r');
+    const parts = [];
+    for (let pos = 0; ; ) {
+      const buf = readBytes(fd, pos, OPENER_CHUNK_BYTES);
+      const nl = buf.indexOf(NEWLINE);
+      parts.push(nl >= 0 ? buf.subarray(0, nl) : buf);
+      pos += buf.length;
+      settled = nl >= 0 || pos >= OPENER_MAX_BYTES;
+      if (settled || buf.length < OPENER_CHUNK_BYTES) break;
+    }
+    line = Buffer.concat(parts).toString('utf-8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
+  let step;
+  try {
+    step = JSON.parse(line);
+  } catch {
+    // Still being written (no newline yet); ask again on a later call.
+    if (!settled) return '';
+    step = null;
+  }
+  let sender = '';
+  if (step?.type === 'SYSTEM_MESSAGE') {
+    const from = systemMessageInner(step.content).match(/^\[Message\][^\n]*?\bsender=(\S+)/i)?.[1] || '';
+    if (ID_RE.test(from) && from !== c.id) sender = from;
+  }
+  setLruCache(openerCache, c.path, { ino: c.ino, sender });
+  return sender;
+}
+
+/**
+ * Recent Antigravity conversations across app data directories, newest first,
+ * yielded one at a time so a caller can stop at the first that suits it. Takes
+ * the same options as `listRecentConversations` except `limit`, and yields the
+ * same entries without `title`.
+ */
+export function* iterateRecentConversations({ appDataDirs = findAppDataDirs(), excludeSubagents = true, budgetMs = Infinity } = {}) {
   const deadline = performance.now() + Math.max(0, budgetMs);
   const { candidates } = collectTranscriptCandidates(appDataDirs);
   const childIds = knownSubagentIds(candidates, { deadline });
-  const list = excludeSubagents ? candidates.filter((c) => !childIds.has(c.id)) : candidates;
-  return list.slice(0, Math.max(0, limit)).map((c) => ({
-    id: c.id,
-    path: c.path,
-    appName: c.appName,
-    mtimeMs: c.mtimeMs,
-    size: c.size,
-    title: extractConversationTitle(c.path),
-    isSubagent: childIds.has(c.id),
-  }));
+  for (const c of candidates) {
+    const isSubagent = childIds.has(c.id) || Boolean(openingSender(c));
+    if (isSubagent && excludeSubagents) continue;
+    yield { id: c.id, path: c.path, appName: c.appName, mtimeMs: c.mtimeMs, size: c.size, isSubagent };
+  }
+}
+
+/**
+ * List recent Antigravity conversations across app data directories, newest first.
+ *
+ * Subagent transcripts are left out by default: a child writes last while its
+ * parent waits, so "latest" would otherwise jump to the child. A child is
+ * known by its parent's `invoke_subagent` result (when the parent is among the
+ * recent transcripts) or by its own first step, the message its parent sent
+ * it. Pass `excludeSubagents: false` to list them too, flagged
+ * `isSubagent: true`.
+ *
+ * `budgetMs` caps how long one call may spend reading transcripts it has not
+ * seen yet to find those children (at least one is read per call); the rest
+ * are read on later calls, so on a cold start a child that does not open with
+ * its parent's message can briefly count as a top-level session. By default
+ * every recent transcript is read.
+ */
+export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit = 20, excludeSubagents = true, budgetMs = Infinity } = {}) {
+  const out = [];
+  if (!(limit > 0)) return out;
+  for (const c of iterateRecentConversations({ appDataDirs, excludeSubagents, budgetMs })) {
+    const { isSubagent, ...rest } = c;
+    out.push({ ...rest, title: extractConversationTitle(c.path), isSubagent });
+    if (out.length >= limit) break;
+  }
+  return out;
 }
 
 const UPPER_TOKENS = new Set(['gpt', 'o1', 'o3', 'o4', 'ai']);
@@ -1609,6 +1684,7 @@ export function clearParserCaches() {
   crossSessionScanCache.clear();
   subagentCache.clear();
   childIdCache.clear();
+  openerCache.clear();
   knownChildIds.clear();
   pricingFileCache = { path: '', sig: '', overrides: {} };
   quotaFileCache = { path: '', sig: '', overrides: {} };

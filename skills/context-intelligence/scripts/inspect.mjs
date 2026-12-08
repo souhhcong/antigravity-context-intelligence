@@ -3,17 +3,19 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   ID_RE,
+  analyzeTranscriptSteps,
   appDataDirFromTranscriptPath,
   clampCompactionPlan,
   effectiveContextLimit,
   estimateTurnsToTarget,
   findAppDataDirs,
   findTranscriptFile,
-  listRecentConversations,
+  iterateRecentConversations,
   loadBetaConfig,
   predictCacheWarmProbability,
   readContextSnapshot,
   readDirectTranscriptSnapshot,
+  readTranscriptSteps,
 } from '../../../sidecars/context_monitor/parser.mjs';
 import {
   fmtDuration,
@@ -199,22 +201,33 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
     return { ...session, source: 'conversation', conversationId };
   }
 
-  // Newest first, subagents left out. A session still waiting for its first
-  // model turn has nothing to report, so the next one down is used instead.
-  let recent = [];
+  // Newest first, subagents left out, until one has something to report: a
+  // session still waiting for its first model turn, or one this process cannot
+  // read, is passed over for the next one down.
+  let seen = 0;
+  let unreadable = 0;
+  let firstError = null;
   try {
-    recent = listRecentConversations({ appDataDirs: candidateDirs, budgetMs: 1500 });
+    for (const { id, path } of iterateRecentConversations({ appDataDirs: candidateDirs, budgetMs: 1500 })) {
+      seen += 1;
+      try {
+        // Parse this transcript alone first: learning from the other sessions
+        // is only worth its time for the one that gets reported.
+        if (!analyzeTranscriptSteps(readTranscriptSteps(path)).hasData) continue;
+        const session = read(id);
+        if (session?.snapshot?.hasData) return { ...session, source: 'latest', conversationId: id };
+      } catch (err) {
+        unreadable += 1;
+        firstError ??= `${id}: ${err.message}`;
+      }
+    }
   } catch {
-    recent = [];
+    // Listing failed (restricted sandbox); fall through to the hint below.
   }
-  for (const { id } of recent) {
-    const session = read(id);
-    if (session?.snapshot?.hasData) return { ...session, source: 'latest', conversationId: id };
-  }
-  throw new Error(
-    `${recent.length ? 'No recent conversation has recorded model turns yet.' : 'No active conversation found automatically.'} ` +
-      'Pass --conversation <id> [--app-data-dir <dir>] or --transcript <path>.',
-  );
+  const reason = !seen
+    ? 'No active conversation found automatically.'
+    : `No recent conversation has recorded model turns yet${unreadable ? ` (${unreadable} could not be read, first ${firstError})` : ''}.`;
+  throw new Error(`${reason} Pass --conversation <id> [--app-data-dir <dir>] or --transcript <path>.`);
 }
 
 /**
