@@ -119,7 +119,7 @@ test('install paths and slash commands in docs use the plugin id agy installs un
   assert.ok(readme.includes(`agy plugin install ${REPO_URL}`), 'README install URL drifted from REPO_URL');
   let paths = 0;
   let commands = 0;
-  for (const file of DOCS) {
+  for (const file of [...DOCS, 'skills/context-intelligence/SKILL.md', 'skills/tui/SKILL.md']) {
     const text = read(file);
     for (const [, dir] of text.matchAll(/~\/\.gemini\/config\/plugins\/([\w.-]+)\//g)) {
       paths++;
