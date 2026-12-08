@@ -3,17 +3,19 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   ID_RE,
+  analyzeTranscriptSteps,
   appDataDirFromTranscriptPath,
   clampCompactionPlan,
   effectiveContextLimit,
   estimateTurnsToTarget,
   findAppDataDirs,
   findTranscriptFile,
-  listRecentConversations,
+  iterateRecentConversations,
   loadBetaConfig,
   predictCacheWarmProbability,
   readContextSnapshot,
   readDirectTranscriptSnapshot,
+  readTranscriptSteps,
 } from '../../../sidecars/context_monitor/parser.mjs';
 import {
   fmtDuration,
@@ -180,35 +182,69 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
     };
   }
 
-  let conversationId = opts.conversation || '';
-  if (!conversationId) {
-    let recent = [];
-    try {
-      recent = listRecentConversations({ appDataDirs: candidateDirs, limit: 1, budgetMs: 1500 });
-    } catch {
-      recent = [];
+  const read = (conversationId, transcriptPath = '') =>
+    readSession(conversationId, candidateDirs, { transcriptPath, noSiblings: opts.noSiblings, nowMs });
+
+  const conversationId = opts.conversation || '';
+  if (conversationId) {
+    if (!ID_RE.test(conversationId)) {
+      throw new Error(`Invalid conversation ID: "${conversationId}"`);
     }
-    if (!recent.length) {
+    const session = read(conversationId);
+    if (!session) {
       throw new Error(
-        'No active conversation found automatically. Pass --conversation <id> [--app-data-dir <dir>] or --transcript <path>.',
+        `Transcript not found for conversation ${conversationId}. Checked: ${candidateDirs.join(', ') || '(none)'}`,
       );
     }
-    conversationId = recent[0].conversationId;
+    if (!session.snapshot?.hasData) {
+      throw new Error(`Transcript for conversation ${conversationId} has no recorded model turns yet.`);
+    }
+    return { ...session, source: 'conversation', conversationId };
   }
 
-  if (!ID_RE.test(conversationId)) {
-    throw new Error(`Invalid conversation ID: "${conversationId}"`);
+  // Newest first, subagents left out, until one has something to report: a
+  // session still waiting for its first model turn, or one this process cannot
+  // read, is passed over for the next one down.
+  let seen = 0;
+  let unreadable = 0;
+  let firstError = null;
+  try {
+    for (const { id, path } of iterateRecentConversations({ appDataDirs: candidateDirs, budgetMs: 1500 })) {
+      seen += 1;
+      try {
+        // Parse this transcript alone first: learning from the other sessions
+        // is only worth its time for the one that gets reported.
+        if (!analyzeTranscriptSteps(readTranscriptSteps(path)).hasData) continue;
+        // The same ID can exist in more than one app data folder; report the
+        // copy that was just checked, not the first one found by ID.
+        const session = read(id, path);
+        if (session?.snapshot?.hasData) return { ...session, source: 'latest', conversationId: id };
+      } catch (err) {
+        unreadable += 1;
+        firstError ??= `${id}: ${err.message}`;
+      }
+    }
+  } catch {
+    // Listing failed (restricted sandbox); fall through to the hint below.
   }
+  const reason = !seen
+    ? 'No active conversation found automatically.'
+    : `No recent conversation has recorded model turns yet${unreadable ? ` (${unreadable} could not be read, first ${firstError})` : ''}.`;
+  throw new Error(`${reason} Pass --conversation <id> [--app-data-dir <dir>] or --transcript <path>.`);
+}
 
-  const found = findTranscriptFile(conversationId, candidateDirs);
-  if (!found) {
-    throw new Error(
-      `Transcript not found for conversation ${conversationId}. Checked: ${candidateDirs.join(', ') || '(none)'}`,
-    );
-  }
+/**
+ * Read one conversation's snapshot, or null when its transcript is not in any
+ * of `candidateDirs`. The snapshot may have no model turns yet (`hasData`).
+ * `transcriptPath` reads that copy of the conversation; without it the first
+ * of `candidateDirs` that holds the conversation is used.
+ */
+function readSession(conversationId, candidateDirs, { transcriptPath = '', noSiblings = false, nowMs = Date.now() } = {}) {
+  const found = transcriptPath ? { path: transcriptPath } : findTranscriptFile(conversationId, candidateDirs);
+  if (!found) return null;
 
   const resolvedAppDataDir = appDataDirFromTranscriptPath(found.path) || candidateDirs[0] || '';
-  const siblingBudgetMs = !opts.noSiblings && canListBrainDir(resolvedAppDataDir) ? 1500 : 0;
+  const siblingBudgetMs = !noSiblings && canListBrainDir(resolvedAppDataDir) ? 1500 : 0;
   // Learn from every app's sessions, as the side pane does (IDE and CLI
   // sessions share models), so both suggest the same compaction point. The
   // active transcript's own folder always stays: in a sandbox it may be
@@ -221,18 +257,7 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
     siblingBudgetMs,
     nowMs,
   });
-
-  if (!snapshot || !snapshot.hasData) {
-    throw new Error(`Transcript for conversation ${conversationId} has no recorded model turns yet.`);
-  }
-
-  return {
-    snapshot,
-    source: opts.conversation ? 'conversation' : 'latest',
-    conversationId,
-    appDataDir: resolvedAppDataDir,
-    transcriptPath: found.path,
-  };
+  return { snapshot, appDataDir: resolvedAppDataDir, transcriptPath: found.path };
 }
 
 export function evaluateCacheState(cache, turnCount = 0, nowMs = Date.now()) {

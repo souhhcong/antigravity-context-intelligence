@@ -22,6 +22,7 @@ import {
   inferModelContextLimit,
   parseAutoCompactOverride,
   selectLearningCandidates,
+  iterateRecentConversations,
   listRecentConversations,
   normalizeModelKey,
   parseTranscript,
@@ -2066,6 +2067,49 @@ test('a parent with more newer subagents than the scan limit still keeps Auto se
       utimesSync(file(id), at, at);
     });
     assert.deepEqual(listRecentConversations({ appDataDirs: [appDir], limit: 1 }).map((c) => c.id), [parent]);
+  } finally {
+    clearParserCaches();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a subagent is known by the message that opens its transcript, with no parent in sight', () => {
+  clearParserCaches();
+  const root = mkdtempSync(join(tmpdir(), 'agy-opener-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const parent = 'aaaaaaaa-1111-2222-3333-444444444444'; // its transcript is not on disk
+    const child = 'bbbbbbbb-1111-2222-3333-444444444444';
+    const quoting = 'cccccccc-1111-2222-3333-444444444444';
+    const systemOpened = 'dddddddd-1111-2222-3333-444444444444';
+    const plain = 'eeeeeeee-1111-2222-3333-444444444444';
+    const header = (sender) => `[Message] timestamp=2026-12-03T10:00:00Z sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=Check it`;
+    const systemMessage = (sender) => ({
+      step_index: 0,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n${header(sender)}\n</SYSTEM_MESSAGE>`,
+    });
+    const write = (id, steps, minute) => {
+      const dir = join(appDir, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      const f = join(dir, 'transcript.jsonl');
+      writeFileSync(f, steps.map((s) => JSON.stringify(s)).join('\n') + '\n');
+      const at = new Date(Date.parse('2026-12-03T10:00:00Z') + minute * 60_000);
+      utimesSync(f, at, at);
+    };
+    write(plain, [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'plain' }], 0);
+    write(systemOpened, [systemMessage('system')], 1);
+    // A user pasting a subagent's header is still a user starting a session.
+    write(quoting, [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: header(parent) }], 2);
+    write(child, [systemMessage(parent), { step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 0 }], 3);
+
+    assert.deepEqual(listRecentConversations({ appDataDirs: [appDir] }).map((c) => c.id), [quoting, systemOpened, plain]);
+    assert.deepEqual(
+      listRecentConversations({ appDataDirs: [appDir], excludeSubagents: false }).map((c) => [c.id, c.isSubagent]),
+      [[child, true], [quoting, false], [systemOpened, false], [plain, false]],
+    );
+    assert.deepEqual([...iterateRecentConversations({ appDataDirs: [appDir] })].map((c) => c.id), [quoting, systemOpened, plain]);
   } finally {
     clearParserCaches();
     rmSync(root, { recursive: true, force: true });
