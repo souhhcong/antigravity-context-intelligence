@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -36,7 +36,7 @@ export class SidecarApp {
 }
 `;
 
-async function loadSidecar(t) {
+async function loadSidecar(t, { parserSource } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'agy-sidecar-'));
   const savedEnv = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   t.after(() => {
@@ -51,6 +51,8 @@ async function loadSidecar(t) {
   for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'index.html', 'styles.css', 'app.js', 'package.json']) {
     copyFileSync(join(src, f), join(dir, f));
   }
+  // Deploy a different parser first (as an older install would have).
+  if (parserSource !== undefined) writeFileSync(join(dir, 'parser.mjs'), parserSource);
   const sdk = join(dir, 'node_modules', 'sidecar_sdk');
   mkdirSync(sdk, { recursive: true });
   writeFileSync(join(sdk, 'package.json'), JSON.stringify({ name: 'sidecar_sdk', type: 'module', main: 'index.js' }));
@@ -135,6 +137,78 @@ test('/api/context falls back to app.config, returns a snapshot, then answers a 
   // The request's id wins over app.config.
   const other = 'eeeeeeee-1111-2222-3333-444444444444';
   assert.deepEqual(api({ conversationId: other }), { conversationId: other, etag: 'empty', hasData: false });
+});
+
+// The last parser version before delegation counted only delegated execution
+// turns: it reported earlier planning turns as executor turns after a planner
+// switch, so a panel holding one of its ETags must not be told "unchanged".
+const PRE_FIX_PARSER_VERSION = 18;
+
+test('/api/context answers an ETag from the pre-fix parser with the corrected delegation after hot reload', async (t) => {
+  const saved = { pricing: process.env.AGY_CTX_PRICING_FILE, usage: process.env.AGY_CTX_DISABLE_USAGE };
+  t.after(() => {
+    for (const [name, value] of [['AGY_CTX_PRICING_FILE', saved.pricing], ['AGY_CTX_DISABLE_USAGE', saved.usage]]) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const current = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'parser.mjs'), 'utf-8');
+  const versionRe = /^const PARSER_VERSION = (\d+);$/m;
+  const currentVersion = Number(current.match(versionRe)?.[1]);
+  assert.ok(currentVersion > PRE_FIX_PARSER_VERSION, 'the delegation fix bumped PARSER_VERSION');
+  const preFix = current.replace(versionRe, `const PARSER_VERSION = ${PRE_FIX_PARSER_VERSION};`);
+
+  const { app, appData, dir } = await loadSidecar(t, { parserSource: preFix });
+  // Built-in prices, and no account usage in the ETag.
+  process.env.AGY_CTX_PRICING_FILE = join(appData, 'no-pricing.json');
+  process.env.AGY_CTX_DISABLE_USAGE = '1';
+  const api = (data) => Promise.resolve(app.apis.get('/api/context').fn(data));
+
+  // Opus plans, the user switches the planner to Neon, Neon delegates one turn to Hydrogen.
+  const turn = (i, model, input, extra = {}) => ({
+    step_index: i,
+    type: 'PLANNER_RESPONSE',
+    created_at: `2026-12-03T15:0${i}:00Z`,
+    model,
+    input_tokens: input,
+    cache_read_tokens: 0,
+    output_tokens: 0,
+    ...extra,
+  });
+  const user = (i) => ({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  writeTranscript(appData, ID, [
+    user(0),
+    turn(1, 'claude-opus-4-6', 200_000),
+    user(2),
+    turn(3, 'gemini-4-neon-high', 10_000, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+    turn(4, 'gemini-4-hydrogen-high', 32_000),
+    user(5),
+    turn(6, 'gemini-4-neon-high', 10_000),
+  ]);
+
+  const before = await api({ conversationId: ID });
+  assert.match(before.etag, new RegExp(`^v${PRE_FIX_PARSER_VERSION}:`));
+
+  // Hot reload: the current parser lands on disk with a newer mtime; the transcript is unchanged.
+  const parserPath = join(dir, 'parser.mjs');
+  writeFileSync(parserPath, current);
+  const later = new Date(Date.now() + 60_000);
+  utimesSync(parserPath, later, later);
+
+  const after = await api({ conversationId: ID, etag: before.etag });
+  assert.equal(after.unchanged, undefined, 'the pre-fix ETag is not answered as unchanged');
+  assert.equal(after.hasData, true);
+  // Same transcript, sidecar state and prices: only the parser version changed the ETag.
+  assert.equal(after.etag, before.etag.replace(`v${PRE_FIX_PARSER_VERSION}:`, `v${currentVersion}:`));
+  const d = after.cost.delegation;
+  assert.equal(d.executorTurns, 1, 'the earlier Opus planning turn is not execution');
+  assert.deepEqual(d.executors, ['Gemini 4 Hydrogen']);
+  assert.equal(d.orchestrator, 'Orchestrator (Gemini 4 Neon)');
+  // 32K new input: $0.04 on Hydrogen vs $0.128 on Neon.
+  assert.ok(Math.abs(d.saved - 0.088) < 1e-9, `${d.saved} ≈ 0.088 saved`);
+
+  // The reloaded parser's own ETag is still answered as unchanged.
+  assert.deepEqual(await api({ conversationId: ID, etag: after.etag }), { conversationId: ID, unchanged: true, etag: after.etag });
 });
 
 test('/api/beta-config reads and saves the shared beta config file', async (t) => {

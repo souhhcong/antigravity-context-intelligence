@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
-const PARSER_VERSION = 18;
+const PARSER_VERSION = 20;
 const DEFAULT_TTL_MS = 300_000;
 const TTL_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const CANDIDATE_TTLS_SEC = Array.from({ length: 41 }, (_, i) => Math.round(60 * Math.pow(60, i / 40)));
@@ -771,6 +771,10 @@ export function findSubagentLinks(steps = []) {
   }
   return links;
 }
+
+// The harness notice that makes the executor hand back to the planner: on a
+// review cadence, or when the user writes while it is working.
+const PLAN_REVIEW_DUE_RE = /\[plan review due\]/i;
 
 function systemMessageInner(content) {
   const s = String(content || '');
@@ -1802,15 +1806,16 @@ export function resolveModelPricing(rawModel, overrides = {}) {
   return null;
 }
 
-const ORCHESTRATOR_NAME = 'Orchestrator';
-
 /**
  * Dollar cost of a session's turns: spend, what cache hits saved, what cache
  * drops cost, per model, and (for Orchestrator sessions) what running the
- * executor turns on cheaper models saved versus running them all on the
- * Orchestrator.
+ * delegated execution turns on cheaper models saved versus running each on
+ * the planner that delegated it. Only turns the parser tagged `delegatedBy`
+ * (the turn number of the planner turn that called exit_plan_mode) on a
+ * different model count, so turns from an earlier planner are never mistaken
+ * for execution after the planning model changes.
  */
-export function computeCostSummary(turns = [], { overrides = {}, plannerModelName = '', usedPlanExecute = false } = {}) {
+export function computeCostSummary(turns = [], { overrides = {} } = {}) {
   const byModel = new Map();
   let estimated = false;
   const rateFor = new Map();
@@ -1860,37 +1865,77 @@ export function computeCostSummary(turns = [], { overrides = {}, plannerModelNam
   const saved = models.reduce((a, m) => a + m.saved, 0);
   const lost = models.reduce((a, m) => a + m.lost, 0);
 
+  const byTurn = new Map();
+  for (const t of turns || []) {
+    if (t && Number.isFinite(t.turn)) byTurn.set(t.turn, t);
+  }
+  // The planner turn that handed t to a different model, if any. Models are
+  // compared by normalized id (case and effort ignored), not display label.
+  const delegatorOf = (t) => {
+    if (t.delegatedBy == null) return null;
+    const planner = byTurn.get(t.delegatedBy);
+    return planner?.model && normalizeModelKey(planner.model) !== normalizeModelKey(t.model) ? planner : null;
+  };
+  // Planners and executors are grouped by normalized model id, so case and
+  // effort variants of one model are one entry. Like the header, each is named
+  // by its latest turn in that role: planning turns (no delegatedBy) for a
+  // planner, delegated turns for an executor.
+  const plannerName = new Map();
+  const executorName = new Map();
+  for (const t of turns || []) {
+    if (!t || t.isCheckpoint || !t.model) continue;
+    const name = t.modelName || t.model;
+    if (delegatorOf(t)) executorName.set(normalizeModelKey(t.model), name);
+    else if (t.delegatedBy == null) plannerName.set(normalizeModelKey(t.model), name);
+  }
+  const plannerSpend = new Map();
+  const executorSpend = new Map();
+  const addSpend = (bySpend, key, cost) => bySpend.set(key, (bySpend.get(key) || 0) + cost);
+  const namesBySpend = (bySpend, names) => [...bySpend].sort((a, b) => b[1] - a[1]).map(([key]) => names.get(key));
+  let lastPlannerKey = '';
+  let executorCost = 0;
+  let executorAtOrch = 0;
+  let executorTurns = 0;
+  for (const t of turns || []) {
+    if (!t || t.isCheckpoint || !t.model) continue;
+    const planner = delegatorOf(t);
+    if (!planner) continue;
+    const p = pricingOf(t.model);
+    const plannerPricing = pricingOf(planner.model);
+    if (!p || !plannerPricing) continue;
+    const cost = priceTurn(t, p);
+    executorTurns += 1;
+    executorCost += cost;
+    executorAtOrch += priceTurn(t, plannerPricing);
+    addSpend(executorSpend, normalizeModelKey(t.model), cost);
+    lastPlannerKey = normalizeModelKey(planner.model);
+    addSpend(plannerSpend, lastPlannerKey, 0);
+    if (!plannerName.has(lastPlannerKey)) plannerName.set(lastPlannerKey, planner.modelName || planner.model);
+  }
   let delegation = null;
-  const orchName =
-    [...byModel.keys()].find((k) => typeof k === 'string' && (k === ORCHESTRATOR_NAME || k.startsWith(`${ORCHESTRATOR_NAME} (`))) ||
-    (usedPlanExecute && plannerModelName && byModel.has(plannerModelName) && byModel.size > 1
-      ? plannerModelName
-      : '');
-  if (orchName) {
-    const orch = byModel.get(orchName);
-    let executorCost = 0;
-    let executorAtOrch = 0;
-    let executorTurns = 0;
-    for (const t of turns || []) {
-      if (!t || t.isCheckpoint || !t.model || (t.modelName || t.model) === orchName) continue;
-      const p = pricingOf(t.model);
+  if (executorTurns > 0) {
+    // The delegating models' own spend: every turn on them except the ones
+    // they ran as another planner's executor, which executorCost already holds.
+    let orchestratorCost = 0;
+    for (const t of turns) {
+      if (!t || t.isCheckpoint || !t.model || delegatorOf(t)) continue;
+      const key = normalizeModelKey(t.model);
+      const p = plannerSpend.has(key) && pricingOf(t.model);
       if (!p) continue;
-      executorTurns += 1;
-      executorCost += priceTurn(t, p);
-      executorAtOrch += priceTurn(t, orch.pricing);
+      const cost = priceTurn(t, p);
+      orchestratorCost += cost;
+      addSpend(plannerSpend, key, cost);
     }
-    if (executorTurns > 0) {
-      const executors = models.filter((m) => m.modelName !== orchName).map((m) => m.modelName);
-      delegation = {
-        orchestrator: orchName,
-        executors,
-        orchestratorCost: orch.cost,
-        executorCost,
-        executorTurns,
-        executorAtOrchestratorCost: executorAtOrch,
-        saved: executorAtOrch - executorCost,
-      };
-    }
+    delegation = {
+      orchestrator: plannerName.get(lastPlannerKey),
+      orchestrators: namesBySpend(plannerSpend, plannerName),
+      executors: namesBySpend(executorSpend, executorName),
+      orchestratorCost,
+      executorCost,
+      executorTurns,
+      executorAtOrchestratorCost: executorAtOrch,
+      saved: executorAtOrch - executorCost,
+    };
   }
 
   return {
@@ -2767,6 +2812,10 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
   let rawModel = '';
   let inExecutionPhase = false;
   let usedPlanExecute = false;
+  // Turn number of the planner turn whose exit_plan_mode started the current execution phase.
+  let delegatorTurn = 0;
+  // User input arrived mid-execution, and the executor has not yet handed back.
+  let executionInterrupted = false;
   let plannerModel = '';
   let executorModel = '';
   let pendingCheckpoint = null;
@@ -2798,8 +2847,16 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     if (step.type === 'USER_INPUT' || step.source === 'USER_EXPLICIT') {
+      // The planning model handles user messages. One that lands while the
+      // executor is working first makes the executor hand back with
+      // enter_plan_mode; that turn still belongs to the delegation.
+      if (inExecutionPhase) executionInterrupted = true;
       inExecutionPhase = false;
       continue;
+    }
+    if (executionInterrupted && step.type === 'SYSTEM_MESSAGE' && PLAN_REVIEW_DUE_RE.test(String(step.content || ''))) {
+      inExecutionPhase = true;
+      executionInterrupted = false;
     }
     if (step.type === 'CHECKPOINT') {
       const done =
@@ -2807,7 +2864,10 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
         (Number.isFinite(step.output_tokens) && step.output_tokens > 0) ||
         (typeof step.content === 'string' && step.content.length > 0);
       if (!done) continue;
-      inExecutionPhase = false;
+      // Compaction is not a mode change: when it lands mid-execution the
+      // executor resumes the same plan, so the phase and its delegator carry
+      // over. User input (after the executor hands back) or enter_plan_mode
+      // ends the phase.
       compactionCount += 1;
       lastByModelPhase.clear();
       lastCtxByModel.clear();
@@ -2862,6 +2922,12 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
 
     totalOutput += output;
     if (ctx > peakContext) peakContext = ctx;
+    // Only execution mode hands back, so after user input mid-execution a turn
+    // calling enter_plan_mode is the executor's, even without the harness notice.
+    if (executionInterrupted && Array.isArray(step.tool_calls) && step.tool_calls.some((tc) => tc?.name === 'enter_plan_mode')) {
+      inExecutionPhase = true;
+    }
+    executionInterrupted = false;
     if (typeof step.model === 'string' && step.model) {
       rawModel = step.model;
       if (inExecutionPhase) {
@@ -3378,6 +3444,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
       ...(missUnattributed ? { missUnattributed } : {}),
       gapMs: turnGapMs,
       missedCacheTokens,
+      ...(phase === 'exec' && delegatorTurn ? { delegatedBy: delegatorTurn } : {}),
       ...(topContributors ? { topContributors } : {}),
       ...(compaction ? { compaction } : {}),
       ...(cacheBreak ? { cacheBreak } : {}),
@@ -3387,6 +3454,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
       for (const tc of step.tool_calls) countTaskTool(taskMix, tc);
       for (const tc of step.tool_calls) {
         if (tc?.name === 'exit_plan_mode') {
+          if (phase === 'plan') delegatorTurn = turnNumber;
           inExecutionPhase = true;
           usedPlanExecute = true;
         } else if (tc?.name === 'enter_plan_mode') {
@@ -3546,7 +3614,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
   });
   Object.assign(busts, classified.busts);
 
-  const cost = computeCostSummary(turns, { plannerModelName, usedPlanExecute });
+  const cost = computeCostSummary(turns);
   const compactionLearning = buildCompactionLearning(turns, {
     model: cost.models[0]?.modelName || '',
     repeatDistances,
@@ -3995,7 +4063,6 @@ export function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {
           modelName: snap.modelName || '',
           turns: real,
           turnCount: real.length,
-          plannerModelName: snap.plannerModelName || '',
           inputTokens: real.reduce((a, t) => a + (t.contextTokens || 0), 0),
           cachedTokens: real.reduce((a, t) => a + (t.cacheReadTokens || 0), 0),
           outputTokens: snap.cache.totalOutput || 0,
@@ -4014,7 +4081,7 @@ export function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {
       items.push({ ...base, found: false, modelName: '', turns: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheRate: 0, peakContext: 0, cost: 0 });
       continue;
     }
-    const cost = computeCostSummary(sm.turns, { overrides: pricing, plannerModelName: sm.plannerModelName, usedPlanExecute: Boolean(sm.executorModelName) });
+    const cost = computeCostSummary(sm.turns, { overrides: pricing });
     items.push({
       ...base,
       found: true,
@@ -4151,7 +4218,7 @@ export function readContextSnapshot(
   }
 
   const cost = Object.keys(prices).length
-    ? computeCostSummary(snapshot.turns, { overrides: prices, plannerModelName: snapshot.plannerModelName, usedPlanExecute: Boolean(snapshot.executorModelName) })
+    ? computeCostSummary(snapshot.turns, { overrides: prices })
     : snapshot.cost;
   // The compaction plan is priced at the model that costs the most.
   const { subagentLinks, turnUsages, ...rest } = enrichSnapshotTtl(snapshot, path, key, dirs, {
@@ -4206,11 +4273,7 @@ export function readDirectTranscriptSnapshot(
   const snap = analyzeTranscriptSteps(steps, stat.size, stat.mtimeMs);
   const prices = loadPricingOverrides({ env, home });
   const cost = Object.keys(prices).length
-    ? computeCostSummary(snap.turns, {
-        overrides: prices,
-        plannerModelName: snap.plannerModelName,
-        usedPlanExecute: Boolean(snap.executorModelName),
-      })
+    ? computeCostSummary(snap.turns, { overrides: prices })
     : snap.cost;
   const inferredDir = appDataDirFromTranscriptPath(resolved);
   const subDirs = inferredDir ? [inferredDir, ...appDataDirs.filter((d) => d !== inferredDir)] : appDataDirs;

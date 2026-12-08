@@ -308,7 +308,8 @@ test('resolveModelPricing: list prices for Claude, estimates for internal models
 });
 
 test('computeCostSummary prices turns, cache savings, drops and the Orchestrator hand-off', () => {
-  const t = (model, modelName, newInputTokens, cacheReadTokens, outputTokens, extra = {}) => ({
+  const t = (turn, model, modelName, newInputTokens, cacheReadTokens, outputTokens, extra = {}) => ({
+    turn,
     model,
     modelName,
     newInputTokens,
@@ -317,12 +318,17 @@ test('computeCostSummary prices turns, cache savings, drops and the Orchestrator
     ...extra,
   });
   const turns = [
-    t('gemini-4-neon-high', 'Orchestrator', 1_000_000, 0, 100_000),
-    t('gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 2_000_000, 0),
-    t('gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0, { cacheEvent: 'ttl_expired', missedCacheTokens: 1_000_000 }),
-    { isCheckpoint: true, model: '', newInputTokens: 9e9 },
+    t(1, 'gemini-4-neon-high', 'Orchestrator', 1_000_000, 0, 100_000),
+    t(2, 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 2_000_000, 0, { delegatedBy: 1 }),
+    t(3, 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0, { delegatedBy: 1, cacheEvent: 'ttl_expired', missedCacheTokens: 1_000_000 }),
+    { turn: 4, isCheckpoint: true, model: '', newInputTokens: 9e9 },
   ];
-  const c = computeCostSummary(turns, { overrides: normalizePricingOverrides({ neon: { input: 4, cachedInput: 0.4, output: 20 }, hydrogen: { input: 1, cachedInput: 0.1, output: 10 } }) });
+  const overrides = normalizePricingOverrides({
+    neon: { input: 4, cachedInput: 0.4, output: 20 },
+    hydrogen: { input: 1, cachedInput: 0.1, output: 10 },
+    opus: { input: 5, cachedInput: 0.5, output: 25 },
+  });
+  const c = computeCostSummary(turns, { overrides });
   const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
   // Orchestrator 1M×4 + 0.1M×20 = 6; Hydrogen 2M×1 + 2M×0.1 = 2.2
   close(c.total, 8.2);
@@ -331,6 +337,8 @@ test('computeCostSummary prices turns, cache savings, drops and the Orchestrator
   close(c.lost, 0.9);
   assert.equal(c.estimated, false);
   assert.equal(c.delegation.orchestrator, 'Orchestrator');
+  assert.deepEqual(c.delegation.orchestrators, ['Orchestrator']);
+  close(c.delegation.orchestratorCost, 6);
   assert.deepEqual(c.delegation.executors, ['Gemini 4 Hydrogen']);
   assert.equal(c.delegation.executorTurns, 2);
   close(c.delegation.executorCost, 2.2);
@@ -339,16 +347,90 @@ test('computeCostSummary prices turns, cache savings, drops and the Orchestrator
   close(c.delegation.saved, 6.6);
 
   const single = computeCostSummary([turns[1]]);
-  assert.equal(single.delegation, null);
-
-  // A manual model switch is not delegation, even with a planner model named.
-  const switched = [
-    t('gemini-4-neon-high', 'Gemini 4 Neon', 1_000_000, 0, 0),
-    t('gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0),
-  ];
-  assert.equal(computeCostSummary(switched, { plannerModelName: 'Gemini 4 Neon' }).delegation, null);
-  assert.equal(computeCostSummary(switched, { plannerModelName: 'Gemini 4 Neon', usedPlanExecute: true }).delegation.orchestrator, 'Gemini 4 Neon');
+  assert.equal(single.delegation, null, 'no delegating planner turn in view');
   assert.equal(single.estimated, true);
+
+  // A manual model switch is not delegation: only turns tagged delegatedBy count.
+  const switched = [
+    t(1, 'gemini-4-neon-high', 'Gemini 4 Neon', 1_000_000, 0, 0),
+    t(2, 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0),
+  ];
+  assert.equal(computeCostSummary(switched).delegation, null);
+  // Execution on the planner's own model saves nothing and is not delegation.
+  const sameModel = [t(1, 'gemini-4-neon-high', 'Gemini 4 Neon', 1_000_000, 0, 0), t(2, 'gemini-4-neon-low', 'Gemini 4 Neon', 1_000_000, 0, 0, { delegatedBy: 1 })];
+  assert.equal(computeCostSummary(sameModel, { overrides }).delegation, null);
+
+  // After a planner switch, earlier planning turns are not execution, and each
+  // executor turn is compared with the planner that delegated it.
+  const afterSwitch = [
+    t(1, 'claude-opus-4-6', 'Claude Opus 4.6', 1_000_000, 0, 0),
+    t(2, 'gemini-4-neon-high', 'Orchestrator (Gemini 4 Neon)', 1_000_000, 0, 0),
+    t(3, 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0, { delegatedBy: 2 }),
+  ];
+  const s = computeCostSummary(afterSwitch, { overrides });
+  assert.equal(s.delegation.executorTurns, 1);
+  assert.deepEqual(s.delegation.executors, ['Gemini 4 Hydrogen']);
+  assert.deepEqual(s.delegation.orchestrators, ['Orchestrator (Gemini 4 Neon)']);
+  close(s.delegation.orchestratorCost, 4);
+  close(s.delegation.executorAtOrchestratorCost, 4);
+  close(s.delegation.saved, 3);
+
+  const twoPlanners = computeCostSummary(
+    [
+      t(1, 'claude-opus-4-6', 'Claude Opus 4.6', 1_000_000, 0, 0),
+      t(2, 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0, { delegatedBy: 1 }),
+      t(3, 'gemini-4-neon-high', 'Orchestrator (Gemini 4 Neon)', 1_000_000, 0, 0),
+      t(4, 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0, { delegatedBy: 3 }),
+    ],
+    { overrides },
+  );
+  assert.equal(twoPlanners.delegation.executorTurns, 2);
+  assert.equal(twoPlanners.delegation.orchestrator, 'Orchestrator (Gemini 4 Neon)', 'the latest delegating planner');
+  assert.deepEqual(twoPlanners.delegation.orchestrators, ['Claude Opus 4.6', 'Orchestrator (Gemini 4 Neon)']);
+  close(twoPlanners.delegation.orchestratorCost, 9);
+  // Hydrogen 1M at Opus (5) + 1M at Neon (4) = 9, versus 2 on Hydrogen.
+  close(twoPlanners.delegation.executorAtOrchestratorCost, 9);
+  close(twoPlanners.delegation.saved, 7);
+
+  // Hydrogen executes for Opus, then plans and delegates to Neon: the
+  // planners' own subtotal leaves out Hydrogen's executor turn.
+  const roleChange = computeCostSummary(
+    [
+      t(1, 'claude-opus-4-6', 'Claude Opus 4.6', 1_000_000, 0, 0),
+      t(2, 'gemini-4-hydrogen-high', 'Orchestrator (Gemini 4 Hydrogen)', 1_000_000, 0, 0, { delegatedBy: 1 }),
+      t(3, 'gemini-4-hydrogen-high', 'Orchestrator (Gemini 4 Hydrogen)', 1_000_000, 0, 0),
+      t(4, 'gemini-4-neon-high', 'Gemini 4 Neon', 1_000_000, 0, 0, { delegatedBy: 3 }),
+    ],
+    { overrides },
+  );
+  const rd = roleChange.delegation;
+  assert.equal(rd.executorTurns, 2);
+  assert.deepEqual(rd.orchestrators.sort(), ['Claude Opus 4.6', 'Orchestrator (Gemini 4 Hydrogen)']);
+  // Opus 1M×5 + Hydrogen's planning 1M×1 = 6; Hydrogen's executor turn (1) is not the planners' own.
+  close(rd.orchestratorCost, 6);
+  close(rd.executorCost, 5);
+  close(roleChange.total, rd.orchestratorCost + rd.executorCost);
+
+  // A case-and-effort variant of the planner's id is the planner itself, even
+  // though its display label differs; only the Hydrogen turn is delegation.
+  const variant = computeCostSummary(
+    [
+      t(1, 'gemini-4-neon-high', 'Orchestrator (Gemini 4 Neon)', 1_000_000, 0, 0),
+      t(2, 'GEMINI-4-NEON-LOW', 'GEMINI 4 NEON', 1_000_000, 0, 0, { delegatedBy: 1 }),
+      t(3, 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 1_000_000, 0, 0, { delegatedBy: 1 }),
+    ],
+    { overrides },
+  );
+  const vd = variant.delegation;
+  assert.equal(vd.executorTurns, 1);
+  assert.deepEqual(vd.executors, ['Gemini 4 Hydrogen']);
+  assert.deepEqual(vd.orchestrators, ['Orchestrator (Gemini 4 Neon)']);
+  close(vd.executorCost, 1);
+  close(vd.executorAtOrchestratorCost, 4);
+  close(vd.saved, 3);
+  // Both Neon turns (1M×4 each) are the planner's own spend.
+  close(vd.orchestratorCost, 8);
+  close(variant.total, vd.orchestratorCost + vd.executorCost);
 });
 
 test('loadPricingOverrides reads the pricing file named by AGY_CTX_PRICING_FILE', () => {

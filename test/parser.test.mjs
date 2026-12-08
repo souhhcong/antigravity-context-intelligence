@@ -1392,6 +1392,329 @@ test('hand-offs between models: attribution uses the model\'s own context, and a
   assert.equal(shrink.turns[2].compacted, true);
 });
 
+test('delegation after a planner switch counts only execution turns, priced at the planner that delegated them', () => {
+  const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const turn = (i, model, input, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 0, ...extra });
+  const delegate = { tool_calls: [{ name: 'exit_plan_mode' }] };
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+
+  // Opus plans, the user switches the planner to Neon, Neon delegates one turn to Hydrogen.
+  const res = parseTranscript(
+    [
+      user(0),
+      turn(1, 'claude-opus-4-6', 200_000),
+      user(2),
+      turn(3, 'gemini-4-neon-high', 10_000, delegate),
+      turn(4, 'gemini-4-hydrogen-high', 32_000),
+      user(5),
+      turn(6, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(
+    res.turns.map((t) => [t.modelName, t.delegatedBy]),
+    [
+      ['Claude Opus 4.6', undefined],
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+      ['Gemini 4 Hydrogen', 2],
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+    ],
+  );
+  const d = res.cost.delegation;
+  assert.equal(d.executorTurns, 1, 'the earlier Opus planning turn is not execution');
+  assert.deepEqual(d.executors, ['Gemini 4 Hydrogen']);
+  assert.equal(d.orchestrator, 'Orchestrator (Gemini 4 Neon)');
+  // 32K new input: $0.04 on Hydrogen ($1.25/MTok) vs $0.128 on Neon ($4/MTok).
+  close(d.executorCost, 0.04);
+  close(d.executorAtOrchestratorCost, 0.128);
+  close(d.saved, 0.088);
+
+  // Two planners each delegate: each executor turn is compared with its own planner.
+  const both = parseTranscript(
+    [
+      user(0),
+      turn(1, 'claude-opus-4-6', 10_000, delegate),
+      turn(2, 'gemini-4-hydrogen-high', 100_000),
+      user(3),
+      turn(4, 'gemini-4-neon-high', 10_000, delegate),
+      turn(5, 'gemini-4-hydrogen-high', 100_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(both.turns.map((t) => t.delegatedBy), [undefined, 1, undefined, 3]);
+  const d2 = both.cost.delegation;
+  assert.equal(d2.executorTurns, 2);
+  assert.deepEqual(d2.orchestrators.sort(), ['Claude Opus 4.6', 'Orchestrator (Gemini 4 Neon)']);
+  // 100K on Opus ($5) + 100K on Neon ($4) = $0.90, versus 200K on Hydrogen = $0.25.
+  close(d2.executorAtOrchestratorCost, 0.9);
+  close(d2.saved, 0.65);
+
+  // A model that executed for one planner and later delegates itself: its
+  // executor turn is in executorCost, not in the planners' own subtotal.
+  const roles = parseTranscript(
+    [
+      user(0),
+      turn(1, 'claude-opus-4-6', 10_000, delegate),
+      turn(2, 'gemini-4-hydrogen-high', 100_000),
+      user(3),
+      turn(4, 'gemini-4-hydrogen-high', 10_000, delegate),
+      turn(5, 'gemini-4-neon-high', 100_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(roles.turns.map((t) => t.delegatedBy), [undefined, 1, undefined, 3]);
+  const d3 = roles.cost.delegation;
+  assert.equal(d3.executorTurns, 2);
+  assert.deepEqual(d3.orchestrators.sort(), ['Claude Opus 4.6', 'Orchestrator (Gemini 4 Hydrogen)']);
+  // Planning: 10K on Opus ($0.05) + 10K on Hydrogen ($0.0125).
+  close(d3.orchestratorCost, 0.0625);
+  // Execution: 100K on Hydrogen ($0.125) + 100K on Neon ($0.40).
+  close(d3.executorCost, 0.525);
+  close(roles.cost.total, d3.orchestratorCost + d3.executorCost);
+});
+
+test('delegation treats a case-and-effort variant of the planner id as the planner, not an executor', () => {
+  const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const turn = (i, model, input, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 0, ...extra });
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+
+  const res = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      turn(2, 'GEMINI-4-NEON-LOW', 32_000),
+      turn(3, 'gemini-4-hydrogen-high', 32_000),
+    ].join('\n'),
+  );
+  // Both execution turns are tagged; the variant's label differs from the planner's.
+  assert.deepEqual(
+    res.turns.map((t) => [t.modelName, t.delegatedBy]),
+    [
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+      ['GEMINI 4 NEON', 1],
+      ['Gemini 4 Hydrogen', 1],
+    ],
+  );
+  const d = res.cost.delegation;
+  assert.equal(d.executorTurns, 1, 'only the Hydrogen turn ran on a different model');
+  assert.deepEqual(d.executors, ['Gemini 4 Hydrogen']);
+  // Executor: 32K on Hydrogen = $0.04, or $0.128 on Neon.
+  close(d.executorCost, 0.04);
+  close(d.executorAtOrchestratorCost, 0.128);
+  close(d.saved, 0.088);
+  // Planner's own: 10K + 32K on Neon = $0.168.
+  close(d.orchestratorCost, 0.168);
+  close(res.cost.total, d.orchestratorCost + d.executorCost);
+});
+
+test('delegation names one planner and one executor per model id across case and effort variants', () => {
+  const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const turn = (i, model, input, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 0, ...extra });
+  const delegate = { tool_calls: [{ name: 'exit_plan_mode' }] };
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+
+  // Neon delegates to Hydrogen in two phases, the second under another case
+  // and effort of both ids, then plans again under its first id.
+  const res = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, delegate),
+      turn(2, 'gemini-4-hydrogen-high', 32_000),
+      user(3),
+      turn(4, 'GEMINI-4-NEON-low', 10_000, delegate),
+      turn(5, 'Gemini-4-HYDROGEN-low', 32_000),
+      user(6),
+      turn(7, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  // Each variant gets its own display label.
+  assert.deepEqual(
+    res.turns.map((t) => [t.modelName, t.delegatedBy]),
+    [
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+      ['Gemini 4 Hydrogen', 1],
+      ['GEMINI 4 NEON', undefined],
+      ['Gemini 4 HYDROGEN', 3],
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+    ],
+  );
+  const d = res.cost.delegation;
+  assert.equal(d.executorTurns, 2);
+  // One planner and one executor, each named by its latest turn in that role, as the header names them.
+  assert.deepEqual(d.orchestrators, ['Orchestrator (Gemini 4 Neon)']);
+  assert.equal(d.orchestrator, res.plannerModelName);
+  assert.deepEqual(d.executors, ['Gemini 4 HYDROGEN']);
+  assert.equal(d.executors[0], res.executorModelName);
+  // 64K on Hydrogen = $0.08, or $0.256 on Neon; Neon's own 30K = $0.12.
+  close(d.executorCost, 0.08);
+  close(d.executorAtOrchestratorCost, 0.256);
+  close(d.saved, 0.176);
+  close(d.orchestratorCost, 0.12);
+  close(res.cost.total, d.orchestratorCost + d.executorCost);
+});
+
+test('delegation survives a compaction between exit_plan_mode and the executor turns', () => {
+  const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const turn = (i, model, input, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 0, ...extra });
+  const system = (i) => JSON.stringify({ step_index: i, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'plan approved' });
+  const checkpoint = (i) =>
+    JSON.stringify({ step_index: i, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', output_tokens: 3_000, content: 'summary' });
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+
+  // As in a real Antigravity session: Neon approves the plan, the context is
+  // compacted, then Hydrogen executes with no user input in between.
+  const res = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      system(2),
+      checkpoint(3),
+      turn(4, 'gemini-4-hydrogen-high', 32_000),
+      turn(5, 'gemini-4-hydrogen-high', 32_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(
+    res.turns.map((t) => [t.modelName, t.delegatedBy]),
+    [
+      ['Orchestrator (Gemini 4 Neon)', undefined],
+      ['Gemini 4 Hydrogen', 1],
+      ['Gemini 4 Hydrogen', 1],
+    ],
+  );
+  assert.equal(res.plannerModelName, 'Orchestrator (Gemini 4 Neon)');
+  assert.equal(res.executorModelName, 'Gemini 4 Hydrogen');
+  const d = res.cost.delegation;
+  assert.equal(d.executorTurns, 2);
+  // 64K new input: $0.08 on Hydrogen vs $0.256 on Neon.
+  close(d.executorCost, 0.08);
+  close(d.saved, 0.176);
+
+  // User input after the compaction hands control back to the planner.
+  const back = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      turn(2, 'gemini-4-hydrogen-high', 32_000),
+      checkpoint(3),
+      user(4),
+      turn(5, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(back.turns.map((t) => t.delegatedBy), [undefined, 1, undefined]);
+  assert.equal(back.cost.delegation.executorTurns, 1);
+
+  // So does enter_plan_mode before the compaction.
+  const replan = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      turn(2, 'gemini-4-hydrogen-high', 32_000, { tool_calls: [{ name: 'enter_plan_mode' }] }),
+      checkpoint(3),
+      turn(4, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(replan.turns.map((t) => t.delegatedBy), [undefined, 1, undefined]);
+  assert.equal(replan.cost.delegation.executorTurns, 1);
+});
+
+test('user input mid-execution: the executor\'s hand-back turn stays delegated, then the planner takes over', () => {
+  const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const turn = (i, model, input, tools = []) =>
+    JSON.stringify({
+      step_index: i,
+      type: 'PLANNER_RESPONSE',
+      model,
+      input_tokens: input,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+      tool_calls: tools.map((name) => ({ name })),
+    });
+  const system = (i, content) => JSON.stringify({ step_index: i, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: `<SYSTEM_MESSAGE>${content}</SYSTEM_MESSAGE>` });
+  const checkpoint = (i) =>
+    JSON.stringify({ step_index: i, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', output_tokens: 3_000, content: 'summary' });
+  const planOff = (i) => system(i, 'Plan mode is off: this turn runs on the execution model.');
+  const reviewDue = (i) =>
+    system(
+      i,
+      '[plan review due] The user sent the message above while you were working. Every user message is handled by the planning model, so call `enter_plan_mode` now, with a status report as its reason.',
+    );
+  const planOn = (i) => system(i, '[plan review] Plan mode is on: this turn runs on the planning model. the execution model handed back with the report below.');
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+
+  // As recorded in Antigravity: the user writes while Hydrogen works, the
+  // harness asks it to hand back, Hydrogen calls enter_plan_mode, Neon plans.
+  const res = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, ['exit_plan_mode']),
+      planOff(2),
+      turn(3, 'gemini-4-hydrogen-high', 32_000, ['run_command']),
+      user(4),
+      reviewDue(5),
+      turn(6, 'gemini-4-hydrogen-high', 32_000, ['enter_plan_mode']),
+      planOn(7),
+      turn(8, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(res.turns.map((t) => t.delegatedBy), [undefined, 1, 1, undefined]);
+  assert.notEqual(res.turns[2].cacheEvent, 'model_switch', 'the hand-back continues the executor\'s own cache series');
+  assert.equal(res.plannerModelName, 'Orchestrator (Gemini 4 Neon)');
+  assert.equal(res.executorModelName, 'Gemini 4 Hydrogen');
+  const d = res.cost.delegation;
+  assert.equal(d.executorTurns, 2);
+  // 64K on Hydrogen = $0.08, or $0.256 on Neon.
+  close(d.executorCost, 0.08);
+  close(d.saved, 0.176);
+
+  // The hand-back turn is the executor's even without the harness notice.
+  const noNotice = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, ['exit_plan_mode']),
+      turn(2, 'gemini-4-hydrogen-high', 32_000, ['run_command']),
+      user(3),
+      turn(4, 'gemini-4-hydrogen-high', 32_000, ['enter_plan_mode']),
+      turn(5, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(noNotice.turns.map((t) => t.delegatedBy), [undefined, 1, 1, undefined]);
+  assert.equal(noNotice.cost.delegation.executorTurns, 2);
+
+  // User input after the executor finished goes straight to the planner.
+  const direct = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, ['exit_plan_mode']),
+      turn(2, 'gemini-4-hydrogen-high', 32_000),
+      user(3),
+      turn(4, 'gemini-4-neon-high', 10_000, ['exit_plan_mode']),
+      planOff(5),
+      turn(6, 'gemini-4-hydrogen-high', 32_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(direct.turns.map((t) => t.delegatedBy), [undefined, 1, undefined, 3]);
+  assert.equal(direct.cost.delegation.executorTurns, 2);
+  assert.deepEqual(direct.cost.delegation.orchestrators, ['Orchestrator (Gemini 4 Neon)']);
+
+  // A hand-back request that a compaction and another message overtake:
+  // the planner takes the next turn.
+  const overtaken = parseTranscript(
+    [
+      user(0),
+      turn(1, 'gemini-4-neon-high', 10_000, ['exit_plan_mode']),
+      turn(2, 'gemini-4-hydrogen-high', 32_000, ['run_command']),
+      user(3),
+      reviewDue(4),
+      checkpoint(5),
+      user(6),
+      turn(7, 'gemini-4-neon-high', 10_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(overtaken.turns.map((t) => t.delegatedBy), [undefined, 1, undefined]);
+  assert.equal(overtaken.cost.delegation.executorTurns, 1);
+});
+
 test('a small same-model drop served from cache is not a compaction and keeps the growth window', () => {
   const user = JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' });
   const step = (i, input, cached) =>
