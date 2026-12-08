@@ -122,6 +122,20 @@ test('evaluateCacheState handles fixed, variable, reset, warming, and unknown st
   assert.equal(evaluateCacheState({ ...varBase, lastTurnMs: now - 600_000 }, 5, now).state, 'cold');
 });
 
+test('evaluateCacheState: a single uncached turn is Warming only until its TTL runs out', () => {
+  const now = 1_700_000_000_000;
+  const first = { cachedPrefix: 0, ttl: { regime: 'fixed', ttlMs: 300_000 } };
+  assert.equal(evaluateCacheState({ ...first, lastTurnMs: now - 60_000 }, 1, now).state, 'warming');
+  assert.equal(evaluateCacheState({ ...first, lastTurnMs: now - 270_000 }, 1, now).state, 'expiring');
+  const cold = evaluateCacheState({ ...first, lastTurnMs: now - 1_200_000 }, 1, now);
+  assert.equal(cold.state, 'cold');
+  assert.equal(cold.label, 'Cold (15m past TTL)');
+
+  const variable = { cachedPrefix: 0, ttl: { regime: 'variable', ttlMs: 300_000, sharpness: 4 } };
+  assert.equal(evaluateCacheState({ ...variable, lastTurnMs: now - 100_000 }, 1, now).state, 'warming');
+  assert.equal(evaluateCacheState({ ...variable, lastTurnMs: now - 1_200_000 }, 1, now).state, 'cold');
+});
+
 test('evaluateCompactionStatus covers below_band, in_band, good_window, compact_ready, and window_below_floor', () => {
   const now = 1_700_000_000_000;
   const basePlan = { target: 250_000, lo: 200_000, hi: 300_000, floor: 120_000, params: { source: 'learned', weighting: 'token', compactions: 2 } };

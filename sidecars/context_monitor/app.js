@@ -1029,12 +1029,13 @@
     if (compacted) {
       return { dotClass: 'ttl-dot cold', text: 'Reset' };
     }
-    if (allowWarming && (turnCount || 0) <= 1 && (cachedPrefix || 0) === 0) {
-      return { dotClass: 'ttl-dot warm', text: 'Warming' };
-    }
+    // A first turn that read nothing from cache has just written it: "Warming"
+    // while the TTL says it is still warm, then the usual expiring/cold states.
+    const firstWrite = allowWarming && (turnCount || 0) <= 1 && (cachedPrefix || 0) === 0;
+    const warming = { dotClass: 'ttl-dot warm', text: 'Warming' };
     const ts = Number(lastTurnMs || 0);
     if (!ts) {
-      return { dotClass: 'ttl-dot', text: '—' };
+      return firstWrite ? warming : { dotClass: 'ttl-dot', text: '—' };
     }
     const elapsedMs = Math.max(0, Date.now() - ts);
     const manualMs = state.ttlSetting !== 'auto' ? Number(state.ttlSetting) : 0;
@@ -1045,7 +1046,7 @@
       const prob = 1 / (1 + Math.pow(elapsedMs / ttlMs, k));
       const pct = Math.round(prob * 100);
       if (pct >= 70) {
-        return { dotClass: 'ttl-dot warm', text: `~${pct}% warm` };
+        return firstWrite ? warming : { dotClass: 'ttl-dot warm', text: `~${pct}% warm` };
       }
       if (pct >= 35) {
         return { dotClass: 'ttl-dot expiring', text: `~${pct}% warm` };
@@ -1061,6 +1062,7 @@
     const remMs = ttlMs - elapsedMs;
     if (remMs > 0) {
       const warnMs = Math.min(60_000, ttlMs * 0.2);
+      if (firstWrite && remMs > warnMs) return warming;
       const totalSec = Math.ceil(remMs / 1000);
       let text;
       if (totalSec >= 3600) {
