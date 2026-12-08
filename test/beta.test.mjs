@@ -3,7 +3,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
@@ -444,6 +457,21 @@ const secondsFromNow = (ahead) => (Math.floor(Date.now() / 1000) + ahead) * 1000
 const iso = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
 const setMtime = (file, ms) => utimesSync(file, ms / 1000, ms / 1000);
 
+const sleepUntil = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms - Date.now())));
+
+// Creating a symlink needs Developer Mode or admin rights on Windows.
+const NO_SYMLINKS = (() => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-link-probe-'));
+  try {
+    symlinkSync('missing', join(dir, 'probe'));
+    return false;
+  } catch {
+    return 'this user may not create symlinks';
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
 /** `cp -p`: new contents, old timestamps. Windows has no cp, so copy and restore the times there. */
 function copyKeepingTimes(src, dest) {
   if (process.platform !== 'win32') {
@@ -519,21 +547,64 @@ test('duplicate read guard allows reads that are not already live and unchanged'
   assert.deepEqual(reRead(readSnap(file, { issuedAt: iso(ctimeSecond) })), PASS_THROUGH, 'ctime at or after the read');
 });
 
+// Windows will not rename a link over a directory link, which this test repoints.
+const dirLinkSkip = NO_SYMLINKS || (process.platform === 'win32' && 'Windows cannot rename over a directory link');
+
+test('duplicate read guard checks each symlink on the path before following it', { skip: dirLinkSkip }, async (t) => {
+  const cfg = only('duplicateReadGuard');
+  const root = tempRoot(t);
+  // Two revisions side by side, `live` pointing at the first, and the read path
+  // reaching it through a relative chain: links/hop -> ../live -> v1.
+  for (const [dir, text] of [['v1', 'A'], ['v2', 'B'], ['links', '']]) {
+    mkdirSync(join(root, dir));
+    if (text) writeFileSync(join(root, dir, 'a.js'), text);
+  }
+  symlinkSync('v1', join(root, 'live'));
+  symlinkSync(join('..', 'live'), join(root, 'links', 'hop'));
+  symlinkSync('missing.js', join(root, 'gone.js'));
+  symlinkSync('loop2', join(root, 'loop1'));
+  symlinkSync('loop1', join(root, 'loop2'));
+  const file = join(root, 'links', 'hop', 'a.js');
+  // Read times here are exact milliseconds, so the test need not wait for the clock to pass a second.
+  const reRead = (issuedAt, path = file) =>
+    evaluatePreToolUse({ cfg, toolCall: view(path, { StartLine: 1, EndLine: 10 }), snapshot: readSnap(path, { issuedAt: new Date(issuedAt).toISOString() }), state: {}, nowMs: NOW }).output;
+
+  assert.equal(readFileSync(file, 'utf8'), 'A');
+  assert.equal(reRead(secondsFromNow(60)).decision, 'deny', 'nothing on the path changed after the read');
+  assert.deepEqual(reRead(secondsFromNow(60), join(root, 'gone.js')), PASS_THROUGH, 'a dangling link no longer resolves');
+  assert.deepEqual(reRead(secondsFromNow(60), join(root, 'loop1')), PASS_THROUGH, 'a link loop never resolves');
+
+  // Atomically repoint `live` at v2, whose file is older than the repoint:
+  // only the renamed link's ctime records the change.
+  await sleepUntil(Date.now() + 30);
+  symlinkSync('v2', join(root, 'live.next'));
+  renameSync(join(root, 'live.next'), join(root, 'live'));
+  assert.equal(readFileSync(file, 'utf8'), 'B');
+  const repointedAt = lstatSync(join(root, 'live')).ctimeMs;
+  const target = statSync(file);
+  assert.ok(Math.max(target.mtimeMs, target.ctimeMs) < Math.floor(repointedAt), 'v2/a.js predates the repoint');
+  assert.deepEqual(reRead(repointedAt), PASS_THROUGH, 'a link on the way changed at the read');
+  assert.equal(reRead(Math.floor(repointedAt) + 1).decision, 'deny', 'read after the repoint: nothing changed since');
+});
+
 /**
  * A transcript where turn 1 reads lines 1-50 of a file at `issuedAt` and turn 2,
  * ten seconds later, holds the result. The file's mtime is set `mtimeOffset` ms
- * from `issuedAt`; the default read time comes after the file's ctime.
+ * from `issuedAt`; the default read time comes after the file's ctime. With
+ * `viaLink`, every read goes through the symlink `src/current.js -> a.js`.
  */
-function guardScenario(t, { issuedAt = secondsFromNow(60), mtimeOffset = -3_600_000 } = {}) {
+function guardScenario(t, { issuedAt = secondsFromNow(60), mtimeOffset = -3_600_000, viaLink = false } = {}) {
   const root = tempRoot(t);
   const appData = join(root, 'appdata');
   const file = join(root, 'src', 'a.js');
   mkdirSync(join(root, 'src'), { recursive: true });
   writeFileSync(file, 'const a = 1;\n');
   setMtime(file, issuedAt + mtimeOffset);
+  const readPath = viaLink ? join(root, 'src', 'current.js') : file;
+  if (viaLink) symlinkSync('a.js', readPath);
   const path = writeTranscript(appData, CONV, [
     { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' },
-    planner(1, iso(issuedAt), 10_000, 0, [{ name: 'view_file', args: { AbsolutePath: file, StartLine: 1, EndLine: 50 } }]),
+    planner(1, iso(issuedAt), 10_000, 0, [{ name: 'view_file', args: { AbsolutePath: readPath, StartLine: 1, EndLine: 50 } }]),
     { step_index: 2, type: 'VIEW_FILE', created_at: iso(issuedAt + 1_000), content: 'x'.repeat(4000) },
     planner(3, iso(issuedAt + 10_000), 2_000, 10_000, []),
   ]);
@@ -542,11 +613,11 @@ function guardScenario(t, { issuedAt = secondsFromNow(60), mtimeOffset = -3_600_
     conversationId: CONV,
     transcriptPath: path,
     hookEventName: 'PreToolUse',
-    toolCall: { id: 't1', name: 'view_file', args: { AbsolutePath: file, StartLine: 5, EndLine: 20 } },
+    toolCall: { id: 't1', name: 'view_file', args: { AbsolutePath: readPath, StartLine: 5, EndLine: 20 } },
   };
   const run = (args = payload.toolCall.args) =>
     JSON.parse(execFileSync(process.execPath, [HOOK_SCRIPT, 'PreToolUse'], { input: JSON.stringify({ ...payload, toolCall: { ...payload.toolCall, args } }), env, encoding: 'utf8' }));
-  return { file, path, env, payload, run };
+  return { file, readPath, path, env, payload, run };
 }
 
 test('PreToolUse end to end: re-reading a live range is denied once, the retry passes', (t) => {
@@ -587,7 +658,7 @@ test('PreToolUse end to end: a replacement that keeps the old mtime (cp -p) read
   assert.equal(run().decision, 'deny', 'unchanged since the read: lines 5-20 are blocked');
 
   // After the read, copy revision B over it with the same old timestamps.
-  await new Promise((resolve) => setTimeout(resolve, Math.max(0, issuedAt + 50 - Date.now())));
+  await sleepUntil(issuedAt + 50);
   const revB = join(dirname(file), 'b.js');
   writeFileSync(revB, 'const a = 2;\n');
   utimesSync(revB, before.atime, before.mtime);
@@ -600,6 +671,38 @@ test('PreToolUse end to end: a replacement that keeps the old mtime (cp -p) read
   // A first read of another covered range (no retry allowance for it) goes through.
   assert.deepEqual(run({ AbsolutePath: file, StartLine: 6, EndLine: 21 }), PASS_THROUGH);
   assert.deepEqual(Object.keys(loadHookState(CONV, { env }).retries), [`${normalizeFilePath(file)}#5-20`], 'only the earlier block left an allowance');
+});
+
+test('PreToolUse end to end: a symlink repointed at an older file reads fresh', { skip: NO_SYMLINKS }, async (t) => {
+  // Revision A, revision B, the link to A and a spare link to B all exist
+  // before the read is issued, two whole seconds on.
+  const issuedAt = secondsFromNow(2);
+  const { file, readPath, env, run } = guardScenario(t, { issuedAt, viaLink: true });
+  const revB = join(dirname(file), 'b.js');
+  writeFileSync(revB, 'const a = 2;\n');
+  setMtime(revB, issuedAt - 3_600_000);
+  const spare = join(dirname(file), 'next.js');
+  symlinkSync('b.js', spare);
+  for (const p of [file, revB]) {
+    const st = statSync(p);
+    assert.ok(st.mtimeMs < issuedAt && st.ctimeMs < issuedAt, `${p} predates the read`);
+  }
+  assert.equal(readFileSync(readPath, 'utf8'), 'const a = 1;\n');
+  assert.equal(run().decision, 'deny', 'link and file unchanged since the read: lines 5-20 are blocked');
+
+  // After the read, repoint the link atomically (ln -s b.js next.js && mv next.js current.js).
+  await sleepUntil(issuedAt + 50);
+  renameSync(spare, readPath);
+  assert.equal(readFileSync(readPath, 'utf8'), 'const a = 2;\n');
+  const reached = statSync(readPath);
+  assert.ok(reached.mtimeMs < issuedAt && reached.ctimeMs < issuedAt, 'the file the path now reaches looks untouched since the read');
+  const link = lstatSync(readPath);
+  assert.ok(link.mtimeMs < issuedAt, 'the link itself was made before the read');
+  assert.ok(link.ctimeMs >= issuedAt, 'renaming it into place moved its ctime past the read');
+
+  // A first read of another covered range (no retry allowance for it) goes through.
+  assert.deepEqual(run({ AbsolutePath: readPath, StartLine: 6, EndLine: 21 }), PASS_THROUGH);
+  assert.deepEqual(Object.keys(loadHookState(CONV, { env }).retries), [`${normalizeFilePath(readPath)}#5-20`], 'only the earlier block left an allowance');
 });
 
 test('duplicate read guard keeps a retry allowance per file range', () => {

@@ -4,9 +4,9 @@
 // With none of an event's features on, the hook answers `{}` before reading
 // any transcript, so the plugin costs no injected tokens and next to no time.
 import { spawn } from 'node:child_process';
-import { appendFileSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, lstatSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse as parsePath, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   BETA_HOOK_FLAGS,
@@ -316,6 +316,16 @@ function rangeText(range) {
   return range.end != null ? ` lines ${range.start}-${range.end}` : ` from line ${range.start}`;
 }
 
+/** Symlinks followed on one path before the guard gives up on it (Linux's MAXSYMLINKS). */
+const MAX_SYMLINK_HOPS = 40;
+const PATH_SEP_RE = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+
+/** `[root, components]` of a path, with an empty root when it is relative. */
+function splitPath(p) {
+  const root = isAbsolute(p) ? parsePath(p).root : '';
+  return [root, p.slice(root.length).split(PATH_SEP_RE).filter((s) => s && s !== '.')];
+}
+
 /**
  * True when the file may have changed on disk since `sinceMs`, the time the
  * read was issued. The next turn's time is too late: a change between the
@@ -323,15 +333,42 @@ function rangeText(range) {
  */
 function changedOnDisk(path, sinceMs) {
   if (!Number.isFinite(sinceMs)) return true;
+  // Transcript timestamps are truncated to whole seconds, so the read ran at
+  // or after `sinceMs`: a change anywhere from that second on may be newer
+  // than the copy the agent holds. mtime can be carried over or set back
+  // (cp -p, tar, rsync -t, touch -d); ctime cannot, so a replacement that
+  // keeps an old mtime still counts. A metadata-only change (chmod) costs
+  // at most one extra read.
+  const changed = (st) => Math.max(st.mtimeMs, st.ctimeMs) >= sinceMs;
   try {
-    const st = statSync(path);
-    // Transcript timestamps are truncated to whole seconds, so the read ran at
-    // or after `sinceMs`: a change anywhere from that second on may be newer
-    // than the copy the agent holds. mtime can be carried over or set back
-    // (cp -p, tar, rsync -t, touch -d); ctime cannot, so a replacement that
-    // keeps an old mtime still counts. A metadata-only change (chmod) costs
-    // at most one extra read.
-    return Math.max(st.mtimeMs, st.ctimeMs) >= sinceMs;
+    // stat follows symlinks, so a link repointed at an older file shows only
+    // that file's old times. Walk the path one component at a time instead and
+    // check each link before following it: a link's target cannot change in
+    // place, and both ways to repoint one (creating it anew, or renaming
+    // another link over it) set the link's own ctime. A path that no longer
+    // resolves (dangling link, loop) counts as changed. Windows applies `..`
+    // to the path text before following links, POSIX to the directory reached.
+    let [at, rest] = splitPath(process.platform === 'win32' ? resolvePath(path) : path);
+    if (!at) at = process.cwd();
+    let hops = 0;
+    while (rest.length) {
+      const part = rest.shift();
+      if (part === '..') {
+        at = dirname(at);
+        continue;
+      }
+      const next = join(at, part);
+      const st = lstatSync(next);
+      if (!st.isSymbolicLink()) {
+        at = next;
+        continue;
+      }
+      if (changed(st) || ++hops > MAX_SYMLINK_HOPS) return true;
+      const [root, parts] = splitPath(readlinkSync(next));
+      if (root) at = root;
+      rest = [...parts, ...rest];
+    }
+    return changed(statSync(at));
   } catch {
     return true;
   }
