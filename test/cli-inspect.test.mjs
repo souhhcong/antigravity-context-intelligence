@@ -341,15 +341,19 @@ test('without --conversation the CLI reports the most recent non-subagent sessio
   // A subagent written after its parent must not take over the Auto pick.
   write(child, sampleTranscriptLines(), new Date('2026-12-03T11:00:00Z'));
 
+  // Point discovery at the fixture, as Antigravity does for its sidecar.
+  // Otherwise "latest" is whichever session on this machine is newest; under
+  // WSL that includes the Windows profile, whatever HOME says.
   const home = join(root, 'home');
+  const dataDir = join(appDataDir, 'sidecar_data', 'context_monitor');
   clearParserCaches();
-  const res = resolveSnapshot({ appDataDirs: [appDataDir] }, { env: {}, home });
+  const res = resolveSnapshot({}, { env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir }, home });
   assert.equal(res.source, 'latest');
   assert.equal(res.conversationId, latest);
   assert.equal(res.snapshot.hasData, true);
   assert.equal(res.appDataDir, appDataDir);
 
-  const env = { ...process.env, HOME: home, USERPROFILE: home, ANTIGRAVITY_EXECUTABLE_DATA_DIR: '' };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir };
   const json = JSON.parse(
     execFileSync(process.execPath, [INSPECT_SCRIPT, '--app-data-dir', appDataDir, '--json'], { encoding: 'utf8', env }),
   );
