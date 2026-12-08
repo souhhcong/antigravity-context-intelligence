@@ -240,11 +240,15 @@ function quotaGroupForTag(raw) {
   return '';
 }
 
+// A quota map's key (e.g. 'gpt-5h'), kept beside any embedded id so an opaque
+// id (e.g. 'bucket-17') cannot hide the group or window the key names.
+const MAP_KEY = Symbol('quotaMapKey');
+
 // Checks each identifying field in precedence order, so an opaque id or map
 // key (e.g. 'bucket-17') does not hide a recognizable name or label.
 function inferBucketGroup(bucket) {
   if (!bucket || typeof bucket !== 'object') return '';
-  for (const field of ['group', 'model', 'id', 'name', 'label']) {
+  for (const field of ['group', 'model', 'id', MAP_KEY, 'name', 'label']) {
     const group = quotaGroupForTag(bucket[field]);
     if (group) return group;
   }
@@ -254,16 +258,16 @@ function inferBucketGroup(bucket) {
 function quotaWindowForTag(raw) {
   const tag = typeof raw === 'string' ? raw.toLowerCase() : '';
   if (!tag) return '';
-  if (/week|(?:^|[^a-z0-9])(?:7d|wk)(?:[^a-z0-9]|$)/.test(tag)) return 'weekly';
+  if (/week|(?:^|[^a-z0-9])(?:7\s*[-_]?\s*d(?:ays?)?|wk(?:ly)?)(?:[^a-z0-9]|$)/.test(tag)) return 'weekly';
   if (/hour|five|(?:^|[^a-z0-9])5\s*h(?:rs?)?(?:[^a-z0-9]|$)/.test(tag)) return 'fiveHour';
   return '';
 }
 
-// An explicit window wins; otherwise the first id, label or name that names a
-// window decides, so an opaque id does not hide a weekly label. Unrecognized
-// buckets count as five-hour.
+// An explicit window wins; otherwise the first id, map key, label or name that
+// names a window decides, so an opaque id does not hide a weekly label.
+// Unrecognized buckets count as five-hour.
 function inferBucketWindow(bucket) {
-  for (const field of ['window', 'id', 'label', 'name']) {
+  for (const field of ['window', 'id', MAP_KEY, 'label', 'name']) {
     const win = quotaWindowForTag(bucket[field]);
     if (win) return win;
   }
@@ -303,7 +307,7 @@ export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.
   } else {
     for (const [k, v] of Object.entries(rawQuota)) {
       if (v && typeof v === 'object' && !Array.isArray(v)) {
-        buckets.push({ id: k, ...v });
+        buckets.push({ ...v, [MAP_KEY]: k });
       }
     }
   }
