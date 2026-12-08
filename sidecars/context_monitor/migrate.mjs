@@ -22,7 +22,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findAgyBinary } from './parser.mjs';
 import { PLUGIN_NAME, installPath } from './updates.mjs';
@@ -216,10 +216,22 @@ function homeMatchers(home) {
   } catch {
     // Use the resolved path when home cannot be realpathed.
   }
+  const oldDir = legacyPath({ home });
+  const oldResolved = resolve(oldDir);
+  let oldReal = oldResolved;
+  try {
+    oldReal = realpathSync(oldResolved);
+  } catch {
+    // Old dir may not exist or cannot be realpathed.
+  }
   const win = process.platform === 'win32';
   return {
+    home,
+    oldDir,
     exact: new Set([normFsPath(homeResolved, win), normFsPath(homeReal, win)]),
     lower: new Set([normFsPath(homeResolved, true), normFsPath(homeReal, true)]),
+    oldExact: new Set([normFsPath(oldResolved, win), normFsPath(oldReal, win)]),
+    oldLower: new Set([normFsPath(oldResolved, true), normFsPath(oldReal, true)]),
   };
 }
 
@@ -384,10 +396,48 @@ function splitShellWords(str) {
   return words;
 }
 
+function resolveStaticWordPath(word, home) {
+  const cleaned = String(word || '').replace(/^[^\\/]+=/, '');
+  if (!cleaned) return '';
+  if (/^file:\/\//i.test(cleaned)) {
+    try {
+      return fileURLToPath(cleaned);
+    } catch {
+      return decodeURIComponent(cleaned.replace(/^file:\/\//i, ''));
+    }
+  }
+  const homePrefix = /^(?:~|\$(?:HOME|\{HOME\}|env:USERPROFILE)|%USERPROFILE%)(?=$|[\\/])/i.exec(cleaned);
+  if (homePrefix) {
+    const rest = cleaned.slice(homePrefix[0].length).replace(/^[\\/]+/, '');
+    const parts = rest ? rest.split(/[\\/]+/).filter(Boolean) : [];
+    return parts.length ? resolve(home, ...parts) : resolve(home);
+  }
+  if (/^\/|^\\\\|^[a-z]:(?:[\\/]|$)/i.test(cleaned)) {
+    if (/^[a-z]:|^\\\\/i.test(cleaned) && process.platform !== 'win32') {
+      return posix.normalize(cleaned.replace(/\\/g, '/'));
+    }
+    return resolve(cleaned);
+  }
+  return '';
+}
+
+function wordPointsIntoLegacy(word, homeInfo) {
+  const resolved = resolveStaticWordPath(word, homeInfo.home);
+  if (!resolved) return false;
+  const ci = process.platform === 'win32' || /^[a-z]:|^\\\\/i.test(resolved);
+  const norm = normFsPath(resolved, ci);
+  const oldSet = ci ? homeInfo.oldLower : homeInfo.oldExact;
+  for (const oldNorm of oldSet) {
+    if (norm === oldNorm || norm.startsWith(`${oldNorm}/`)) return true;
+  }
+  return isInsideDir(resolved, homeInfo.oldDir);
+}
+
 function countDequotedActiveMatches(str, homeInfo, depth = 0) {
   let total = 0;
   for (const { text, quoted } of splitShellWords(String(str))) {
     let count = activeMatches(text, homeInfo).length;
+    if (count === 0 && wordPointsIntoLegacy(text, homeInfo)) count = 1;
     if (depth === 0 && quoted && /[\s"'`;|&<>()]/.test(text)) {
       count = Math.max(count, countDequotedActiveMatches(text, homeInfo, 1));
     }
@@ -453,14 +503,16 @@ function extractLegacySubpath(str, matchEnd, ctx, matchedPrefix) {
   return { ok: true, subpath: raw };
 }
 
-function targetExists(targetRoot, subpath) {
+function targetExists(targetRoot, subpath, oldDir) {
   if (!subpath || /[\\/]$/.test(subpath)) return false;
   const base = resolve(targetRoot);
   const candidate = resolve(base, ...subpath.split(/[\\/]+/));
   const rel = relative(base, candidate);
   if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
   try {
-    return statSync(candidate).isFile();
+    if (!statSync(candidate).isFile()) return false;
+    if (oldDir && isInsideDir(candidate, oldDir)) return false;
+    return true;
   } catch {
     return false;
   }
@@ -484,7 +536,7 @@ function rewriteVerifiedString(str, targetRoot, homeInfo, unresolved) {
   const hits = activeMatches(str, homeInfo);
   const shellHits = countDequotedActiveMatches(str, homeInfo);
   if (shellHits > hits.length) {
-    unresolved.add('<quoted path>');
+    unresolved.add('<non-canonical path>');
     return { value: str, changed: false };
   }
   if (!hits.length) return { value: str, changed: false };
@@ -493,7 +545,7 @@ function rewriteVerifiedString(str, targetRoot, homeInfo, unresolved) {
     const parsed = extractLegacySubpath(str, m.index + m[0].length, ctx, m[1]);
     if (!parsed.ok) {
       missing.push('<dynamic path>');
-    } else if (!targetExists(targetRoot, parsed.subpath)) {
+    } else if (!targetExists(targetRoot, parsed.subpath, homeInfo.oldDir)) {
       if (!parsed.subpath) {
         missing.push('<plugin directory>');
       } else if (/[\\/]$/.test(parsed.subpath) || isTargetDirectory(targetRoot, parsed.subpath)) {
