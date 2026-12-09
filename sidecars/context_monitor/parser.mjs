@@ -4166,7 +4166,9 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
         }
       }
     } else {
-      const sameModel = !prevModel || modelIdentity === prevModel;
+      // A turn after this phase's unknown model may be that model named, as
+      // main read a missing one; only a hand-off makes it another model.
+      const sameModel = !prevModel || modelIdentity === prevModel || prevModel === unknownModel;
       // Without a checkpoint only a large shrink of the model's own context
       // means compaction. A small drop is the same conversation (a cold cache
       // on it is an ordinary cache miss, attributed below), and a drop on a

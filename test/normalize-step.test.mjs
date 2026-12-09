@@ -278,3 +278,18 @@ test('an unknown first planner is not the executor it hands off to', () => {
   );
   assert.deepEqual(res.turns.map((t) => [Boolean(t.compacted), t.cacheEvent]), [[false, null], [false, 'model_switch']]);
 });
+
+test('a turn naming the model its phase ran unnamed still detects a compaction', () => {
+  const turn = (i, model, input) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 10 });
+  // No hand-off between them: as on main, the 120K → 60K shrink is compared
+  // with the previous context and is a compaction.
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 120_000, cache_read_tokens: 0, output_tokens: 10 }),
+      turn(2, 'gemini-4-neon-high', 60_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(res.turns.map((t) => [Boolean(t.compacted), t.cacheEvent]), [[false, null], [true, 'compacted']]);
+});
