@@ -1,0 +1,232 @@
+// The Antigravity app saves each session's Context tab under the plugin's
+// sidecar id. Tabs saved before the rename name the old id, so going back to
+// those sessions showed "UI view does not exist" (issue #62). These tests cover
+// repointing them, and only ever while the app is closed.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { LEGACY_PLUGIN_NAME } from '../sidecars/context_monitor/migrate.mjs';
+import {
+  LEGACY_SIDECAR_ID,
+  SIDECAR_ID,
+  appDataDir,
+  isAppRunning,
+  ownsCurrentId,
+  repairPaneTabs,
+  repairStoredTabs,
+  startPaneTabRepair,
+  waitThenRepair,
+} from '../sidecars/context_monitor/pane-tabs.mjs';
+import { PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
+import { repoDir } from './helpers/zip.mjs';
+
+const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
+const PLATFORM = 'linux';
+const HOST = 'test-host';
+
+const sidecarTab = (sidecarId, port = 56795) => ({
+  id: `sidecar__${sidecarId}__/`,
+  content: {
+    type: 'sidecarView',
+    sidecarView: { sidecarId, path: '/', url: `plugin://${sidecarId.replace('/', '--')}-${port}/?token=t`, title: 'Context' },
+  },
+});
+const fileTab = { id: 'file__file:///a.md', content: { type: 'fileView', fileView: { fileUri: 'file:///a.md' } } };
+
+/** app_storage.json as the app writes it: string values, the pane state JSON-encoded inside. */
+function storage() {
+  const panes = {
+    version: 1,
+    conversationPanes: {
+      old: { tabs: [sidecarTab(LEGACY_SIDECAR_ID)], activeTabId: `sidecar__${LEGACY_SIDECAR_ID}__/` },
+      mixed: { tabs: [fileTab, sidecarTab(LEGACY_SIDECAR_ID)], activeTabId: fileTab.id },
+      both: { tabs: [sidecarTab(LEGACY_SIDECAR_ID), fileTab, sidecarTab(SIDECAR_ID)], activeTabId: `sidecar__${LEGACY_SIDECAR_ID}__/` },
+      current: { tabs: [sidecarTab(SIDECAR_ID)], activeTabId: `sidecar__${SIDECAR_ID}__/` },
+    },
+  };
+  return {
+    hubSurfaceBackgroundColor: '#070708',
+    'aux-pane-v2-session': JSON.stringify(panes),
+    // Mentions the id as text only (a browsed URL), with no tabs to repair.
+    'jetski.browser.history.persist:x': JSON.stringify([{ url: `https://example.test/${LEGACY_SIDECAR_ID}` }]),
+  };
+}
+
+const panesOf = (items) => JSON.parse(items['aux-pane-v2-session']).conversationPanes;
+
+test('repairStoredTabs points old-id Context tabs at the current id', () => {
+  const items = storage();
+  const snapshot = JSON.stringify(items);
+  const { items: fixed, changed } = repairStoredTabs(items);
+  assert.equal(changed, 3);
+  assert.equal(JSON.stringify(items), snapshot, 'the input is left as it was');
+
+  const panes = panesOf(fixed);
+  assert.deepEqual(panes.old.tabs.map((t) => t.id), [`sidecar__${SIDECAR_ID}__/`]);
+  assert.equal(panes.old.tabs[0].content.sidecarView.sidecarId, SIDECAR_ID);
+  assert.equal(panes.old.activeTabId, `sidecar__${SIDECAR_ID}__/`, 'the active tab follows its new id');
+  assert.deepEqual(panes.mixed.tabs.map((t) => t.id), [fileTab.id, `sidecar__${SIDECAR_ID}__/`]);
+  assert.equal(panes.mixed.activeTabId, fileTab.id, 'another active tab stays active');
+  // Reopening Plugins → Context had added the current tab beside the stale one: keep one.
+  assert.deepEqual(panes.both.tabs.map((t) => t.id), [fileTab.id, `sidecar__${SIDECAR_ID}__/`]);
+  assert.equal(panes.both.activeTabId, `sidecar__${SIDECAR_ID}__/`);
+  assert.deepEqual(panes.current, panesOf(items).current);
+
+  assert.equal(fixed.hubSurfaceBackgroundColor, items.hubSurfaceBackgroundColor);
+  assert.equal(fixed['jetski.browser.history.persist:x'], items['jetski.browser.history.persist:x']);
+  assert.doesNotMatch(fixed['aux-pane-v2-session'], new RegExp(LEGACY_SIDECAR_ID));
+  assert.equal(repairStoredTabs(fixed).changed, 0, 'a second pass finds nothing');
+});
+
+test('the old id is the pre-rename plugin id with this sidecar folder', () => {
+  assert.equal(LEGACY_SIDECAR_ID, `${LEGACY_PLUGIN_NAME}/context_monitor`);
+  assert.equal(SIDECAR_ID, `${PLUGIN_NAME}/context_monitor`);
+  assert.ok(existsSync(join(repoDir, 'sidecars', 'context_monitor', 'sidecar.json')));
+});
+
+test('appDataDir is the Electron user-data folder of the Antigravity app', () => {
+  const home = '/h';
+  assert.equal(appDataDir({ home, platform: 'darwin', env: {} }), join(home, 'Library', 'Application Support', 'Antigravity'));
+  assert.equal(appDataDir({ home, platform: 'linux', env: {} }), join(home, '.config', 'Antigravity'));
+  assert.equal(appDataDir({ home, platform: 'linux', env: { XDG_CONFIG_HOME: '/x' } }), join('/x', 'Antigravity'));
+  assert.equal(appDataDir({ home, platform: 'win32', env: { APPDATA: '/r' } }), join('/r', 'Antigravity'));
+});
+
+/** A throwaway HOME with app_storage.json and this copy installed under the current id. */
+function setup(t, { items = storage(), installAs = PLUGIN_NAME, platform = PLATFORM } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'agy-pane-tabs-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = {};
+  const dir = appDataDir({ home, platform, env });
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'app_storage.json');
+  writeFileSync(file, JSON.stringify(items, null, 2));
+  const root = join(home, 'checkout');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'plugin.json'), JSON.stringify({ name: PLUGIN_NAME }));
+  const plugins = join(home, '.gemini', 'config', 'plugins');
+  mkdirSync(plugins, { recursive: true });
+  // Like a developer's link: the folder keeps the old name, plugin.json has the new one.
+  if (installAs) symlinkSync(root, join(plugins, installAs), DIR_LINK);
+  return { home, env, dir, file, root, plugins };
+}
+
+/** Points Electron's SingletonLock at `<host>-<pid>`, as the running app does. */
+function lockApp(dir, pid, host = HOST) {
+  symlinkSync(`${host}-${pid}`, join(dir, 'SingletonLock'));
+}
+const unlockApp = (dir) => rmSync(join(dir, 'SingletonLock'), { force: true });
+
+const noSymlinks = process.platform === 'win32' && { skip: 'file symlinks need extra rights on Windows' };
+
+test('isAppRunning reads the SingletonLock, and counts anything unclear as running', noSymlinks, (t) => {
+  const { dir } = setup(t);
+  const alive = new Set([42]);
+  const isAlive = (pid) => alive.has(pid);
+  const running = () => isAppRunning({ dir, platform: PLATFORM, isAlive, host: HOST });
+  assert.equal(running(), false, 'no lock: closed');
+  lockApp(dir, 42);
+  assert.equal(running(), true);
+  alive.delete(42);
+  assert.equal(running(), false, 'a lock left by a crashed app');
+  unlockApp(dir);
+  lockApp(dir, 42, 'another-machine');
+  assert.equal(running(), true, 'an app on another machine sharing this home');
+  unlockApp(dir);
+  writeFileSync(join(dir, 'lockfile'), '');
+  assert.equal(isAppRunning({ dir, platform: 'win32', isAlive, host: HOST }), true, 'Windows: the lockfile');
+  rmSync(join(dir, 'lockfile'));
+  assert.equal(isAppRunning({ dir, platform: 'win32', isAlive, host: HOST }), false);
+});
+
+test('repairPaneTabs rewrites the file only while the app is closed', noSymlinks, (t) => {
+  const { home, env, dir, file } = setup(t);
+  const opts = { home, env, platform: PLATFORM, host: HOST, isAlive: () => true };
+  const before = readFileSync(file, 'utf8');
+  lockApp(dir, 42);
+  assert.deepEqual(repairPaneTabs(opts), { status: 'app-running' });
+  assert.equal(readFileSync(file, 'utf8'), before);
+
+  unlockApp(dir);
+  assert.deepEqual(repairPaneTabs(opts), { status: 'repaired', changed: 3 });
+  const after = readFileSync(file, 'utf8');
+  assert.deepEqual(JSON.parse(after), repairStoredTabs(storage()).items);
+  assert.match(after, /^\{\n {2}"/, 'kept in the app\'s own 2-space format');
+  assert.deepEqual(repairPaneTabs(opts), { status: 'none' });
+  lockApp(dir, 42);
+  assert.deepEqual(repairPaneTabs(opts), { status: 'none' }, 'the id left as plain text elsewhere is nothing to wait for');
+});
+
+test('ownsCurrentId: only the copy agy runs under the current id, and only once no plugin keeps the old id', noSymlinks, (t) => {
+  const s = setup(t, { installAs: LEGACY_PLUGIN_NAME });
+  assert.equal(ownsCurrentId(s), true, 'a symlinked checkout under the old folder name');
+  assert.equal(ownsCurrentId({ ...s, root: repoDir }), false, 'another copy');
+  const old = join(s.home, 'old-copy');
+  mkdirSync(old);
+  writeFileSync(join(old, 'plugin.json'), JSON.stringify({ name: LEGACY_PLUGIN_NAME }));
+  symlinkSync(old, join(s.plugins, 'context-monitor-old'), DIR_LINK);
+  assert.equal(ownsCurrentId(s), false, 'the old id is still installed, so its tabs still work');
+  assert.equal(ownsCurrentId(setup(t, { installAs: null })), false, 'not installed');
+});
+
+test('startPaneTabRepair repairs at once when the app is closed, else starts one waiter', noSymlinks, (t) => {
+  const s = setup(t);
+  const spawned = [];
+  const alive = new Set([42]);
+  const spawnImpl = (cmd, args, opts) => {
+    spawned.push({ cmd, args, opts });
+    alive.add(4242);
+    return { pid: 4242, on() {}, unref() {} };
+  };
+  const opts = { root: s.root, home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: (pid) => alive.has(pid), spawnImpl };
+
+  assert.equal(startPaneTabRepair({ ...opts, env: { AGY_CTX_NO_MIGRATE: '1' } }), 'skipped');
+  assert.equal(startPaneTabRepair({ ...opts, root: repoDir }), 'skipped');
+
+  lockApp(s.dir, 42);
+  assert.equal(startPaneTabRepair(opts), 'waiting');
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].cmd, process.execPath);
+  assert.match(spawned[0].args[0], /pane-tabs\.mjs$/);
+  assert.equal(spawned[0].args[1], '--wait');
+  assert.equal(spawned[0].opts.detached, true);
+  assert.equal(startPaneTabRepair(opts), 'waiting', 'a live waiter is reused');
+  assert.equal(spawned.length, 1);
+
+  alive.delete(4242);
+  alive.delete(42);
+  assert.equal(startPaneTabRepair(opts), 'repaired', 'the app quit: repaired in place');
+  assert.equal(spawned.length, 1);
+  assert.equal(startPaneTabRepair(opts), 'none');
+});
+
+test('waitThenRepair polls until the app quits, then repairs', noSymlinks, async (t) => {
+  const s = setup(t);
+  lockApp(s.dir, 42);
+  let polls = 0;
+  const sleep = async () => {
+    if (++polls === 3) unlockApp(s.dir);
+  };
+  const result = await waitThenRepair({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => true, sleep });
+  assert.deepEqual(result, { status: 'repaired', changed: 3 });
+  assert.equal(polls, 3);
+});
+
+test('the detached --wait process repairs the real file once the app process exits', { ...noSymlinks, timeout: 20_000 }, async (t) => {
+  const s = setup(t, { platform: process.platform });
+  const app = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  t.after(() => app.kill());
+  lockApp(s.dir, app.pid, hostname());
+  const env = { ...process.env, HOME: s.home, XDG_CONFIG_HOME: join(s.home, '.config') };
+  const waiter = spawn(process.execPath, [join(repoDir, 'sidecars', 'context_monitor', 'pane-tabs.mjs'), '--wait'], { env, stdio: 'ignore' });
+  t.after(() => waiter.kill());
+  await new Promise((r) => setTimeout(r, 500));
+  assert.match(readFileSync(s.file, 'utf8'), new RegExp(LEGACY_SIDECAR_ID), 'untouched while the app runs');
+  app.kill();
+  const code = await new Promise((r) => waiter.on('exit', r));
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(readFileSync(s.file, 'utf8')), repairStoredTabs(storage()).items);
+});

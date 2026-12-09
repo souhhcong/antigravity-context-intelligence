@@ -5,6 +5,7 @@ import { SidecarApp, Response } from 'sidecar_sdk';
 import * as initialParserMod from './parser.mjs';
 import { checkForUpdate, runUpdate } from './updates.mjs';
 import { startMigration } from './migrate.mjs';
+import { startPaneTabRepair } from './pane-tabs.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PARSER_PATH = join(__dirname, 'parser.mjs');
@@ -97,3 +98,5 @@ app.run();
 
 // Moves a copy installed under the old id, in the background (no-op once done).
 startMigration();
+// Repoints the app's saved Context tabs from the old id once the app is closed.
+startPaneTabRepair();

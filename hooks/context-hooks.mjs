@@ -30,6 +30,7 @@ import { atomicWriteJson, fmtPct, fmtTok, isDirectEntrypoint } from '../cli/shar
 import { evaluateCompactionStatus } from '../skills/context-intelligence/scripts/inspect.mjs';
 import { launchTui } from '../cli/launch-tui.mjs';
 import { startMigration } from '../sidecars/context_monitor/migrate.mjs';
+import { startPaneTabRepair } from '../sidecars/context_monitor/pane-tabs.mjs';
 
 /** Every injected message starts with this, so the parser can name it as our own. */
 export const NUDGE_PREFIX = '[Context Intelligence]';
@@ -607,6 +608,8 @@ export async function main(argv = process.argv.slice(2), { env = process.env } =
   }
   // Moves a copy installed under the old id, in the background (no-op once done).
   startMigration({ env });
+  // Repoints the app's saved Context tabs from the old id (only while the app is closed).
+  startPaneTabRepair({ env });
   let out;
   try {
     const raw = readStdin();
