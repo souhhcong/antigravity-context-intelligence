@@ -2314,7 +2314,8 @@ test('a sidecar with the current session only in its config loads it on boot and
 function pagedSessions(all, current = all[0].id) {
   return (req) => {
     const sorted = [...all].sort((a, b) => b.mtimeMs - a.mtimeMs || (a.id < b.id ? -1 : 1));
-    const page = pageSessionChoices(sorted, { limit: req.query.limit, query: req.query.q, cursor: req.query.cursor, since: req.query.since });
+    const { limit, q: query, cursor, since, movedAfter } = req.query;
+    const page = pageSessionChoices(sorted, { limit, query, cursor, since, movedAfter });
     return { current, ...page, asOf: Date.now() - 2000 };
   };
 }
@@ -2323,7 +2324,8 @@ function pagedSessions(all, current = all[0].id) {
 const cursorOf = (s) => `${s.mtimeMs}:${s.id}`;
 
 function manySessions(n, title = (i) => `Task ${i}`) {
-  const now = Date.now();
+  // Ten minutes back, so none counts as just written.
+  const now = Date.now() - 600_000;
   return Array.from({ length: n }, (_, i) => ({
     id: `${String(i).padStart(8, '0')}-1111-2222-3333-444444444444`,
     title: title(i),
@@ -2363,11 +2365,12 @@ test('the session picker pages through every session, moving focus to each new p
   assert.deepEqual(ids(), all.map((s) => s.id), 'all 501, in order, once each');
   assert.equal(more(), null, 'no Show more after the last page');
 
-  // A routine refresh keeps focus where it is and reloads what fits in one reply.
+  // A routine refresh keeps focus where it is and only asks for what was
+  // written since, keeping where paging stands.
   key(app.doc.activeElement, 'ArrowUp');
   const focused = app.doc.activeElement.dataset.session;
   await app.hooks.requestSessions();
-  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '200' });
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '0', cursor: cursorOf(all[500]), since });
   assert.equal(ids().length, 501, 'pages past the refresh stay listed');
   assert.equal(app.doc.activeElement.dataset.session, focused);
   assert.equal(more(), null);
@@ -2492,6 +2495,128 @@ test('a session that becomes active mid-browse is not lost from the pages', asyn
   assert.equal(new Set(ids()).size, 501);
 });
 
+test('a refresh after more than 200 rows keeps every loaded row and where paging stands (VS Code Auto switch)', async () => {
+  const all = manySessions(501);
+  const page = pagedSessions(all);
+  const app = await bootApp({
+    host: 'vscode',
+    sessions: (req) => ({ ...page(req), pinned: '' }),
+    respond: () => snap({ conversationId: all[0].id }),
+  });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  app.$('session-btn').click();
+  await flush();
+  for (let i = 0; i < 10; i++) {
+    more().click();
+    await flush();
+  }
+  assert.equal(ids().length, 220);
+
+  // Session 250, not loaded yet, is written to: Auto switches to it and the
+  // pane refreshes the picker.
+  all[250].mtimeMs = Date.now();
+  app.hooks.applySnapshot(snap({ conversationId: all[250].id }));
+  await flush();
+  const refresh = app.sessionRequests.at(-1).query;
+  assert.equal(refresh.limit, '0', 'only what was written since');
+  assert.equal(refresh.cursor, cursorOf(all[219]), 'paging stands where it was');
+  assert.equal(ids().length, 221);
+  assert.equal(ids()[0], all[250].id, 'the new write is listed first');
+  assert.ok(ids().includes(all[199].id), 'no loaded row is dropped');
+  assert.ok(more());
+
+  for (let i = 0; more() && i < 40; i++) {
+    more().click();
+    await flush();
+  }
+  assert.equal(more(), null);
+  assert.equal(ids().length, 501);
+  assert.equal(new Set(ids()).size, 501, 'all 501, once each');
+});
+
+test('sessions written mid-browse are shown with their new activity, newest first, without moving the paging cursor', async () => {
+  const all = manySessions(100);
+  const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
+  const opts = () => sessionOpts(app).slice(1);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  app.$('session-btn').click();
+  await flush();
+  assert.equal(opts().find((o) => o.id === all[3].id).meta, '13m ago');
+
+  // Session 35 (not listed) is written to, then session 3 (listed).
+  all[35].mtimeMs = Date.now() - 1000;
+  all[3].mtimeMs = Date.now();
+  more().click();
+  await flush();
+  assert.deepEqual(opts().slice(0, 3).map((o) => o.id), [all[3].id, all[35].id, all[0].id], 'newest first');
+  assert.equal(opts()[0].meta, 'just now', 'the listed one shows its new activity');
+  assert.equal(new Set(opts().map((o) => o.id)).size, opts().length);
+  // The next page carries on from the last untouched session reached, not
+  // from the last row shown.
+  more().click();
+  await flush();
+  assert.equal(app.sessionRequests.at(-1).query.cursor, cursorOf(all[40]));
+  for (let i = 0; more() && i < 10; i++) {
+    more().click();
+    await flush();
+  }
+  assert.deepEqual(new Set(opts().map((o) => o.id)).size, 100);
+  assert.equal(opts().length, 100);
+});
+
+test('more than 200 sessions written between pages all come through, each once', async () => {
+  const all = manySessions(501);
+  const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  app.$('session-btn').click();
+  await flush();
+
+  // 201 sessions not listed yet (100 to 300) are written to, oldest first.
+  const base = Date.now() - 1000;
+  for (let i = 100; i <= 300; i++) all[i].mtimeMs = base + (i - 100);
+  more().click();
+  await flush();
+  assert.equal(ids().length, 20 + 20 + 200, 'a page plus the first 200 written');
+  assert.ok(!ids().includes(all[300].id));
+  assert.ok(more(), 'the rest is still to come');
+  more().click();
+  await flush();
+  assert.ok(ids().includes(all[300].id), 'the 201st arrives with the next page');
+  assert.equal(ids()[0], all[300].id, 'newest first');
+  for (let i = 0; more() && i < 40; i++) {
+    more().click();
+    await flush();
+  }
+  assert.equal(more(), null);
+  assert.equal(ids().length, 501);
+  assert.equal(new Set(ids()).size, 501);
+});
+
+test('Show more clicked while the menu is still refreshing carries on once the refresh lands', async () => {
+  const all = manySessions(60);
+  const page = pagedSessions(all);
+  let hold = null;
+  const app = await bootApp({
+    sessions: (req) => (hold && !req.query.cursor ? new Promise((resolve) => (hold.resolve = () => resolve(page(req)))) : page(req)),
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  // The list from boot offers Show more; reopening refreshes it, held back.
+  hold = {};
+  app.$('session-btn').click();
+  await flush();
+  more().click();
+  await flush();
+  assert.equal(ids().length, 20, 'nothing yet');
+  hold.resolve();
+  hold = null;
+  await flush();
+  assert.deepEqual(ids(), all.slice(0, 40).map((s) => s.id), 'the page follows the refresh');
+});
+
 test('Show more pages the rows on screen, not a search whose first page is still loading', async () => {
   const all = manySessions(60, (i) => (i === 50 ? 'Needle in the stack' : `Task ${i}`));
   const page = pagedSessions(all);
@@ -2518,15 +2643,18 @@ test('Show more pages the rows on screen, not a search whose first page is still
   assert.equal(more(), null);
   assert.equal(app.$('session-menu').querySelector('.session-none').textContent, 'Searching…');
   const before = app.sessionRequests.length;
-  // A click on the row that was there before (still in hand) asks for nothing.
-  await app.hooks.showMoreSessions();
+  // A click on the row that was there before (still in hand) asks for
+  // nothing, nor does a Show more started meanwhile: it waits for the search.
+  const waiting = app.hooks.showMoreSessions();
   shownMore.click();
   await flush();
   assert.equal(app.sessionRequests.length, before);
 
   hold.resolve();
   hold = null;
+  await waiting;
   await flush();
+  assert.equal(app.sessionRequests.length, before, 'still nothing: the search has one match and no next page');
   assert.deepEqual(ids(), [all[50].id], 'the search result replaces the old rows');
   assert.equal(app.$('session-menu').querySelector('.session-none'), null);
   assert.equal(more(), null);

@@ -91,8 +91,9 @@ app.api(
 
 // Session picker: recent sessions plus the one the host hands the pane. The
 // pane keeps the choice itself and asks /api/context for that id. The list
-// comes a page at a time (`limit`, then `cursor` and `since` from the page
-// before: see listSessionChoices), and `q` searches all sessions by title or id.
+// comes a page at a time (`limit`, then `cursor`, `since` and `movedAfter`
+// from the pages before: see pageSessionChoices), and `q` searches all
+// sessions by title or id.
 app.api(
   '/api/sessions',
   (data) =>
@@ -103,6 +104,7 @@ app.api(
         query: typeof data?.q === 'string' ? data.q : '',
         cursor: data?.cursor,
         since: data?.since,
+        movedAfter: data?.movedAfter,
       });
       return { current: parser.ID_RE.test(host) ? host : '', ...page };
     }),

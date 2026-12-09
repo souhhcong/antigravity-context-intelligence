@@ -205,23 +205,37 @@ test('/api/sessions pages past the first 20 sessions and searches all of them', 
   assert.ok(next.moved.every((s) => ids.slice(0, 5).includes(s.id)));
 });
 
-/** Page through /api/sessions as the picker does: a cursor and `since` after the first page. */
+/**
+ * Page through /api/sessions as the picker does: after the first page, the
+ * walk of untouched sessions (`cursor`) and of those written since
+ * (`movedAfter`), until neither has more. `seen` lists ids newest first.
+ */
 async function browseAll(api, { q = '', limit = '200', between = () => {} } = {}) {
-  const seen = [];
+  const latest = new Map();
+  const counts = new Map();
   const pages = [];
+  const take = (list) => {
+    for (const s of list || []) {
+      counts.set(s.id, (counts.get(s.id) || 0) + 1);
+      if (!latest.has(s.id) || s.mtimeMs >= latest.get(s.id).mtimeMs) latest.set(s.id, s);
+    }
+  };
   let page = await api({ q, limit });
   const since = page.asOf;
+  let cursor = '';
+  let movedAfter = '';
   for (;;) {
     pages.push(page);
-    const listed = new Set(seen);
-    // `moved` goes back at the top, as the picker puts it.
-    seen.unshift(...(page.moved || []).map((s) => s.id).filter((id) => !listed.has(id)));
-    seen.push(...page.sessions.map((s) => s.id).filter((id) => !listed.has(id)));
-    if (!page.hasMore) return { seen, pages };
+    take(page.sessions);
+    take(page.moved);
+    if (page.sessions.length) cursor = `${page.sessions.at(-1).mtimeMs}:${page.sessions.at(-1).id}`;
+    if (page.moved?.length) movedAfter = `${page.moved.at(-1).mtimeMs}:${page.moved.at(-1).id}`;
+    if (!page.hasMore && !page.movedMore) break;
     await between(pages.length);
-    const last = page.sessions.at(-1);
-    page = await api({ q, limit, cursor: `${last.mtimeMs}:${last.id}`, since });
+    page = await api({ q, limit, cursor, since, ...(movedAfter ? { movedAfter } : {}) });
   }
+  const seen = [...latest.values()].sort((a, b) => b.mtimeMs - a.mtimeMs || (a.id < b.id ? -1 : 1)).map((s) => s.id);
+  return { seen, pages, counts };
 }
 
 test('/api/sessions pages through 501 sessions with a cursor, past the largest reply', async (t) => {
@@ -239,8 +253,9 @@ test('/api/sessions pages through 501 sessions with a cursor, past the largest r
   // One reply holds at most 200; the cursor reaches the rest.
   assert.equal((await api({ limit: '1000' })).sessions.length, 200);
   for (const [q, limit] of [['', '200'], ['matching', '200'], ['', '7']]) {
-    const { seen, pages } = await browseAll(api, { q, limit });
+    const { seen, pages, counts } = await browseAll(api, { q, limit });
     assert.deepEqual(seen, ids, `all 501 in order (q=${q}, limit=${limit})`);
+    assert.ok([...counts.values()].every((n) => n === 1));
     assert.equal(pages.at(-1).hasMore, false);
   }
   const bad = await api({ cursor: 'junk', limit: '1' });
@@ -271,9 +286,42 @@ test('/api/sessions paging keeps a session that becomes active ahead of the curs
   });
   assert.equal(pages[1].moved.map((s) => s.id).includes(ids[35]), true, 'the next page reports it');
   assert.equal(seen.length, 501, 'none skipped');
-  assert.equal(new Set(seen).size, 501, 'none twice');
-  assert.equal(seen[0], ids[35]);
-  assert.deepEqual(seen.slice(1), ids.filter((id) => id !== ids[35]));
+  // Newest first: 5 was written last, then 35.
+  assert.deepEqual(seen.slice(0, 2), [ids[5], ids[35]]);
+  assert.deepEqual(seen.slice(2), ids.filter((id) => id !== ids[35] && id !== ids[5]));
+});
+
+test('/api/sessions continues past 200 sessions written between pages, reporting each once', async (t) => {
+  const { app, appData } = await loadSidecar(t);
+  const api = app.apis.get('/api/sessions').fn;
+  const ids = Array.from({ length: 501 }, (_, i) => `${String(i).padStart(8, '0')}-1111-2222-3333-444444444444`);
+  const file = (id) => join(appData, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  const now = Date.now();
+  ids.forEach((id, i) => {
+    writeTranscript(appData, id, [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `Task ${i}` }]);
+    const at = new Date(now - 60_000 - i * 1000);
+    utimesSync(file(id), at, at);
+  });
+
+  // After the first page of 20, 201 sessions not listed yet (100 to 300) are
+  // written to, oldest first.
+  const { seen, pages, counts } = await browseAll(api, {
+    limit: '20',
+    between: (n) => {
+      if (n !== 1) return;
+      for (let i = 100; i <= 300; i++) {
+        const at = new Date(now + (i - 100) * 10);
+        appendFileSync(file(ids[i]), JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'more' }) + '\n');
+        utimesSync(file(ids[i]), at, at);
+      }
+    },
+  });
+  assert.equal(pages[1].moved.length, 200, 'one reply holds 200 of them');
+  assert.equal(pages[1].movedMore, true);
+  assert.deepEqual(pages[2].moved.map((s) => s.id), [ids[300]], 'the 201st follows');
+  assert.equal(seen.length, 501, 'none skipped');
+  assert.ok([...counts.values()].every((n) => n === 1), 'each reported once');
+  assert.deepEqual(seen.slice(0, 201), ids.slice(100, 301).reverse());
 });
 
 test('/api/sessions finds an uppercase id from any case, and lists and searches the title of a replaced transcript', async (t) => {

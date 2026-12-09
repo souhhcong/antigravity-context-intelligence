@@ -1389,7 +1389,7 @@ const SESSION_TITLE_CACHE_MAX = 2000;
 // before, and must still count as changed since `asOf`.
 const SESSION_CLOCK_SLACK_MS = 2000;
 
-/** A cursor `"<mtimeMs>:<id>"` (the last session a page listed), or null. */
+/** A cursor `"<mtimeMs>:<id>"` (the last session a walk reached), or null. */
 function parseSessionCursor(raw) {
   if (typeof raw !== 'string') return null;
   const at = raw.lastIndexOf(':');
@@ -1401,39 +1401,51 @@ function parseSessionCursor(raw) {
 /** Whether `c` comes after the cursor in the listing order (newest first, ties by id). */
 const afterCursor = (c, cur) => c.mtimeMs < cur.mtimeMs || (c.mtimeMs === cur.mtimeMs && c.id > cur.id);
 
+/** Oldest first, ties by id: the order `moved` is walked in. */
+const movedOrder = (a, b) => a.mtimeMs - b.mtimeMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
 /**
  * One page of the session picker's list, from `entries` (newest first, ties
  * by id, each with `id`, `mtimeMs` and `isSubagent`; `titleOf` gives its
- * title). Returns at most `limit` (up to 200) and `hasMore` when later ones
- * exist. A `query` keeps only entries whose title contains it or whose id
+ * title). A `query` keeps only entries whose title contains it or whose id
  * starts with it (both ignoring case).
  *
- * Paging stays consistent while sessions keep being written. The first page
- * comes with an `asOf` time (see listSessionChoices); each later page passes
- * it back as `since`, with `cursor` set to the last session listed
- * (`"<mtimeMs>:<id>"`). The page then holds only entries untouched since
- * `since` that come after the cursor (their order cannot have changed), and
- * `moved` lists every match written since, wherever it now sits, for the
- * picker to put back at the top. Nothing is skipped or listed twice, even
- * when a session further down becomes active mid-browse.
+ * The first page is the newest `limit` (up to 200) matches, with `hasMore`
+ * when there are others. It comes with an `asOf` time (see
+ * listSessionChoices), and the picker then walks two lists, each with a
+ * cursor that later writes cannot pass, so it reaches every session once
+ * however busy the transcripts are:
+ *
+ * - Sessions untouched since `asOf` (sent back as `since`): their order
+ *   cannot change. `cursor` is the last one reached (`"<mtimeMs>:<id>"`); the
+ *   page holds the next `limit` after it (0 for none: just the moved ones),
+ *   and `hasMore` says more remain.
+ * - Sessions written since: `moved`, oldest write first, up to 200 after
+ *   `movedAfter` (the last one received, same form), with `movedMore` when
+ *   others remain. One written again comes back later with its new time; one
+ *   not yet received can only move further along, never behind the cursor.
  */
-export function pageSessionChoices(entries, { limit = SESSION_PAGE_SIZE, query = '', cursor = null, since = null, titleOf = (c) => c.title || '' } = {}) {
-  const n = Math.floor(Number(limit));
-  const max = Math.min(SESSION_LIMIT_MAX, n > 0 ? n : SESSION_PAGE_SIZE);
+export function pageSessionChoices(
+  entries,
+  { limit = SESSION_PAGE_SIZE, query = '', cursor = null, since = null, movedAfter = null, titleOf = (c) => c.title || '' } = {},
+) {
+  const n = limit === null || limit === undefined || limit === '' ? NaN : Math.floor(Number(limit));
+  const max = Number.isFinite(n) && n >= 0 ? Math.min(SESSION_LIMIT_MAX, n) : SESSION_PAGE_SIZE;
   const cur = parseSessionCursor(cursor);
+  const movedCur = parseSessionCursor(movedAfter);
   const sinceMs = since === null || since === undefined || since === '' ? NaN : Number(since);
   const tracking = Number.isFinite(sinceMs);
   const needle = String(query || '').trim().toLowerCase();
   const entry = (c) => ({ id: c.id, title: titleOf(c), mtimeMs: c.mtimeMs, isSubagent: Boolean(c.isSubagent) });
   const sessions = [];
-  const moved = [];
+  const written = [];
   let hasMore = false;
   for (const c of entries) {
     if (needle && !titleOf(c).toLowerCase().includes(needle) && !c.id.toLowerCase().startsWith(needle)) continue;
     // Written since the browse began: newest first, so these all come
     // before the untouched ones.
     if (tracking && c.mtimeMs > sinceMs) {
-      if (moved.length < SESSION_LIMIT_MAX) moved.push(entry(c));
+      if (!movedCur || movedOrder(c, movedCur) > 0) written.push(c);
       continue;
     }
     if (cur && !afterCursor(c, cur)) continue;
@@ -1443,7 +1455,14 @@ export function pageSessionChoices(entries, { limit = SESSION_PAGE_SIZE, query =
     }
     sessions.push(entry(c));
   }
-  return tracking ? { sessions, hasMore, moved } : { sessions, hasMore };
+  if (!tracking) return { sessions, hasMore };
+  written.sort(movedOrder);
+  return {
+    sessions,
+    hasMore,
+    moved: written.slice(0, SESSION_LIMIT_MAX).map(entry),
+    movedMore: written.length > SESSION_LIMIT_MAX,
+  };
 }
 
 /**
@@ -1460,11 +1479,12 @@ export function listSessionChoices({
   query = '',
   cursor = null,
   since = null,
+  movedAfter = null,
   budgetMs = 250,
 } = {}) {
   const asOf = Date.now() - SESSION_CLOCK_SLACK_MS;
   const entries = iterateRecentConversations({ appDataDirs, excludeSubagents: false, budgetMs });
-  return { ...pageSessionChoices(entries, { limit, query, cursor, since, titleOf: cachedConversationTitle }), asOf };
+  return { ...pageSessionChoices(entries, { limit, query, cursor, since, movedAfter, titleOf: cachedConversationTitle }), asOf };
 }
 
 const UPPER_TOKENS = new Set(['gpt', 'o1', 'o3', 'o4', 'ai']);

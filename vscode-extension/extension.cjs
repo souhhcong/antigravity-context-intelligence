@@ -560,8 +560,8 @@ function activate(context) {
 
   /**
    * What the pane's session picker shows: a page of recent sessions (or of
-   * those matching `query.q`; `limit`, `cursor` and `since` as in
-   * listSessionChoices), the Auto one, and the pin.
+   * those matching `query.q`; `limit`, `cursor`, `since` and `movedAfter` as
+   * in pageSessionChoices), the Auto one, and the pin.
    */
   function sessionList(parser, query) {
     const auto = parser.listRecentConversations({ limit: 1, excludeSubagents: true, budgetMs: SIBLING_BUDGET_MS })[0];
@@ -571,6 +571,7 @@ function activate(context) {
       query: typeof q.q === 'string' ? q.q : '',
       cursor: q.cursor,
       since: q.since,
+      movedAfter: q.movedAfter,
     });
     return { current: auto ? auto.id : '', pinned: pinnedConvId || '', ...page };
   }
