@@ -3516,10 +3516,22 @@ const STEP_NUMBER_FIELDS = ['step_index', 'input_tokens', 'cache_read_tokens', '
 const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 
 /**
+ * A tool call `normalizeStep` keeps as is: an object whose name, if any, is a string.
+ * @param {unknown} tc
+ */
+function isValidToolCall(tc) {
+  if (!isPlainObject(tc)) return false;
+  const name = /** @type {{ name?: unknown }} */ (tc).name;
+  return name == null || typeof name === 'string';
+}
+
+/**
  * A parsed transcript line as a TranscriptStep, or null when it is not a JSON
  * object. A known field holding the wrong type (a string token count, a model
- * that is not a string, a tool call that is not an object) is removed, so
- * every reader sees it as absent instead of each guessing on its own. Other
+ * that is not a string) is removed, so every reader sees it as absent
+ * instead of each guessing on its own. A tool call that is not an object
+ * becomes `{}`, and one with a non-string name loses the name: results pair
+ * with calls by position, so a call is never removed. Other
  * fields pass through untouched, and the object is copied only when something
  * is removed. Removals are counted (stepFieldDrops()), so a
  * change in Antigravity's format shows up there instead of as odd numbers.
@@ -3555,8 +3567,14 @@ export function normalizeStep(obj) {
     if (!Array.isArray(calls)) {
       delete own().tool_calls;
       count('tool_calls');
-    } else if (!calls.every((tc) => isPlainObject(tc) && (tc.name == null || typeof tc.name === 'string'))) {
-      own().tool_calls = calls.filter((tc) => isPlainObject(tc) && (tc.name == null || typeof tc.name === 'string'));
+    } else if (!calls.every(isValidToolCall)) {
+      // Keep every slot: the n-th result after a response answers its n-th call.
+      own().tool_calls = calls.map((tc) => {
+        if (isValidToolCall(tc)) return tc;
+        if (!isPlainObject(tc)) return {};
+        const { name: _name, ...rest } = /** @type {{ [key: string]: unknown }} */ (tc);
+        return rest;
+      });
       count('tool_calls[]');
     }
   }
