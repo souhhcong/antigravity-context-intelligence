@@ -116,6 +116,15 @@ Commits and PR titles must match `feat(<scope>): <description>` or `fix(<scope>)
 AGY_E2E=1 node --test test/update-e2e.test.mjs
 ```
 
+`e2e/` drives the Context pane in a real browser: the shipped sidecar and parser serve sample sessions from a scratch directory, offline. Unit tests already run `app.js` in a simulated DOM, so these cover what only a real browser and the real sidecar show: data flowing from transcript to page, the session picker, the limit and TTL menus kept across reloads, per-model cache curves, image export, and Settings. They also check that no view scrolls sideways at side-panel widths, and run axe accessibility checks in both themes. They use the installed Google Chrome:
+
+```bash
+npm ci
+npm run test:e2e
+```
+
+Accessibility violations that predate these checks are listed in `e2e/a11y-baseline.json`. Deliberate exceptions, such as secondary text kept low-contrast so it doesn't clutter the pane, are listed with their reason in `e2e/a11y.spec.mjs`. A new violation fails the run, and so does a listed one that is gone, so the list only shrinks. After fixing one, rebuild the list with `E2E_UPDATE_A11Y_BASELINE=1 npm run test:e2e -- e2e/a11y.spec.mjs`.
+
 ### Testing the CLI TUI
 
 The TUI has three suites besides the unit tests in `test/cli-tui.test.mjs`. Run `npm ci` first: the PTY suite needs the dev dependencies `@lydell/node-pty` (a node-pty fork with prebuilt binaries) and `@xterm/headless`, and skips itself without them.
