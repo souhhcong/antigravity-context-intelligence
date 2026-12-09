@@ -3951,14 +3951,14 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
     // read the hand-off's smaller context as a compaction. Outside plan/execute
     // every turn is the planner's, so this is simply the last model.
     const turnModel = inExecutionPhase ? executorModel : plannerModel;
-    // What model comparisons (compaction, model_switch) go by: the model, or,
-    // once the session has a known model, "this phase's unknown model", which
-    // is never the other phase's.
-    const modelIdentity = turnModel || (rawModel ? `?${inExecutionPhase ? 'exec' : 'plan'}` : '');
+    // What model comparisons (compaction, model_switch) go by: the model, or
+    // "this phase's unknown model", which is never the other phase's, nor a
+    // named model.
+    const unknownModel = `?${inExecutionPhase ? 'exec' : 'plan'}`;
+    const modelIdentity = turnModel || unknownModel;
     // Which last context a turn is measured against when the previous turn ran
-    // another model: its model's, or, with none known, its phase's unknown
-    // model's, never the other phase's unknown one.
-    const ctxKey = turnModel ? normalizeModelKey(turnModel) : `?${inExecutionPhase ? 'exec' : 'plan'}`;
+    // another model: its model's, or its phase's unknown model's.
+    const ctxKey = turnModel ? normalizeModelKey(turnModel) : unknownModel;
     // The latest turn's model is the session's active one (cache profile, header).
     if (turnModel) rawModel = turnModel;
 
@@ -4496,9 +4496,9 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
 
     prevCtx = ctx;
     prevOutput = output;
-    prevModel = modelIdentity || prevModel;
+    prevModel = modelIdentity;
     if (!isIncompleteTurn) {
-      prevModelKey = modelIdentity ? turnModelKey : prevModelKey;
+      prevModelKey = turnModelKey;
       prevPhase = phase;
     }
     prevTurnIdx = i;
