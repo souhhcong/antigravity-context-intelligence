@@ -11,6 +11,7 @@ import { refreshAccountUsage } from './parser/quota.mjs';
 import { readContextSnapshot } from './parser/snapshot.mjs';
 import { checkForUpdate, runUpdate } from './updates.mjs';
 import { startMigration } from './migrate.mjs';
+import { LEGACY_APP_FILE, writeLegacyApp } from './legacy-app.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // Set by legacy-view/ when this runs as the pane for tabs saved under the
@@ -38,6 +39,15 @@ for (const file of readdirSync(join(__dirname, 'ui'))) {
 const app = new SidecarApp();
 
 app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
+
+// index.html also loads /app.js, for a legacy-view process still running a
+// release from before ui/ (see legacy-app.mjs). Here the ui/ scripts load, so
+// it is empty.
+app.api(
+  `/${LEGACY_APP_FILE}`,
+  () => new Response('', { contentType: 'application/javascript; charset=utf-8', headers: { 'Cache-Control': 'no-store' } }),
+  'GET',
+);
 
 for (const [route, [file, contentType]] of Object.entries(STATIC)) {
   app.api(
@@ -105,6 +115,9 @@ app.api(
 app.api('/api/update', (data) => runUpdate({ requested: typeof data?.expected === 'string' ? data.expected : undefined }), 'POST');
 
 app.run();
+
+// The app.js an older legacy-view process serves (see legacy-app.mjs).
+if (!LEGACY_VIEW) writeLegacyApp(__dirname);
 
 // Moves a copy installed under the old id, in the background (no-op once done).
 if (!LEGACY_VIEW) startMigration();

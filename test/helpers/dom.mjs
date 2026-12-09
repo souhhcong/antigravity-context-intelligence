@@ -415,6 +415,7 @@ export function uiScripts() {
  * Boot the pane's real scripts (ui/, in index.html's order) against the real
  * index.html in an isolated VM context.
  *
+ * `scripts` replaces the scripts run, as { file, code } in order.
  * `snapshot` (or `respond(query)`) answers `/api/context`. Timers are captured
  * rather than run, so tests decide when a poll happens via `pollNow()`.
  */
@@ -433,6 +434,7 @@ export async function bootApp({
   updateResult = null,
   sessions = null,
   host,
+  scripts = uiScripts(),
 } = {}) {
   const dir = join(repoDir, 'sidecars', 'context_monitor');
   const html = readFileSync(join(dir, 'index.html'), 'utf-8');
@@ -561,7 +563,7 @@ export async function bootApp({
   win.globalThis = win;
   const context = vm.createContext(win);
   // Run in order in one context, so they share one scope as they do in a page.
-  for (const { file, code } of uiScripts()) vm.runInContext(code, context, { filename: file });
+  for (const { file, code } of scripts) vm.runInContext(code, context, { filename: file });
   await flush();
 
   return {

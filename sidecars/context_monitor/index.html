@@ -36,6 +36,10 @@
   <script src="/ui/beta.js" defer></script>
   <script src="/ui/updates.js" defer></script>
   <script src="/ui/boot.js" defer></script>
+  <!-- Empty from this sidecar. A Context tab saved before the rename may be
+       served by an older process that has no /ui/ routes; it serves the whole
+       pane here instead (see legacy-app.mjs). -->
+  <script src="/app.js" defer></script>
 </head>
 <body>
   <main class="panel">

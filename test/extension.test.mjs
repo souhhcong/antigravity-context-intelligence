@@ -169,6 +169,7 @@ test('installed extension activates and shows the latest session on this OS', as
   const ui = [...readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'index.html'), 'utf8').matchAll(/src="\/(ui\/[\w-]+\.js)"/g)].map((m) => m[1]);
   assert.ok(ui.length > 1);
   assert.deepEqual(scripts, ui.map((f) => pathToFileURL(join(installDir, 'media', f)).href), 'every ui/ script, in order, with the nonce');
+  assert.doesNotMatch(view.webview.html, /\/app\.js/, 'not the /app.js only an older Antigravity sidecar serves');
   assert.ok(view.webview.html.includes(pathToFileURL(join(installDir, 'media', 'styles.css')).href), 'styles.css URI');
 
   await send({ type: 'fetchContext', reqId: 1, etag: '' });

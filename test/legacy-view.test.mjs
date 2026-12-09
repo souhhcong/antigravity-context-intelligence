@@ -12,6 +12,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LEGACY_PLUGIN_NAME, LEGACY_VIEW_DIR, OUR_REPOS } from '../sidecars/context_monitor/migrate.mjs';
 import { PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
 import { repoDir } from './helpers/zip.mjs';
+import { bootApp, uiScripts } from './helpers/dom.mjs';
+import { legacyAppSource } from '../sidecars/context_monitor/legacy-app.mjs';
 
 const VIEW = join(repoDir, LEGACY_VIEW_DIR);
 const json = (...p) => JSON.parse(readFileSync(join(...p), 'utf8'));
@@ -73,6 +75,18 @@ export class Response { constructor(body) { this.body = body; } }
 `;
 
 /**
+ * The current plugin's sidecar folder, as `agy plugin install` leaves it, in
+ * `dir`. Its migrate.mjs only counts startMigration() calls.
+ * @param {string} dir
+ */
+function installCurrent(dir) {
+  const src = join(repoDir, 'sidecars', 'context_monitor');
+  // Not app.js: the sidecar writes it when it starts (legacy-app.mjs).
+  cpSync(src, dir, { recursive: true, filter: (from) => from !== join(src, 'app.js') });
+  writeFileSync(join(dir, 'migrate.mjs'), 'export function startMigration() { globalThis.__migrationStarts = (globalThis.__migrationStarts || 0) + 1; }\n');
+}
+
+/**
  * A plugins folder as agy leaves it after the move: the current install,
  * the view under the old id, and a stub SDK. The current install's
  * migrate.mjs only counts startMigration() calls.
@@ -93,11 +107,7 @@ function installBoth(t) {
   const plugins = join(home, 'plugins');
   const current = join(plugins, PLUGIN_NAME, 'sidecars', 'context_monitor');
   mkdirSync(current, { recursive: true });
-  for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'index.html', 'styles.css', 'package.json']) {
-    copyFileSync(join(repoDir, 'sidecars', 'context_monitor', f), join(current, f));
-  }
-  for (const d of ['parser', 'ui']) cpSync(join(repoDir, 'sidecars', 'context_monitor', d), join(current, d), { recursive: true });
-  writeFileSync(join(current, 'migrate.mjs'), 'export function startMigration() { globalThis.__migrationStarts = (globalThis.__migrationStarts || 0) + 1; }\n');
+  installCurrent(current);
   const view = join(plugins, LEGACY_PLUGIN_NAME, 'sidecars', 'context_monitor');
   mkdirSync(view, { recursive: true });
   for (const f of readdirSync(join(VIEW, 'sidecars', 'context_monitor'))) {
@@ -110,7 +120,7 @@ function installBoth(t) {
   const appData = join(home, 'appdata');
   mkdirSync(join(appData, 'brain'), { recursive: true });
   process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(appData, 'sidecar_data', 'context_monitor');
-  return { current, view };
+  return { current, view, appData };
 }
 
 async function load(file) {
@@ -161,4 +171,74 @@ test('with Context Intelligence uninstalled, an old tab says so instead of faili
   const page = app.pages.get('/')();
   assert.match(page, /no longer installed/);
   assert.match(page, /agy plugin install https:\/\/github\.com\/souhhcong\/antigravity-context-intelligence/);
+});
+
+// Tabs saved before the rename are served by a separate process that loaded
+// the plugin's main.mjs when it started, and nothing restarts it on update.
+// One started from a release whose pane was one app.js keeps that release's
+// routes, but reads index.html and app.js from disk on each request.
+test('an old tab served by a process from before ui/ still loads the pane after an update', async (t) => {
+  const { current, view, appData } = installBoth(t);
+  const ID = 'dddddddd-1111-2222-3333-444444444444';
+  const logs = join(appData, 'brain', ID, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(
+    join(logs, 'transcript.jsonl'),
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-03T15:04:10Z', model: 'gemini-4-hydrogen-high', input_tokens: 9000, cache_read_tokens: 1000, output_tokens: 20 },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+  );
+
+  // 1. v1.5.2 is installed and the old tab's process starts from it.
+  const plugin = join(current, '..', '..');
+  rmSync(plugin, { recursive: true, force: true });
+  installCurrent(current);
+  for (const f of readdirSync(current)) if (f === 'ui' || f === 'legacy-app.mjs' || f === 'index.html') rmSync(join(current, f), { recursive: true });
+  copyFileSync(join(repoDir, 'test', 'fixtures', 'main-1.5.2.mjs.txt'), join(current, 'main.mjs'));
+  const old = await load(join(view, 'legacy-view.mjs'));
+  assert.ok(old?.running, 'the old process started');
+  assert.ok(old.apis.has('GET /app.js') && !old.apis.has('GET /ui/core.js'), 'it has the one-app.js routes');
+
+  // 2. The update replaces the plugin's files; the old process keeps running.
+  rmSync(plugin, { recursive: true, force: true });
+  installCurrent(current);
+
+  // 3. Antigravity restarts the plugin's own sidecar (not the old tab's).
+  delete process.env.AGY_CTX_LEGACY_VIEW;
+  const own = await load(join(current, 'main.mjs'));
+  assert.equal(own.apis.get('GET /app.js')().body, '', 'the current sidecar serves the ui/ scripts, and /app.js empty');
+
+  // 4. The old tab reloads: each script index.html asks for, as the old process answers it.
+  const html = old.pages.get('/')();
+  assert.equal(html, readFileSync(join(current, 'index.html'), 'utf8'), 'the old process serves the new index.html');
+  const served = [];
+  for (const [, src] of html.matchAll(/<script src="([^"]+)"/g)) {
+    if (src === '/preload.js') continue; // Antigravity's own
+    const route = old.apis.get(`GET ${src}`);
+    if (route) served.push({ file: src.slice(1), code: route().body });
+  }
+  assert.deepEqual(
+    served.map((s) => s.file),
+    ['app.js'],
+    'the old process has no /ui/ routes, only /app.js',
+  );
+  assert.equal(served[0].code, legacyAppSource(current), 'app.js is the ui/ scripts');
+
+  const snapshot = await old.apis.get('GET /api/context')({ conversationId: ID });
+  assert.equal(snapshot.hasData, true);
+  const pane = await bootApp({ snapshot, search: `?conversationId=${ID}`, scripts: served });
+  assert.equal(pane.$('content').classList.contains('hidden'), false, 'the pane shows the session');
+  assert.equal(pane.$('used-tokens').textContent, '10.0K');
+  assert.equal(pane.requests.length, 1, 'it polled once');
+});
+
+test("app.js does nothing where the ui/ scripts loaded", async () => {
+  const code = legacyAppSource(join(repoDir, 'sidecars', 'context_monitor'));
+  const once = await bootApp();
+  const both = await bootApp({ scripts: [...uiScripts(), { file: 'app.js', code }] });
+  assert.equal(both.requests.length, once.requests.length, 'no second poll');
+  assert.equal(both.timeouts.length, once.timeouts.length, 'no second timer');
 });

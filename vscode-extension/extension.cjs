@@ -490,7 +490,9 @@ function buildWebviewHtml(context, webview) {
     .replace(/<script src="\/ui\/([\w-]+\.js)" defer><\/script>/g, (_, file) => {
       const uri = webview.asWebviewUri(mediaFileUri(context, mediaDir, `ui/${file}`));
       return `<script nonce="${nonce}" src="${uri}" defer></script>`;
-    });
+    })
+    // Only for an older Antigravity sidecar process (legacy-app.mjs); the webview always has ui/.
+    .replace('<script src="/app.js" defer></script>', '');
 }
 
 let pollTimer = null;

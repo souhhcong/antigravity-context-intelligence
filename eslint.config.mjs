@@ -31,6 +31,8 @@ export default [
     ignores: [
       'vscode-extension/shared/**',
       'vscode-extension/media/**',
+      // Generated from ui/ when the sidecar starts (legacy-app.mjs); gitignored.
+      'sidecars/context_monitor/app.js',
       '.claude/**',
       '.impeccable/**',
     ],

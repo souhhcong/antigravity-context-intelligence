@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { repoDir } from './helpers/zip.mjs';
+import { legacyAppSource } from '../sidecars/context_monitor/legacy-app.mjs';
 
 // Runs the real sidecar entry point (main.mjs) against a stub `sidecar_sdk`
 // that records the routes it registers, then calls those routes directly.
@@ -76,7 +77,7 @@ async function loadSidecar(t, { parserVersion, appData: sharedAppData } = {}) {
   const dir = join(root, 'sidecar');
   const src = join(repoDir, 'sidecars', 'context_monitor');
   mkdirSync(dir, { recursive: true });
-  for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'migrate.mjs', 'index.html', 'styles.css', 'package.json']) {
+  for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'migrate.mjs', 'legacy-app.mjs', 'index.html', 'styles.css', 'package.json']) {
     copyFileSync(join(src, f), join(dir, f));
   }
   for (const d of ['parser', 'ui']) cpSync(join(src, d), join(dir, d), { recursive: true });
@@ -116,7 +117,7 @@ test('main.mjs registers the page, static assets and the context API, then runs'
   assert.deepEqual([...app.pages.keys()], ['/']);
   const ui = readdirSync(join(dir, 'ui')).map((f) => `/ui/${f}`);
   assert.ok(ui.length > 1);
-  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/api/sessions', '/api/update-status', '/styles.css', ...ui].sort());
+  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/api/sessions', '/api/update-status', '/app.js', '/styles.css', ...ui].sort());
   assert.deepEqual([...(app.posts?.keys() || [])], ['/api/beta-config', '/api/update']);
   for (const { method } of app.apis.values()) assert.equal(method, 'GET');
 
@@ -133,6 +134,13 @@ test('main.mjs registers the page, static assets and the context API, then runs'
     assert.equal(js.headers['Cache-Control'], 'no-store');
     assert.equal(js.body, readFileSync(join(dir, route.slice(1)), 'utf-8'));
   }
+
+  // index.html's /app.js is for an older legacy-view process, which reads the
+  // file this sidecar writes; this one serves the ui/ scripts and /app.js empty.
+  const legacy = app.apis.get('/app.js').fn();
+  assert.equal(legacy.contentType, 'application/javascript; charset=utf-8');
+  assert.equal(legacy.body, '');
+  assert.equal(readFileSync(join(dir, 'app.js'), 'utf-8'), legacyAppSource(dir));
 });
 
 test('/api/context rejects missing and malformed conversation ids before touching disk', async (t) => {

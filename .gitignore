@@ -12,3 +12,5 @@ vscode-extension/media/ui/
 vscode-extension/media/logo.svg
 e2e/.results/
 e2e/.report/
+# Written by the sidecar at start for older legacy-view processes (sidecars/context_monitor/legacy-app.mjs).
+sidecars/context_monitor/app.js
