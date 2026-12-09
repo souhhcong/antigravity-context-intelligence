@@ -1,0 +1,6 @@
+{
+  "name": "context_monitor_legacy_view",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Serves Context tabs saved under the pre-rename id from the installed context-intelligence plugin"
+}

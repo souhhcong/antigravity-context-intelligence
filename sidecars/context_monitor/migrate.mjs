@@ -12,7 +12,12 @@
 //   3. points paths into the old folder in agy's settings.json (the
 //      /statusline command) at the same file in the new folder, after backing
 //      the file up,
-//   4. uninstalls the old copy once nothing in settings.json points into it.
+//   4. uninstalls the old copy once nothing in settings.json points into it,
+//   5. installs legacy-view/ in its place and enables it: a view-only plugin
+//      under the old id, so Context tabs that sessions saved under
+//      `context-monitor/context_monitor` keep opening (the same pane, served
+//      from this install) instead of showing "UI view does not exist".
+//      Installs that finished steps 1-4 under an earlier version get it too.
 //
 // It only touches an old copy that is a real folder whose plugin.json names
 // this project's repository; a symlinked checkout (a developer setup) or a
@@ -34,6 +39,9 @@ export const OUR_REPOS = Object.freeze([
   'https://github.com/souhhcong/antigravity-context-monitor',
 ]);
 export const RETRY_MS = 10 * 60_000;
+/** The view-only plugin installed under the old id, relative to this plugin's root. */
+export const LEGACY_VIEW_DIR = 'legacy-view';
+const LEGACY_VIEW_ENTRY = join('sidecars', 'context_monitor', 'legacy-view.mjs');
 const LOCK_STALE_MS = 5 * 60_000;
 const AGY_TIMEOUT_MS = 60_000;
 const DEFAULT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -130,7 +138,8 @@ function isAgyManagedClone(pluginDir, home) {
  * 'absent'; 'linked' (a symlink, left alone); 'checkout' (an in-place git
  * clone/worktree, left alone); 'foreign' (not this project's plugin, left
  * alone); 'self' (this very copy runs from there, so it's not an old install);
- * or 'ours' (an old install of this plugin to migrate).
+ * 'view' (legacy-view/, already in place); or 'ours' (an old install of this
+ * plugin to migrate).
  */
 export function legacyKind({ root = DEFAULT_ROOT, home = homedir() } = {}) {
   const path = legacyPath({ home });
@@ -155,7 +164,22 @@ export function legacyKind({ root = DEFAULT_ROOT, home = homedir() } = {}) {
   // Ours only if a URL names this project and none names another one (a fork
   // that kept our homepage but set its own repository is not ours).
   const urls = [manifest.repository, manifest.homepage].map(normRepo).filter(Boolean);
-  return urls.length && urls.every((u) => OUR_REPOS.includes(u)) ? 'ours' : 'foreign';
+  if (!urls.length || !urls.every((u) => OUR_REPOS.includes(u))) return 'foreign';
+  return existsSync(join(path, LEGACY_VIEW_ENTRY)) ? 'view' : 'ours';
+}
+
+/**
+ * True when the old copy is gone (moved by this or an earlier version) but
+ * the legacy view isn't installed and enabled yet. A view the user later
+ * uninstalled or disabled stays that way.
+ */
+function wantsLegacyView(state) {
+  return (
+    state?.from === LEGACY_PLUGIN_NAME &&
+    state?.to === PLUGIN_NAME &&
+    state.legacyView !== true &&
+    (state.status === 'done' || state.moved === true)
+  );
 }
 
 /** True when this copy is the one agy runs under the current id. */
@@ -171,10 +195,12 @@ export function isCurrentInstall({ root = DEFAULT_ROOT, home = homedir() } = {})
 export function needsMigration({ root = DEFAULT_ROOT, home = homedir(), nowMs = Date.now(), env = process.env } = {}) {
   if (env.AGY_CTX_NO_MIGRATE === '1') return false;
   if (PLUGIN_NAME === LEGACY_PLUGIN_NAME) return false;
-  if (!existsSync(legacyPath({ home }))) return false;
-  if (legacyKind({ root, home }) !== 'ours') return false;
+  const state = readJson(statePath({ home }));
+  if (!existsSync(legacyPath({ home })) && !wantsLegacyView(state)) return false;
+  const kind = legacyKind({ root, home });
+  if (kind !== 'ours' && !((kind === 'absent' || kind === 'view') && wantsLegacyView(state))) return false;
   if (!isCurrentInstall({ root, home })) return false;
-  const last = Number(readJson(statePath({ home }))?.lastAttemptMs) || 0;
+  const last = Number(state?.lastAttemptMs) || 0;
   return !(last && nowMs - last < RETRY_MS);
 }
 
@@ -849,14 +875,15 @@ export async function runMigration({
   nowMs = Date.now(),
 } = {}) {
   const kind = legacyKind({ root, home });
-  if (kind !== 'ours' || !isCurrentInstall({ root, home })) {
-    return { status: 'skipped', detail: kind === 'ours' ? 'not running from the current install' : `old copy is ${kind}`, steps: [] };
+  const movable = kind === 'ours' || ((kind === 'absent' || kind === 'view') && wantsLegacyView(readJson(statePath({ home }))));
+  if (!movable || !isCurrentInstall({ root, home })) {
+    return { status: 'skipped', detail: movable ? 'not running from the current install' : `old copy is ${kind}`, steps: [] };
   }
   const token = takeLock({ home, nowMs });
   if (!token) return { status: 'skipped', detail: 'another migration is running', steps: [] };
   const steps = [];
-  const record = (status, detail) => {
-    const state = { status, detail, steps, lastAttemptMs: nowMs, from: LEGACY_PLUGIN_NAME, to: PLUGIN_NAME };
+  const record = (status, detail, extra = {}) => {
+    const state = { status, detail, steps, lastAttemptMs: nowMs, from: LEGACY_PLUGIN_NAME, to: PLUGIN_NAME, ...extra };
     try {
       writeAtomic(statePath({ home }), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     } catch {
@@ -864,15 +891,37 @@ export async function runMigration({
     }
     return state;
   };
+  let opts;
+  let oldCopyGone = false;
+  const moved = `moved from ${LEGACY_PLUGIN_NAME} to ${PLUGIN_NAME}`;
+  // Step 5, once the old copy is gone: `agy plugin install <dir>` puts the
+  // view under the old id (unless an earlier attempt did), and the enable
+  // brings it up in the running app.
+  const installLegacyView = async () => {
+    oldCopyGone = true;
+    if (legacyKind({ root, home }) !== 'view') {
+      const source = join(root, LEGACY_VIEW_DIR);
+      const installed = await agy(['plugin', 'install', source], opts);
+      steps.push({ step: 'legacy-view', ok: installed.ok, output: installed.output || installed.error });
+      if (legacyKind({ root, home }) !== 'view') {
+        return record('failed', `agy plugin install ${source} failed: ${installed.error || 'the view is not in place'}`, { moved: true });
+      }
+    }
+    const enabled = await agy(['plugin', 'enable', LEGACY_PLUGIN_NAME], opts);
+    steps.push({ step: 'enable-legacy-view', ok: enabled.ok, output: enabled.output || enabled.error });
+    if (!enabled.ok) return record('failed', `agy plugin enable ${LEGACY_PLUGIN_NAME} failed: ${enabled.error}`, { moved: true });
+    return record('done', `${moved}; old Context tabs open through ${LEGACY_VIEW_DIR}`, { moved: true, legacyView: true });
+  };
   try {
-    // Another run may have finished while this one waited to start.
+    opts = { bin: agyBin || findAgyBinary({ env, home }), env, home, execFileImpl };
+    // Another run may have finished (or got further) while this one waited to start.
     const now = legacyKind({ root, home });
-    if (now === 'absent') return record('done', `moved from ${LEGACY_PLUGIN_NAME} to ${PLUGIN_NAME}`);
+    if (now === 'view' && !wantsLegacyView(readJson(statePath({ home })))) return record('done', moved, { moved: true, legacyView: true });
+    if (now === 'view' || now === 'absent') return await installLegacyView();
     if (now !== 'ours') return record('skipped', `old copy is ${now}`);
     if (existsSync(join(legacyPath({ home }), '.git')) && !(await gitCheckImpl(legacyPath({ home })))) {
       return record('skipped', 'old copy has local git changes');
     }
-    const opts = { bin: agyBin || findAgyBinary({ env, home }), env, home, execFileImpl };
     const disabled = await agy(['plugin', 'disable', LEGACY_PLUGIN_NAME], opts);
     steps.push({ step: 'disable', ok: disabled.ok, output: disabled.output || disabled.error });
     if (!disabled.ok) return record('failed', `agy plugin disable ${LEGACY_PLUGIN_NAME} failed: ${disabled.error}`);
@@ -898,7 +947,7 @@ export async function runMigration({
     }
     // Uninstall goes by name: make sure that name still means our old copy.
     const before = legacyKind({ root, home });
-    if (before === 'absent') return record('done', `moved from ${LEGACY_PLUGIN_NAME} to ${PLUGIN_NAME}`);
+    if (before === 'absent') return await installLegacyView();
     if (before !== 'ours') return record('skipped', `old copy is ${before}`);
     const removed = await agy(['plugin', 'uninstall', LEGACY_PLUGIN_NAME], opts);
     steps.push({ step: 'uninstall', ok: removed.ok, output: removed.output || removed.error });
@@ -906,9 +955,9 @@ export async function runMigration({
     if (!isGone(legacyPath({ home }))) {
       return record('failed', `agy plugin uninstall ${LEGACY_PLUGIN_NAME} failed: ${removed.error || 'the folder is still there'}`);
     }
-    return record('done', `moved from ${LEGACY_PLUGIN_NAME} to ${PLUGIN_NAME}`);
+    return await installLegacyView();
   } catch (err) {
-    return record('failed', String(err?.message || err));
+    return record('failed', String(err?.message || err), oldCopyGone ? { moved: true } : {});
   } finally {
     releaseLock({ home, token });
   }

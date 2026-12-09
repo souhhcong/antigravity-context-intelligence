@@ -7,6 +7,10 @@ import { checkForUpdate, runUpdate } from './updates.mjs';
 import { startMigration } from './migrate.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+// Set by legacy-view/ when this runs as the pane for tabs saved under the
+// pre-rename id: same pane, but the old-install move and update checks stay
+// with this plugin's own sidecar, so neither runs twice.
+const LEGACY_VIEW = process.env.AGY_CTX_LEGACY_VIEW === '1';
 const PARSER_PATH = join(__dirname, 'parser.mjs');
 const PARSER_URL = pathToFileURL(PARSER_PATH).href;
 
@@ -90,10 +94,20 @@ app.api('/api/beta-config', () => withParser((parser) => parser.loadBetaConfig()
 app.api('/api/beta-config', (data) => withParser((parser) => parser.saveBetaConfig(data)), 'POST');
 
 // Update check (on by default; the pane stops calling it once "Check for updates" is off).
-app.api('/api/update-status', (data) => checkForUpdate({ force: data?.force === '1' || data?.force === true, local: data?.local === '1' || data?.local === true }), 'GET');
+// The legacy view only reports the installed version: it never asks GitHub,
+// so it never has a release to offer and runUpdate refuses.
+app.api(
+  '/api/update-status',
+  (data) =>
+    checkForUpdate({
+      force: data?.force === '1' || data?.force === true,
+      local: LEGACY_VIEW || data?.local === '1' || data?.local === true,
+    }),
+  'GET',
+);
 app.api('/api/update', (data) => runUpdate({ requested: typeof data?.expected === 'string' ? data.expected : undefined }), 'POST');
 
 app.run();
 
 // Moves a copy installed under the old id, in the background (no-op once done).
-startMigration();
+if (!LEGACY_VIEW) startMigration();

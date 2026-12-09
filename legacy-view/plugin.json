@@ -1,0 +1,12 @@
+{
+  "name": "context-monitor",
+  "displayName": "Context Intelligence (old tabs)",
+  "version": "1.0.0",
+  "description": "Keeps Context tabs saved before the plugin was renamed from context-monitor to context-intelligence opening. It only serves those tabs, from the installed context-intelligence plugin: no hooks, skills or background work. Context Intelligence installs it when it moves an old install.",
+  "author": {
+    "name": "souhhcong",
+    "url": "https://github.com/souhhcong"
+  },
+  "homepage": "https://github.com/souhhcong/antigravity-context-intelligence",
+  "repository": "https://github.com/souhhcong/antigravity-context-intelligence"
+}
