@@ -79,7 +79,7 @@ function transcriptPath(appData, id) {
 }
 
 /** Writes `steps` as session `id`'s transcript, last modified at `mtimeMs`. */
-export function writeSession(appData, id, steps, mtimeMs = Date.now()) {
+function writeSession(appData, id, steps, mtimeMs = Date.now()) {
   const path = transcriptPath(appData, id);
   mkdirSync(join(path, '..'), { recursive: true });
   writeFileSync(path, steps.map((s) => JSON.stringify(s)).join('\n') + '\n');
@@ -104,5 +104,3 @@ export function writeAllSessions(root, now = Date.now()) {
   writeSession(appData, SESSIONS.refactor, refactorSteps(now), now - MIN);
   return appData;
 }
-
-export { refactorSteps, multiModelSteps };

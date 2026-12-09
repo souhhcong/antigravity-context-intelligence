@@ -72,7 +72,7 @@ function lockPath({ home }) {
   return join(home, '.gemini', '.context-intelligence-migration.lock');
 }
 /** agy CLI's settings, where `/statusline <command>` is saved. */
-export function settingsPaths({ home = homedir() } = {}) {
+function settingsPaths({ home = homedir() } = {}) {
   return [join(home, '.gemini', 'antigravity-cli', 'settings.json')];
 }
 
@@ -221,7 +221,7 @@ function wantsLegacyView(state) {
 }
 
 /** True when this copy is the one agy runs under the current id. */
-export function isCurrentInstall({ root = DEFAULT_ROOT, home = homedir() } = {}) {
+function isCurrentInstall({ root = DEFAULT_ROOT, home = homedir() } = {}) {
   try {
     return realpathSync(installPath({ home })) === realpathSync(root);
   } catch {

@@ -661,7 +661,7 @@ function createCompactionRoiTracker() {
 // still minimized in closed form (see planCompaction).
 
 /** Turns after a compaction counted as rediscovery when measuring P. */
-export const RECOVERY_WINDOW = 25;
+const RECOVERY_WINDOW = 25;
 /** Measured re-ingestion understates P: the paper's 28 measured turns behaved like 55. */
 export const BEHAVIORAL_MULTIPLIER = 1.95;
 const PRIOR_PARAMS = { S: 30_000, D: 1_500, SUMM: 3_000, P: 55, O: 800 };
@@ -924,7 +924,7 @@ export function learnCompactionParams(learnings = []) {
 /** @typedef {NonNullable<ReturnType<typeof compactionCostWeights>>} CostWeights */
 
 /** @param {Partial<ModelPricing> | null | undefined} pricing */
-export function compactionCostWeights(pricing) {
+function compactionCostWeights(pricing) {
   const r = Number(pricing?.cachedInput);
   const i = Number(pricing?.input);
   const o = Number(pricing?.output);
@@ -1273,7 +1273,7 @@ const PREFIX_BREAK_KINDS = new Set(['rewind', 'skill', 'tools', 'plan_mode', 'sy
 const LIKELY_TTL_FRACTION = 0.8;
 
 /** Cache-miss events with no visible prefix change, classified against a TTL. */
-export const UNATTRIBUTED_MISS_EVENTS = new Set(['ttl_expired', 'likely_ttl_expired', 'cache_evicted', 'cache_miss']);
+const UNATTRIBUTED_MISS_EVENTS = new Set(['ttl_expired', 'likely_ttl_expired', 'cache_evicted', 'cache_miss']);
 /** Every per-turn cacheEvent that re-billed a cached prefix (a "cache drop"). */
 export const CACHE_DROP_EVENTS = new Set([...UNATTRIBUTED_MISS_EVENTS, 'prefix_mutated']);
 
@@ -1817,7 +1817,7 @@ function cachedConversationTitle(c) {
   return title;
 }
 
-export const SESSION_PAGE_SIZE = 20;
+const SESSION_PAGE_SIZE = 20;
 const SESSION_LIMIT_MAX = 200;
 const SESSION_TITLE_CACHE_MAX = 2000;
 // `asOf` is set this far before the listing starts: a transcript written
@@ -2377,7 +2377,7 @@ export function inferModelContextLimit(rawModel) {
  * compact only near their window.
  */
 /** @type {Array<[RegExp, number]>} */
-export const AUTO_COMPACT_DEFAULTS = [[/gemini-4/, 512_000]];
+const AUTO_COMPACT_DEFAULTS = [[/gemini-4/, 512_000]];
 
 /**
  * `AGY_CLI_AUTO_COMPACT_OVERRIDE` as Antigravity reads it: a token count
@@ -2449,7 +2449,7 @@ export function effectiveContextLimit(snapshot) {
  * prices; `estimated` rows are placeholders for models without a published
  * rate (Antigravity's internal Gemini models) and should be overridden.
  */
-export const DEFAULT_MODEL_PRICING = [
+const DEFAULT_MODEL_PRICING = [
   { match: 'claude-(?:fable|mythos)-5-2', input: 8, cachedInput: 0.2, output: 40 },
   { match: 'claude-(?:fable|mythos)-5(?:-1)?$', input: 10, cachedInput: 1, output: 50 },
   { match: 'claude-opus-5-5', input: 4, cachedInput: 0.2, output: 20 },
@@ -2788,7 +2788,7 @@ export function saveBetaConfig(patch, { env = process.env, home = homedir() } = 
 }
 
 /** @type {Record<string, string>} */
-export const QUOTA_GROUP_NAMES = {
+const QUOTA_GROUP_NAMES = {
   gemini: 'Gemini Models',
   '3p': 'Claude and GPT models',
 };
@@ -2842,7 +2842,7 @@ function positiveUsd(v) {
  * @param {any} raw The parsed quota file or pricing.json.
  * @returns {QuotaOverrides}
  */
-export function normalizeQuotaOverrides(raw) {
+function normalizeQuotaOverrides(raw) {
   /** @type {QuotaOverrides} */
   const out = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
@@ -5199,7 +5199,7 @@ function subagentSignature(links, dirs) {
  * @param {ReturnType<typeof findSubagentLinks>} [links]
  * @param {{ appDataDirs?: string[], pricing?: PricingOverrides }} [options]
  */
-export function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {}) {
+function summarizeSubagents(links = [], { appDataDirs, pricing = {} } = {}) {
   if (!Array.isArray(links) || links.length === 0) return null;
   const dirs = appDataDirs || findAppDataDirs();
   /** @type {SubagentItem[]} */
