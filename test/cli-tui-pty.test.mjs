@@ -8,8 +8,9 @@
 // (ConPTY support can come later).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { loadPtyDeps, PtyScreen } from './helpers/pty-terminal.mjs';
 import { makeSampleHome, plannerStep, SAMPLE_CONV_A, SAMPLE_CONV_B } from './helpers/tui-samples.mjs';
 import { repoDir } from './helpers/zip.mjs';
@@ -201,6 +202,62 @@ test('tui pty: the session picker pins another session', { skip }, async (t) => 
     what: 'the header to show the pinned session',
   });
   await screen.waitForText('Pinned Older docs session');
+});
+
+test('tui pty: an arrow key split across two reads still moves the session picker', { skip }, async (t) => {
+  const { screen } = await startTui(t);
+  screen.write('s');
+  await screen.waitForText('Select Session');
+  await screen.waitForText('Older docs session');
+  // A slow link can deliver Down as `ESC [` and then `B`. The pause makes the
+  // TUI read them separately (it is well under the TUI's 500 ms wait for the
+  // rest of a partial sequence); the `ESC` must not close the picker.
+  for (let i = 0; i < 2; i += 1) {
+    screen.write('\x1b[');
+    await delay(100);
+    screen.write('B');
+  }
+  await screen.waitFor(() => /▸.*Older docs session/.test(screen.text()), { what: 'the picker cursor on "Older docs session"' });
+  screen.write('\r');
+  await screen.waitFor(() => /^Context Intelligence \[PIN\].*Older docs session/.test(screen.lines()[0]), {
+    what: 'the header to show the pinned session',
+  });
+});
+
+test('tui pty: a lone Escape still closes the session picker', { skip }, async (t) => {
+  const { screen } = await startTui(t);
+  screen.write('s');
+  await screen.waitForText('Select Session');
+  screen.write('\x1b');
+  await screen.waitFor(() => !screen.text().includes('Select Session'), { what: 'the picker to close' });
+});
+
+test('tui pty: Meta+q (ESC q) is ignored instead of quitting', { skip }, async (t) => {
+  const { screen } = await startTui(t);
+  screen.write('\x1bq');
+  // Keys are handled in order, so once '2' has switched tabs, Meta+q is done.
+  screen.write('2');
+  await screen.waitForText('[2 History (2)]');
+  assert.equal(screen.exit, null, 'Meta+q must not quit the TUI');
+  assert.equal(screen.bufferType, 'alternate');
+});
+
+test('tui pty: Meta+Space on a beta feature leaves it and the saved settings unchanged', { skip }, async (t) => {
+  const { screen, sample } = await startTui(t);
+  screen.write('4');
+  await screen.waitForText('Display settings');
+  screen.write('\x1b[B\x1b[B\x1b[B'); // Ceiling, Compact alert, Cache TTL, then Compaction nudge
+  await screen.waitForText(/▸ \[ \] Compaction nudge/);
+  screen.write('\x1b '); // Meta+Space
+  screen.write('\x1b[B'); // Down, so the screen shows Meta+Space has been handled
+  await screen.waitForText(/▸ \[ \] Duplicate read guard/);
+  assert.match(screen.text(), /\[ \] Compaction nudge/);
+  assert.equal(existsSync(sample.betaConfigFile), false, 'nothing may be saved');
+
+  // The same row does toggle with a plain Space.
+  screen.write('\x1b[A ');
+  await screen.waitForText(/▸ \[x\] Compaction nudge/);
+  assert.equal(JSON.parse(readFileSync(sample.betaConfigFile, 'utf8')).compactionNudge, true);
 });
 
 test('tui pty: settings changes are saved to the shared config files', { skip }, async (t) => {
