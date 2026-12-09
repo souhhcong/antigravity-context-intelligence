@@ -253,8 +253,13 @@ export class Element {
     this.dispatchEvent({ type: 'click' });
   }
   focus() {
+    const prev = this.ownerDocument.activeElement;
+    if (prev === this) return;
     this.ownerDocument.activeElement = this;
+    // Like a browser: focusout (bubbling, naming where focus went) first.
+    prev?.dispatchEvent?.({ type: 'focusout', relatedTarget: this });
     this.dispatchEvent({ type: 'focus', bubbles: false });
+    this.dispatchEvent({ type: 'focusin', relatedTarget: prev || null });
   }
   blur() {
     if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null;

@@ -324,6 +324,35 @@ test('/api/sessions continues past 200 sessions written between pages, reporting
   assert.deepEqual(seen.slice(0, 201), ids.slice(100, 301).reverse());
 });
 
+test('/api/sessions pages report which listed sessions still exist and match, for the picker to drop the rest', async (t) => {
+  const { app, appData } = await loadSidecar(t);
+  const api = app.apis.get('/api/sessions').fn;
+  const ids = Array.from({ length: 30 }, (_, i) => `${String(i).padStart(8, '0')}-1111-2222-3333-444444444444`);
+  const file = (id) => join(appData, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  const now = Date.now();
+  ids.forEach((id, i) => {
+    writeTranscript(appData, id, [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `${i % 2 ? 'Odd' : 'Even'} task ${i}` }]);
+    const at = new Date(now - 60_000 - i * 1000);
+    utimesSync(file(id), at, at);
+  });
+  const odd = ids.filter((_, i) => i % 2);
+  const first = await api({ q: 'odd', limit: '5' });
+  assert.deepEqual(first.sessions.map((s) => s.id), odd.slice(0, 5));
+  assert.equal(first.reached, undefined, 'a first page has nothing listed before it');
+  const since = first.asOf;
+  const cursorAt = (s) => `${s.mtimeMs}:${s.id}`;
+  const second = await api({ q: 'odd', limit: '5', cursor: cursorAt(first.sessions.at(-1)), since });
+  assert.deepEqual(second.reached, odd.slice(0, 5));
+
+  // One listed match is deleted; another is renamed so it no longer matches.
+  rmSync(join(appData, 'brain', odd[1]), { recursive: true, force: true });
+  writeTranscript(appData, odd[7], [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Even now' }]);
+  const third = await api({ q: 'odd', limit: '5', cursor: cursorAt(second.sessions.at(-1)), since });
+  assert.deepEqual(third.sessions.map((s) => s.id), odd.slice(10, 15), 'paging carries on where it stood');
+  assert.deepEqual(third.reached, odd.slice(0, 10).filter((id) => id !== odd[1] && id !== odd[7]));
+  assert.deepEqual(third.moved, [], 'the renamed session is not sent as a match');
+});
+
 test('/api/sessions finds an uppercase id from any case, and lists and searches the title of a replaced transcript', async (t) => {
   const { app, appData } = await loadSidecar(t);
   const api = app.apis.get('/api/sessions').fn;

@@ -3855,8 +3855,9 @@
    * Apply a reply from /api/sessions to the list: `replace` (a first page for
    * `query`, starting a new browse), `page` (the next page after the walks'
    * cursors) or `reconcile` (only the sessions written since, merged in by id
-   * where they now belong, so a refresh never drops a loaded row). Returns
-   * the sessions it listed that were not before: the page's own first.
+   * where they now belong, so a refresh keeps the loaded rows). Both drop
+   * the rows the reply's `reached` leaves out. Returns the sessions it
+   * listed that were not before: the page's own first.
    */
   function applySessions(data, { mode = 'replace', query = state.sessionsQuery } = {}) {
     if (!data || typeof data !== 'object' || !Array.isArray(data.sessions)) return [];
@@ -3873,6 +3874,12 @@
       state.sessionsMovedAfter = '';
       state.sessionsMovedMore = false;
     } else {
+      // Drop listed rows the host no longer has among those the walks
+      // passed: deleted, or (a new title) no longer matching the search.
+      if (Array.isArray(data.reached)) {
+        const still = new Set(data.reached);
+        state.sessions = state.sessions.filter((s) => still.has(s.id));
+      }
       // A page of untouched sessions: none can already be listed.
       if (fresh.length) state.sessionsCursor = cursorOf(fresh.at(-1));
       added = mergeSessions(fresh);
@@ -4037,6 +4044,14 @@
       renderSessionMenu();
       requestSessions();
     }, SESSION_SEARCH_DEBOUNCE_MS);
+  });
+  // Focus reaching anything outside the open picker closes it, leaving focus
+  // there (its Escape key would be out of reach): Tab or Shift+Tab out of it,
+  // including focus wrapping around through the browser. Focus moving within
+  // it, or dropped to the page by a re-render, keeps it open.
+  document.addEventListener('focusin', (e) => {
+    if (sessionMenu.classList.contains('hidden') || sessionBtn.parentElement.contains(e.target)) return;
+    closeMenus();
   });
   // Keys work from the button, the search box and inside the open menu.
   sessionBtn.parentElement.addEventListener('keydown', (e) => {

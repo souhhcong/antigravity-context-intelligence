@@ -1424,6 +1424,11 @@ const movedOrder = (a, b) => a.mtimeMs - b.mtimeMs || (a.id < b.id ? -1 : a.id >
  *   `movedAfter` (the last one received, same form), with `movedMore` when
  *   others remain. One written again comes back later with its new time; one
  *   not yet received can only move further along, never behind the cursor.
+ *
+ * Those pages also carry `reached`: the id of every session that still
+ * matches and that the walks have passed (all those written since, and the
+ * untouched ones up to `cursor`). Any listed row not among them was deleted
+ * or no longer matches the search, and the picker drops it.
  */
 export function pageSessionChoices(
   entries,
@@ -1439,16 +1444,21 @@ export function pageSessionChoices(
   const entry = (c) => ({ id: c.id, title: titleOf(c), mtimeMs: c.mtimeMs, isSubagent: Boolean(c.isSubagent) });
   const sessions = [];
   const written = [];
+  const reached = [];
   let hasMore = false;
   for (const c of entries) {
     if (needle && !titleOf(c).toLowerCase().includes(needle) && !c.id.toLowerCase().startsWith(needle)) continue;
     // Written since the browse began: newest first, so these all come
     // before the untouched ones.
     if (tracking && c.mtimeMs > sinceMs) {
+      reached.push(c.id);
       if (!movedCur || movedOrder(c, movedCur) > 0) written.push(c);
       continue;
     }
-    if (cur && !afterCursor(c, cur)) continue;
+    if (cur && !afterCursor(c, cur)) {
+      reached.push(c.id);
+      continue;
+    }
     if (sessions.length >= max) {
       hasMore = true;
       break;
@@ -1462,6 +1472,7 @@ export function pageSessionChoices(
     hasMore,
     moved: written.slice(0, SESSION_LIMIT_MAX).map(entry),
     movedMore: written.length > SESSION_LIMIT_MAX,
+    reached,
   };
 }
 

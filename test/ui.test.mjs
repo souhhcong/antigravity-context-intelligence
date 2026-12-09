@@ -2467,6 +2467,83 @@ test('the session search reaches every session by title or id, any case, and pag
   assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20' });
 });
 
+test('paging and refreshing a search drop rows that were deleted or no longer match, keeping the rest and where paging stands', async () => {
+  const all = manySessions(90, (i) => (i % 2 ? `Odd task ${i}` : `Even task ${i}`));
+  const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  const search = app.$('session-search');
+  app.$('session-btn').click();
+  await flush();
+  search.value = 'odd';
+  search.dispatchEvent({ type: 'input' });
+  app.timeouts.at(-1).fn();
+  await flush();
+  more().click();
+  await flush();
+  const odd = all.filter((_, i) => i % 2);
+  assert.deepEqual(ids(), odd.slice(0, 40).map((s) => s.id), 'two pages of matches');
+
+  // One listed match is deleted; another is renamed (a write) so it no longer matches.
+  const deleted = odd[5].id;
+  const renamed = odd[30];
+  all.splice(all.findIndex((s) => s.id === deleted), 1);
+  renamed.title = 'Even now';
+  renamed.mtimeMs = Date.now();
+  more().click();
+  await flush();
+  const left = odd.filter((s) => s.id !== deleted && s !== renamed);
+  assert.deepEqual(ids(), left.slice(0, 43).map((s) => s.id), 'both stale rows gone, the third page listed after the rest');
+  assert.ok(!more(), 'all 43 remaining matches are listed');
+
+  // A refresh does the same for a session deleted later, keeping the pages.
+  const gone = left[40].id;
+  all.splice(all.findIndex((s) => s.id === gone), 1);
+  await app.hooks.requestSessions();
+  assert.equal(app.sessionRequests.at(-1).query.limit, '0', 'a refresh asks only for what changed');
+  assert.deepEqual(ids(), left.filter((s) => s.id !== gone).map((s) => s.id));
+});
+
+test('tabbing out of the open session picker closes it and leaves focus where it went', async () => {
+  const app = await bootApp({ snapshot: snap(), sessions: sessionList() });
+  const btn = app.$('session-btn');
+  const menu = app.$('session-menu');
+  btn.click();
+  await flush();
+  // Moving within the picker keeps it open.
+  key(app.$('session-search'), 'ArrowDown');
+  const first = menu.querySelectorAll('.session-opt')[0];
+  assert.equal(app.doc.activeElement, first);
+  btn.focus();
+  assert.equal(menu.classList.contains('hidden'), false);
+
+  // Shift+Tab from the button, or Tab past the last row, leaves it: it closes.
+  const overview = app.$('tabbtn-overview');
+  overview.focus();
+  assert.ok(menu.classList.contains('hidden'));
+  assert.equal(btn.getAttribute('aria-expanded'), 'false');
+  assert.equal(app.doc.activeElement, overview, 'focus stays on the control reached');
+
+  btn.click();
+  await flush();
+  menu.querySelectorAll('.session-opt').at(-1).focus();
+  overview.focus();
+  assert.ok(menu.classList.contains('hidden'));
+  assert.equal(app.doc.activeElement, overview);
+
+  // Shift+Tab off the first control leaves the page, then wraps around to the
+  // last one: no focusout names it, but it still closes the picker.
+  btn.click();
+  await flush();
+  btn.focus();
+  btn.blur();
+  assert.equal(menu.classList.contains('hidden'), false, 'focus dropped to the page keeps it open');
+  const last = app.$('empty-settings');
+  last.focus();
+  assert.ok(menu.classList.contains('hidden'));
+  assert.equal(app.doc.activeElement, last);
+});
+
 test('a session that becomes active mid-browse is not lost from the pages', async () => {
   const all = manySessions(501);
   const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
