@@ -39,8 +39,10 @@ test('the view entry point loads the current install\'s sidecar', async () => {
   const src = readFileSync(join(VIEW, 'sidecars', 'context_monitor', 'legacy-view.mjs'), 'utf8');
   const rel = /new URL\('([^']+)', import\.meta\.url\)/.exec(src)?.[1];
   // As installed: plugins/<old id>/sidecars/context_monitor/legacy-view.mjs.
-  const installed = pathToFileURL(join('/', 'p', 'plugins', LEGACY_PLUGIN_NAME, 'sidecars', 'context_monitor', 'legacy-view.mjs'));
-  assert.equal(fileURLToPath(new URL(rel, installed)), join('/', 'p', 'plugins', PLUGIN_NAME, 'sidecars', 'context_monitor', 'main.mjs'));
+  // An absolute base (with a drive letter on Windows), so the URL round trip is exact.
+  const plugins = join(tmpdir(), 'p', 'plugins');
+  const installed = pathToFileURL(join(plugins, LEGACY_PLUGIN_NAME, 'sidecars', 'context_monitor', 'legacy-view.mjs'));
+  assert.equal(fileURLToPath(new URL(rel, installed)), join(plugins, PLUGIN_NAME, 'sidecars', 'context_monitor', 'main.mjs'));
 });
 
 test('agy plugin validate --strict accepts the view as a plugin with one sidecar and no hooks', (t) => {
