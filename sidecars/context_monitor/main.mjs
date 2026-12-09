@@ -90,16 +90,18 @@ app.api(
 );
 
 // Session picker: recent sessions plus the one the host hands the pane. The
-// pane keeps the choice itself and asks /api/context for that id.
+// pane keeps the choice itself and asks /api/context for that id. `limit`
+// asks for a longer list and `q` searches all sessions by title or id.
 app.api(
   '/api/sessions',
-  () =>
+  (data) =>
     withParser((parser) => {
       const host = app.config?.conversationId || '';
-      return {
-        current: parser.ID_RE.test(host) ? host : '',
-        sessions: parser.listSessionChoices(),
-      };
+      const { sessions, hasMore } = parser.listSessionChoices({
+        limit: data?.limit,
+        query: typeof data?.q === 'string' ? data.q : '',
+      });
+      return { current: parser.ID_RE.test(host) ? host : '', sessions, hasMore };
     }),
   'GET',
 );

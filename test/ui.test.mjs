@@ -2272,3 +2272,145 @@ test('a host refresh shows a pin change that keeps the same session (VS Code too
   await app.hostRefresh();
   assert.equal(app.$('session-kind').textContent, 'Current');
 });
+
+test('a sidecar with the current session only in its config loads it on boot and on reset', async () => {
+  // Antigravity hands the id to the server (app.config) but not to the page.
+  const app = await bootApp({
+    search: '',
+    sessions: sessionList(),
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  await flush();
+  assert.equal(app.requests.at(-1)?.conversationId, CONV, 'the pane asks for the reported current session');
+  assert.equal(app.hooks.state.resolvedConvId, CONV);
+  assert.equal(app.hooks.state.snapshot?.currentContext, 40_000, 'the overview shows its data');
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+
+  app.$('session-btn').click();
+  await flush();
+  app.$('session-menu').querySelectorAll('.session-opt').find((o) => o.dataset.session === OTHER).click();
+  await flush();
+  assert.equal(app.hooks.state.resolvedConvId, OTHER);
+  assert.equal(app.$('session-label').textContent, 'Write release notes');
+
+  app.$('session-btn').click();
+  await flush();
+  app.$('session-menu').querySelectorAll('.session-opt')[0].click();
+  await flush();
+  assert.equal(app.requests.at(-1).conversationId, CONV, 'Follow current session goes back to it');
+  assert.equal(app.hooks.state.resolvedConvId, CONV);
+  assert.equal(app.hooks.state.snapshot?.conversationId, CONV);
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+  await app.pollNow();
+  assert.equal(app.requests.at(-1).conversationId, CONV, 'later polls stay on it');
+});
+
+test('the session picker pages past the first sessions and searches all of them', async () => {
+  const now = Date.now();
+  // 22 sessions; the host lists `limit` of them, or those matching `q`.
+  const all = Array.from({ length: 22 }, (_, i) => ({
+    id: `${String(i).padStart(8, '0')}-1111-2222-3333-444444444444`,
+    title: i === 21 ? 'Archived migration' : `Task ${i}`,
+    mtimeMs: now - i * 60_000,
+    isSubagent: false,
+  }));
+  const OLDEST = all[21].id;
+  const app = await bootApp({
+    sessions: (req) => {
+      const limit = Number(req.query.limit) || 20;
+      const q = (req.query.q || '').toLowerCase();
+      const hits = all.filter((s) => !q || s.title.toLowerCase().includes(q) || s.id.startsWith(q));
+      return { current: all[0].id, sessions: hits.slice(0, limit), hasMore: hits.length > limit };
+    },
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+
+  app.$('session-btn').click();
+  await flush();
+  assert.equal(app.doc.activeElement, app.$('session-search'), 'opening the menu focuses the search box');
+  assert.equal(app.sessionRequests.at(-1).query.limit, '20');
+  assert.deepEqual(ids(), all.slice(0, 20).map((s) => s.id));
+  assert.equal(more().textContent, 'Show older sessions');
+
+  // "Show more" lists the next page, and keyboard focus lands on its first session.
+  key(app.$('session-search'), 'ArrowUp');
+  assert.equal(app.doc.activeElement, more());
+  more().click();
+  await flush();
+  assert.equal(app.sessionRequests.at(-1).query.limit, '40');
+  assert.deepEqual(ids(), all.map((s) => s.id));
+  assert.equal(more(), null, 'nothing left to show');
+  assert.equal(app.doc.activeElement.dataset.session, all[20].id);
+
+  // A session past the first page can be picked.
+  app.$('session-menu').querySelectorAll('.session-opt').find((o) => o.dataset.session === OLDEST).click();
+  await flush();
+  assert.equal(app.requests.at(-1).conversationId, OLDEST);
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.equal(app.$('session-label').textContent, 'Archived migration');
+
+  // Reopening starts from the first page again; the pin keeps its title though
+  // it is not listed there.
+  app.$('session-btn').click();
+  await flush();
+  assert.equal(app.sessionRequests.at(-1).query.limit, '20');
+  assert.equal(app.$('session-label').textContent, 'Archived migration');
+
+  // Search reaches every session, after a short pause in typing.
+  const search = app.$('session-search');
+  search.value = 'archived';
+  search.dispatchEvent({ type: 'input' });
+  app.timeouts.at(-1).fn();
+  await flush();
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20', q: 'archived' });
+  assert.deepEqual(sessionOpts(app).slice(1), [{ id: OLDEST, title: 'Archived migration', meta: '21m ago', active: true }]);
+  key(search, 'ArrowDown');
+  assert.equal(app.doc.activeElement, app.$('session-menu').querySelectorAll('.session-opt')[0]);
+
+  search.value = 'nothing like this';
+  search.dispatchEvent({ type: 'input' });
+  app.timeouts.at(-1).fn();
+  await flush();
+  assert.deepEqual(ids(), []);
+  assert.equal(app.$('session-menu').querySelector('.session-none').textContent, 'No sessions match');
+
+  // Closing drops the search, so background refreshes list the first page.
+  key(search, 'Escape');
+  assert.equal(search.value, '');
+  assert.equal(app.hooks.state.sessionsQuery, '');
+  await app.hooks.requestSessions();
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20' });
+});
+
+test('on VS Code, the picker drops a pin whose session is gone as soon as the empty snapshot arrives', async () => {
+  let pinned = OTHER;
+  let list = sessionList({ pinned });
+  const app = await bootApp({
+    host: 'vscode',
+    sessions: (req) => {
+      if (req.method === 'POST') pinned = req.body.pinned;
+      return { ...list, pinned };
+    },
+    respond: () => snap({ conversationId: OTHER }),
+  });
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.equal(app.hooks.state.resolvedConvId, OTHER);
+  assert.equal(app.$('session-label').textContent, 'Write release notes');
+
+  // Every transcript is removed: the host drops its pin and pushes an empty snapshot.
+  pinned = '';
+  list = { current: '', sessions: [] };
+  const before = app.sessionRequests.length;
+  app.hooks.applySnapshot({ conversationId: '', etag: 'empty', hasData: false });
+  await flush();
+  assert.equal(app.sessionRequests.length, before + 1, 'the pane re-reads the host pin');
+  assert.equal(app.hooks.state.resolvedConvId, '');
+  assert.equal(app.$('session-menu').classList.contains('hidden'), true, 'without opening the menu');
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.$('session-label').textContent, 'Current session');
+  assert.equal(app.hooks.state.snapshot?.hasData, false, 'the overview clears too');
+});

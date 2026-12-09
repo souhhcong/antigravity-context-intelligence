@@ -167,6 +167,39 @@ test('/api/sessions lists recent sessions newest first with the host session as 
   assert.equal((await api({})).current, '', 'a malformed host id is not reported');
 });
 
+test('/api/sessions pages past the first 20 sessions and searches all of them', async (t) => {
+  const { app, appData } = await loadSidecar(t);
+  const api = app.apis.get('/api/sessions').fn;
+  // 22 sessions, session 0 the newest: 20 fit on the first page.
+  const ids = Array.from({ length: 22 }, (_, i) => `${String(i).padStart(8, '0')}-1111-2222-3333-444444444444`);
+  const now = Date.now();
+  ids.forEach((id, i) => {
+    writeTranscript(appData, id, [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `Task number ${i}${i === 21 ? ' (archived migration)' : ''}` }]);
+    const at = new Date(now - i * 60_000);
+    utimesSync(join(appData, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'), at, at);
+  });
+
+  const first = await api({});
+  assert.deepEqual(first.sessions.map((s) => s.id), ids.slice(0, 20));
+  assert.equal(first.hasMore, true);
+  // The page sends limit as a query-string value.
+  const all = await api({ limit: '40' });
+  assert.deepEqual(all.sessions.map((s) => s.id), ids);
+  assert.equal(all.hasMore, false);
+  assert.equal((await api({ limit: 'junk' })).sessions.length, 20, 'a bad limit falls back to one page');
+
+  // Search reaches the oldest session, by title (any case) or by id prefix.
+  const byTitle = await api({ q: 'ARCHIVED' });
+  assert.deepEqual(byTitle.sessions.map((s) => [s.id, s.title]), [[ids[21], 'Task number 21 (archived migration)']]);
+  assert.equal(byTitle.hasMore, false);
+  assert.deepEqual((await api({ q: '00000020' })).sessions.map((s) => s.id), [ids[20]]);
+  assert.deepEqual((await api({ q: 'no such session' })).sessions, []);
+  // A search with more matches than the limit pages too.
+  const paged = await api({ q: 'task number', limit: '5' });
+  assert.deepEqual(paged.sessions.map((s) => s.id), ids.slice(0, 5));
+  assert.equal(paged.hasMore, true);
+});
+
 // The last parser version before delegation counted only delegated execution
 // turns: it reported earlier planning turns as executor turns after a planner
 // switch, so a panel holding one of its ETags must not be told "unchanged".

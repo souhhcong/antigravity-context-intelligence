@@ -438,7 +438,7 @@ export async function bootApp({
   const updateRequests = [];
   const updateBodies = [];
   // Models /api/sessions: `sessions` is a reply, or a function of
-  // { method, body } returning one (or a promise of one); null answers 404
+  // { method, body, query } returning one (or a promise of one); null answers 404
   // (an older host).
   const sessionRequests = [];
   // Handlers the page registers with sidecar.onRefresh (the host's forceRefresh).
@@ -477,7 +477,11 @@ export async function bootApp({
           return { ok: true, status: 200, json: async () => ({ ...betaStore }) };
         }
         if (parsed.pathname === '/api/sessions') {
-          const req = { method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null };
+          const req = {
+            method: init.method || 'GET',
+            body: init.body ? JSON.parse(init.body) : null,
+            query: Object.fromEntries(parsed.searchParams),
+          };
           sessionRequests.push(req);
           // A function may return a promise, to hold the reply back.
           const data = await (typeof sessions === 'function' ? sessions(req) : sessions);

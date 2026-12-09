@@ -414,10 +414,12 @@ function buildBridgeScript() {
           const reqId = ++reqSeq;
           let etag = '';
           let pathname = '';
+          let query = {};
           try {
             const parsed = new URL(url, 'https://sidecar.local');
             etag = parsed.searchParams.get('etag') || '';
             pathname = parsed.pathname;
+            query = Object.fromEntries(parsed.searchParams);
           } catch {}
           const timer = setTimeout(() => {
             if (pending.has(reqId)) {
@@ -439,7 +441,8 @@ function buildBridgeScript() {
             const method = String((init && init.method) || 'GET').toUpperCase();
             let body = null;
             try { body = init && init.body ? JSON.parse(init.body) : null; } catch {}
-            vscode.postMessage({ type: pathname === '/api/sessions' ? 'sessions' : 'betaConfig', reqId, method, body });
+            if (pathname === '/api/sessions') vscode.postMessage({ type: 'sessions', reqId, method, body, query });
+            else vscode.postMessage({ type: 'betaConfig', reqId, method, body });
             return;
           }
           vscode.postMessage({ type: 'fetchContext', reqId, etag });
@@ -555,10 +558,15 @@ function activate(context) {
     return { id: latestConv.id, title: latestConv.title || '' };
   }
 
-  /** What the pane's session picker shows: recent sessions, the Auto one, and the pin. */
-  function sessionList(parser) {
+  /**
+   * What the pane's session picker shows: recent sessions (`query.limit` of
+   * them, or those matching `query.q`), the Auto one, and the pin.
+   */
+  function sessionList(parser, query) {
     const auto = parser.listRecentConversations({ limit: 1, excludeSubagents: true, budgetMs: SIBLING_BUDGET_MS })[0];
-    return { current: auto ? auto.id : '', pinned: pinnedConvId || '', sessions: parser.listSessionChoices() };
+    const q = query && typeof query === 'object' ? query : {};
+    const { sessions, hasMore } = parser.listSessionChoices({ limit: q.limit, query: typeof q.q === 'string' ? q.q : '' });
+    return { current: auto ? auto.id : '', pinned: pinnedConvId || '', sessions, hasMore };
   }
 
   function applyStatusBar(snap, sessionTitle = '') {
@@ -729,7 +737,7 @@ function activate(context) {
               pinnedConvId = want || null;
               await tick({ force: true });
             }
-            webviewView.webview.postMessage({ type: 'sessionsResult', reqId: msg.reqId, data: sessionList(parser) });
+            webviewView.webview.postMessage({ type: 'sessionsResult', reqId: msg.reqId, data: sessionList(parser, msg.query) });
           } catch (err) {
             webviewView.webview.postMessage({
               type: 'sessionsResult',

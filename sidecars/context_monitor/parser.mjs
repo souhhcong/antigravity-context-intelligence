@@ -1351,21 +1351,51 @@ export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit
   return out;
 }
 
+// Picker titles by transcript path, so searching past the first page does
+// not re-read every transcript's opening on each keystroke. A title comes from
+// the first user prompt, which never changes once written; an empty one is not
+// kept (the prompt may still be on its way).
+const titleCache = new Map();
+
+function cachedConversationTitle(c) {
+  const hit = titleCache.get(c.path);
+  if (hit && hit.ino === c.ino) return hit.title;
+  const title = extractConversationTitle(c.path);
+  if (title) setLruCache(titleCache, c.path, { ino: c.ino, title }, SESSION_TITLE_CACHE_MAX);
+  return title;
+}
+
+export const SESSION_PAGE_SIZE = 20;
+const SESSION_LIMIT_MAX = 500;
+const SESSION_TITLE_CACHE_MAX = 2000;
+
 /**
  * Sessions for the pane's session picker: recent conversations newest first,
  * subagents included but flagged, with only what the picker shows (no file
- * paths). `budgetMs` caps subagent detection as in `listRecentConversations`.
+ * paths). The first `limit` (capped at 500) are returned; `hasMore` says more
+ * exist, so the picker can ask for a longer list. A `query` keeps only
+ * sessions whose title contains it or whose id starts with it (both ignoring
+ * case), searching every transcript rather than just the first page.
+ * `budgetMs` caps subagent detection as in `listRecentConversations`.
  */
-export function listSessionChoices({ appDataDirs, limit = 20, budgetMs = 250 } = {}) {
-  return listRecentConversations({ appDataDirs, limit, excludeSubagents: false, budgetMs }).map(({ id, title, mtimeMs, isSubagent }) => ({
-    id,
-    title: title || '',
-    mtimeMs,
-    isSubagent: Boolean(isSubagent),
-  }));
+export function listSessionChoices({ appDataDirs = findAppDataDirs(), limit = SESSION_PAGE_SIZE, query = '', budgetMs = 250 } = {}) {
+  const max = Math.min(SESSION_LIMIT_MAX, Math.max(1, Math.floor(Number(limit)) || SESSION_PAGE_SIZE));
+  const needle = String(query || '').trim().toLowerCase();
+  const sessions = [];
+  let hasMore = false;
+  for (const c of iterateRecentConversations({ appDataDirs, excludeSubagents: false, budgetMs })) {
+    const title = cachedConversationTitle(c);
+    if (needle && !title.toLowerCase().includes(needle) && !c.id.startsWith(needle)) continue;
+    if (sessions.length >= max) {
+      hasMore = true;
+      break;
+    }
+    sessions.push({ id: c.id, title, mtimeMs: c.mtimeMs, isSubagent: Boolean(c.isSubagent) });
+  }
+  return { sessions, hasMore };
 }
 
-const UPPER_TOKENS =new Set(['gpt', 'o1', 'o3', 'o4', 'ai']);
+const UPPER_TOKENS = new Set(['gpt', 'o1', 'o3', 'o4', 'ai']);
 
 /**
  * Normalize a raw model identifier by lowercasing and stripping effort-level suffixes.

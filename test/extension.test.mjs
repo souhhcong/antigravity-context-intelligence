@@ -221,9 +221,13 @@ test('installed extension activates and shows the latest session on this OS', as
   assert.deepEqual(await res.json(), { quotaPressureNudge: true });
 
   // ...and /api/sessions (the session picker) to its own handler.
-  const sessionsPending = page.sidecar.fetch('/api/sessions', { method: 'POST', body: JSON.stringify({ pinned: ID }) });
+  // The list's page size and search go along as `query`.
+  const sessionsPending = page.sidecar.fetch('/api/sessions?limit=40&q=notes', { method: 'POST', body: JSON.stringify({ pinned: ID }) });
   const sessionsOut = toHost.find((m) => m.type === 'sessions');
-  assert.deepEqual({ ...sessionsOut, reqId: 0 }, { type: 'sessions', reqId: 0, method: 'POST', body: { pinned: ID } });
+  assert.deepEqual(
+    { ...sessionsOut, reqId: 0 },
+    { type: 'sessions', reqId: 0, method: 'POST', body: { pinned: ID }, query: { limit: '40', q: 'notes' } },
+  );
   assert.ok(!toHost.some((m) => m.type === 'fetchContext'));
   onPage({ data: { type: 'sessionsResult', reqId: sessionsOut.reqId, data: { current: ID, pinned: ID, sessions: [] } } });
   assert.deepEqual(await (await sessionsPending).json(), { current: ID, pinned: ID, sessions: [] });
@@ -399,6 +403,14 @@ test('Auto mode stays on the parent session when a subagent transcript is writte
     ],
   );
   assert.ok(list.data.sessions.every((s) => !('path' in s)), 'no file paths reach the page');
+  assert.equal(list.data.hasMore, false);
+
+  // The pane's search and page size reach the list.
+  await send({ type: 'sessions', reqId: 11, method: 'GET', body: null, query: { q: 'parent', limit: '20' } });
+  assert.deepEqual((await reply(11)).data.sessions.map((s) => s.id), [PARENT]);
+  await send({ type: 'sessions', reqId: 12, method: 'GET', body: null, query: { limit: '1' } });
+  const firstPage = (await reply(12)).data;
+  assert.deepEqual([firstPage.sessions.map((s) => s.id), firstPage.hasMore], [[CHILD], true]);
 
   await send({ type: 'sessions', reqId: 2, method: 'POST', body: { pinned: CHILD } });
   assert.equal((await reply(2)).data.pinned, CHILD);
