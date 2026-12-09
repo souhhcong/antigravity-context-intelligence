@@ -31,8 +31,11 @@ export default [
     ignores: [
       'vscode-extension/shared/**',
       'vscode-extension/media/**',
-      // Generated from ui/ when the sidecar starts (legacy-app.mjs); gitignored.
+      // Built from ui/ (which is linted) by npm run build:app.
       'sidecars/context_monitor/app.js',
+      // Playwright's output (gitignored): e2e/server.mjs copies sidecar files there.
+      'e2e/.results/**',
+      'e2e/.report/**',
       '.claude/**',
       '.impeccable/**',
     ],

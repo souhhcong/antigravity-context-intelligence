@@ -12,8 +12,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LEGACY_PLUGIN_NAME, LEGACY_VIEW_DIR, OUR_REPOS } from '../sidecars/context_monitor/migrate.mjs';
 import { PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
 import { repoDir } from './helpers/zip.mjs';
-import { bootApp, uiScripts } from './helpers/dom.mjs';
-import { legacyAppSource } from '../sidecars/context_monitor/legacy-app.mjs';
+import { bootApp } from './helpers/dom.mjs';
+import { paneScript } from '../sidecars/context_monitor/pane-script.mjs';
 
 const VIEW = join(repoDir, LEGACY_VIEW_DIR);
 const json = (...p) => JSON.parse(readFileSync(join(...p), 'utf8'));
@@ -81,8 +81,7 @@ export class Response { constructor(body) { this.body = body; } }
  */
 function installCurrent(dir) {
   const src = join(repoDir, 'sidecars', 'context_monitor');
-  // Not app.js: the sidecar writes it when it starts (legacy-app.mjs).
-  cpSync(src, dir, { recursive: true, filter: (from) => from !== join(src, 'app.js') });
+  cpSync(src, dir, { recursive: true });
   writeFileSync(join(dir, 'migrate.mjs'), 'export function startMigration() { globalThis.__migrationStarts = (globalThis.__migrationStarts || 0) + 1; }\n');
 }
 
@@ -142,7 +141,7 @@ test('an old tab gets the current pane, without a second migration or update che
   assert.ok(app, 'the view started a sidecar app');
   assert.equal(app.running, true);
   assert.equal(app.pages.get('/')(), readFileSync(join(current, 'index.html'), 'utf8'), 'the same pane as new tabs');
-  assert.equal(app.apis.get('GET /ui/core.js')().body, readFileSync(join(current, 'ui', 'core.js'), 'utf8'));
+  assert.equal(app.apis.get('GET /app.js')().body, paneScript(current));
   assert.deepEqual(app.apis.get('GET /api/context')({}), { conversationId: null, hasData: false, etag: 'none' });
 
   const status = await app.apis.get('GET /api/update-status')({ force: '1' });
@@ -175,9 +174,9 @@ test('with Context Intelligence uninstalled, an old tab says so instead of faili
 
 // Tabs saved before the rename are served by a separate process that loaded
 // the plugin's main.mjs when it started, and nothing restarts it on update.
-// One started from a release whose pane was one app.js keeps that release's
-// routes, but reads index.html and app.js from disk on each request.
-test('an old tab served by a process from before ui/ still loads the pane after an update', async (t) => {
+// One started from v1.5.2 keeps that release's routes (/, /styles.css,
+// /app.js), but reads index.html and app.js from disk on each request.
+test('an old tab served by a process from v1.5.2 loads the whole pane as soon as the update lands', async (t) => {
   const { current, view, appData } = installBoth(t);
   const ID = 'dddddddd-1111-2222-3333-444444444444';
   const logs = join(appData, 'brain', ID, '.system_generated', 'logs');
@@ -196,49 +195,38 @@ test('an old tab served by a process from before ui/ still loads the pane after 
   const plugin = join(current, '..', '..');
   rmSync(plugin, { recursive: true, force: true });
   installCurrent(current);
-  for (const f of readdirSync(current)) if (f === 'ui' || f === 'legacy-app.mjs' || f === 'index.html') rmSync(join(current, f), { recursive: true });
+  rmSync(join(current, 'ui'), { recursive: true });
   copyFileSync(join(repoDir, 'test', 'fixtures', 'main-1.5.2.mjs.txt'), join(current, 'main.mjs'));
   const old = await load(join(view, 'legacy-view.mjs'));
   assert.ok(old?.running, 'the old process started');
-  assert.ok(old.apis.has('GET /app.js') && !old.apis.has('GET /ui/core.js'), 'it has the one-app.js routes');
+  const assets = [...old.apis.keys()].filter((k) => !k.includes(' /api/'));
+  assert.deepEqual(assets.sort(), ['GET /app.js', 'GET /styles.css'], 'v1.5.2\'s asset routes');
 
-  // 2. The update replaces the plugin's files; the old process keeps running.
+  // 2. The update replaces the plugin's files. The old process keeps running,
+  //    and nothing else has started yet: no new sidecar has run.
   rmSync(plugin, { recursive: true, force: true });
   installCurrent(current);
 
-  // 3. Antigravity restarts the plugin's own sidecar (not the old tab's).
-  delete process.env.AGY_CTX_LEGACY_VIEW;
-  const own = await load(join(current, 'main.mjs'));
-  assert.equal(own.apis.get('GET /app.js')().body, '', 'the current sidecar serves the ui/ scripts, and /app.js empty');
-
-  // 4. The old tab reloads: each script index.html asks for, as the old process answers it.
+  // 3. The old tab reloads: everything index.html asks for, as the old process answers it.
   const html = old.pages.get('/')();
   assert.equal(html, readFileSync(join(current, 'index.html'), 'utf8'), 'the old process serves the new index.html');
-  const served = [];
-  for (const [, src] of html.matchAll(/<script src="([^"]+)"/g)) {
+  const scripts = [];
+  for (const [, src] of html.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)="([^"]+)"/g)) {
     if (src === '/preload.js') continue; // Antigravity's own
     const route = old.apis.get(`GET ${src}`);
-    if (route) served.push({ file: src.slice(1), code: route().body });
+    assert.ok(route, `the old process serves ${src}`);
+    if (src.endsWith('.js')) scripts.push({ file: src.slice(1), code: route().body });
   }
   assert.deepEqual(
-    served.map((s) => s.file),
+    scripts.map((s) => s.file),
     ['app.js'],
-    'the old process has no /ui/ routes, only /app.js',
   );
-  assert.equal(served[0].code, legacyAppSource(current), 'app.js is the ui/ scripts');
+  assert.equal(scripts[0].code, paneScript(current), 'app.js is ui/ as built now');
 
   const snapshot = await old.apis.get('GET /api/context')({ conversationId: ID });
   assert.equal(snapshot.hasData, true);
-  const pane = await bootApp({ snapshot, search: `?conversationId=${ID}`, scripts: served });
+  const pane = await bootApp({ snapshot, search: `?conversationId=${ID}`, scripts });
   assert.equal(pane.$('content').classList.contains('hidden'), false, 'the pane shows the session');
   assert.equal(pane.$('used-tokens').textContent, '10.0K');
   assert.equal(pane.requests.length, 1, 'it polled once');
-});
-
-test("app.js does nothing where the ui/ scripts loaded", async () => {
-  const code = legacyAppSource(join(repoDir, 'sidecars', 'context_monitor'));
-  const once = await bootApp();
-  const both = await bootApp({ scripts: [...uiScripts(), { file: 'app.js', code }] });
-  assert.equal(both.requests.length, once.requests.length, 'no second poll');
-  assert.equal(both.timeouts.length, once.timeouts.length, 'no second timer');
 });

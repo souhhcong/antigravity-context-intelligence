@@ -196,7 +196,9 @@ test('the opt-in update check is the one network request, and the manual says ho
   const sidecarDir = 'sidecars/context_monitor';
   const NET = /(?<![.\w])fetch\(|\bglobalThis\.fetch\b|['"]node:(?:https?|http2|net|tls|dgram|dns)['"]/;
   const netFiles = [...readdirSync(join(repo, sidecarDir)), ...readdirSync(join(repo, sidecarDir, 'parser')).map((f) => `parser/${f}`)]
-    .filter((f) => /\.m?js$/.test(f))
+    // The sidecar's own (Node) code. The pane's scripts (ui/ and app.js, built
+    // from it) fetch only from the sidecar that serves them.
+    .filter((f) => f.endsWith('.mjs'))
     .filter((f) => NET.test(read(`${sidecarDir}/${f}`)));
   assert.deepEqual(netFiles, ['updates.mjs'], 'only updates.mjs may reach the network');
   const updates = read(`${sidecarDir}/updates.mjs`);

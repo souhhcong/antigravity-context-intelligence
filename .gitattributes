@@ -1,3 +1,5 @@
 .githooks/* text eol=lf
 *.sh text eol=lf
 test/golden/** text eol=lf
+# Built from ui/ by `npm run build:app`: LF everywhere so the staleness check holds, collapsed in PR diffs.
+sidecars/context_monitor/app.js text eol=lf linguist-generated=true

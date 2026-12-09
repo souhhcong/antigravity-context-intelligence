@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
-import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { repoDir } from './zip.mjs';
+import { UI_SCRIPTS } from '../../sidecars/context_monitor/pane-script.mjs';
 
 // A deliberately small DOM: enough of the element/selector/event surface for
 // the pane's scripts (ui/) to boot from the real index.html and render into it, with no
@@ -400,19 +400,16 @@ export class Document {
 }
 
 /**
- * The pane's scripts in the order index.html loads them, with their source.
+ * The pane's scripts in load order (the order /app.js joins them in), with their source.
  * @returns {{ file: string, code: string }[]} `file` relative to the sidecar folder (ui/<name>.js).
  */
 export function uiScripts() {
   const dir = join(repoDir, 'sidecars', 'context_monitor');
-  const html = readFileSync(join(dir, 'index.html'), 'utf-8');
-  const files = [...html.matchAll(/<script src="\/(ui\/[\w-]+\.js)" defer><\/script>/g)].map((m) => m[1]);
-  assert.ok(files.length > 0, 'index.html loads the ui/ scripts');
-  return files.map((file) => ({ file, code: readFileSync(join(dir, file), 'utf-8') }));
+  return UI_SCRIPTS.map((name) => ({ file: `ui/${name}`, code: readFileSync(join(dir, 'ui', name), 'utf-8') }));
 }
 
 /**
- * Boot the pane's real scripts (ui/, in index.html's order) against the real
+ * Boot the pane's real scripts (ui/, in load order) against the real
  * index.html in an isolated VM context.
  *
  * `scripts` replaces the scripts run, as { file, code } in order.

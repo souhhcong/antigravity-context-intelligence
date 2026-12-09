@@ -6,9 +6,12 @@
   <title>Context</title>
   <script src="/preload.js"></script>
   <link rel="stylesheet" href="/styles.css">
-  <!-- The pane's code, in load order. Plain scripts sharing one scope: each
-       sees every earlier file's top-level names, and code that runs while
-       loading may only use those (functions run later may use any file's).
+  <!-- The pane's code: /app.js, the ui/ scripts below in this order inside one
+       function (pane-script.mjs). Each sees every earlier file's top-level
+       names, and code that runs while loading may only use those (functions
+       run later may use any file's). One file, so a process an update didn't
+       restart, which has only the routes of the release it started from,
+       still serves the whole pane.
          core.js           Shared by every UI file: constants, the page state, saved settings, number formatting, fetching from the host, and tab switching.
          compaction.js     The context limit and Compact controls, the turns-left estimate, and the burn and waste hints.
          cache.js          Prompt-cache view: classifying cache misses, the cache TTL controls and the cache section.
@@ -23,22 +26,6 @@
          updates.js        The plugin's update check, banner and in-pane Update (Antigravity only).
          boot.js           Hover tooltips, the test hooks, the host's push and refresh events, and the first poll.
   -->
-  <script src="/ui/core.js" defer></script>
-  <script src="/ui/compaction.js" defer></script>
-  <script src="/ui/cache.js" defer></script>
-  <script src="/ui/sections.js" defer></script>
-  <script src="/ui/history-chart.js" defer></script>
-  <script src="/ui/survival-chart.js" defer></script>
-  <script src="/ui/render.js" defer></script>
-  <script src="/ui/cards.js" defer></script>
-  <script src="/ui/sessions.js" defer></script>
-  <script src="/ui/chart-hover.js" defer></script>
-  <script src="/ui/beta.js" defer></script>
-  <script src="/ui/updates.js" defer></script>
-  <script src="/ui/boot.js" defer></script>
-  <!-- Empty from this sidecar. A Context tab saved before the rename may be
-       served by an older process that has no /ui/ routes; it serves the whole
-       pane here instead (see legacy-app.mjs). -->
   <script src="/app.js" defer></script>
 </head>
 <body>

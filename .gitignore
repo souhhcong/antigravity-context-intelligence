@@ -8,9 +8,7 @@ node_modules/
 vscode-extension/shared/
 vscode-extension/media/index.html
 vscode-extension/media/styles.css
-vscode-extension/media/ui/
+vscode-extension/media/app.js
 vscode-extension/media/logo.svg
 e2e/.results/
 e2e/.report/
-# Written by the sidecar at start for older legacy-view processes (sidecars/context_monitor/legacy-app.mjs).
-sidecars/context_monitor/app.js
