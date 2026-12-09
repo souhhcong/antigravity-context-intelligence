@@ -43,8 +43,8 @@ jobs:
     env:
       SESSION_ID: dddddddd-1111-2222-3333-444444444444
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -65,7 +65,7 @@ jobs:
       # The Ubuntu 24.04 image already ships curl, ca-certificates and xz-utils
       # (used below); listing them as additional-packages only adds an
       # apt-get update + upgrade (~30s).
-      - uses: Vampire/setup-wsl@v7
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
         with:
           distribution: Ubuntu-24.04
 
