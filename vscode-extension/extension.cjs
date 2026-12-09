@@ -808,6 +808,11 @@ function activate(context) {
       if (!picked) return;
       pinnedConvId = picked.id || null;
       await tick({ force: true });
+      // The pane's session picker re-reads the pin on refresh. The tracked
+      // session may not change (pinning the current Auto session, or going
+      // back to Auto from it), so a new snapshot alone would not tell it.
+      // A hidden pane is refreshed when it is shown again.
+      if (webviewVisible()) webviewViewRef.webview.postMessage({ type: 'forceRefresh' });
     }),
   );
 

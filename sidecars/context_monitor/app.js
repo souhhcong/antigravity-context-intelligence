@@ -3703,6 +3703,11 @@
   }
 
   function renderSessionMenu() {
+    // A refresh can land while the user is moving through the open menu:
+    // keep keyboard focus on the same session (or the nearest one left).
+    const focused = sessionMenu.contains(document.activeElement) ? document.activeElement.closest?.('.session-opt') : null;
+    const focusedId = focused ? focused.dataset.session || '' : null;
+    const focusedIdx = focused ? [...sessionMenu.querySelectorAll('.session-opt')].indexOf(focused) : -1;
     sessionMenu.innerHTML = '';
     const current = followedConv();
     sessionMenu.append(
@@ -3716,6 +3721,10 @@
       const meta = [fmtAgo(s.mtimeMs), s.isSubagent ? 'subagent' : '', s.id === current ? 'current' : ''].filter(Boolean).join(' · ');
       sessionMenu.append(sessionOption(s.id, s.title || s.id.slice(0, 8), meta, s.id === state.pickedConv));
     }
+    if (focusedId === null) return;
+    const opts = [...sessionMenu.querySelectorAll('.session-opt')];
+    const target = opts.find((o) => (o.dataset.session || '') === focusedId) || opts[Math.min(focusedIdx, opts.length - 1)] || sessionBtn;
+    target.focus?.();
   }
 
   function applySessions(data) {

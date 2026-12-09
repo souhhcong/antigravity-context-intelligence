@@ -438,8 +438,11 @@ export async function bootApp({
   const updateRequests = [];
   const updateBodies = [];
   // Models /api/sessions: `sessions` is a reply, or a function of
-  // { method, body } returning one; null answers 404 (an older host).
+  // { method, body } returning one (or a promise of one); null answers 404
+  // (an older host).
   const sessionRequests = [];
+  // Handlers the page registers with sidecar.onRefresh (the host's forceRefresh).
+  const refreshHandlers = [];
   let current = snapshot;
   const timeouts = [];
   const intervals = [];
@@ -462,6 +465,7 @@ export async function bootApp({
     },
     sidecar: {
       host,
+      onRefresh: (cb) => refreshHandlers.push(cb),
       fetch: async (url, init = {}) => {
         const parsed = new URL(url, 'http://local');
         if (parsed.pathname === '/api/beta-config') {
@@ -475,7 +479,8 @@ export async function bootApp({
         if (parsed.pathname === '/api/sessions') {
           const req = { method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null };
           sessionRequests.push(req);
-          const data = typeof sessions === 'function' ? sessions(req) : sessions;
+          // A function may return a promise, to hold the reply back.
+          const data = await (typeof sessions === 'function' ? sessions(req) : sessions);
           if (!data) return { ok: false, status: 404, json: async () => ({}) };
           return { ok: true, status: 200, json: async () => structuredClone(data) };
         }
@@ -552,6 +557,11 @@ export async function bootApp({
     $: (id) => doc.getElementById(id),
     setSnapshot(next) {
       current = next;
+    },
+    /** Run the page's onRefresh handlers, as a host forceRefresh would. */
+    async hostRefresh() {
+      for (const cb of refreshHandlers) cb();
+      await flush();
     },
     async pollNow() {
       await hooks.poll();

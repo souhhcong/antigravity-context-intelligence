@@ -2203,3 +2203,72 @@ test('on a host that keeps the pin (VS Code), the picker shows it and sends chan
   assert.equal(app.$('session-kind').textContent, 'Pinned');
   assert.equal(app.$('session-label').textContent, 'Check the build');
 });
+
+test('a session list refresh landing mid-navigation keeps keyboard focus in the menu', async () => {
+  let hold = null;
+  const app = await bootApp({
+    snapshot: snap(),
+    sessions: () => {
+      if (!hold) return sessionList();
+      return new Promise((resolve) => {
+        hold.resolve = resolve;
+      });
+    },
+  });
+  const btn = app.$('session-btn');
+  const focusedId = () => app.doc.activeElement?.dataset?.session;
+  const opts = () => app.$('session-menu').querySelectorAll('.session-opt');
+
+  // Opening asks for a fresh list; it is held back while the user navigates.
+  hold = {};
+  btn.click();
+  await flush();
+  key(btn, 'ArrowDown');
+  key(opts()[0], 'ArrowDown');
+  assert.equal(focusedId(), CHILD);
+  const before = opts()[1];
+
+  hold.resolve(sessionList());
+  await flush();
+  assert.notEqual(opts()[1], before, 'the menu was rebuilt');
+  assert.equal(focusedId(), CHILD, 'focus stays on the same session');
+  key(app.doc.activeElement, 'ArrowDown');
+  assert.equal(focusedId(), CONV, 'navigation carries on');
+
+  // The focused session drops out of the list: focus moves to a remaining option.
+  hold = {};
+  btn.click();
+  btn.click();
+  await flush();
+  key(btn, 'ArrowUp');
+  assert.equal(focusedId(), OTHER);
+  const shorter = sessionList();
+  shorter.sessions = shorter.sessions.filter((s) => s.id !== OTHER);
+  hold.resolve(shorter);
+  await flush();
+  assert.equal(app.doc.activeElement, opts().at(-1));
+  assert.equal(focusedId(), CONV);
+  assert.equal(app.$('session-menu').classList.contains('hidden'), false);
+});
+
+test('a host refresh shows a pin change that keeps the same session (VS Code toolbar)', async () => {
+  let pinned = '';
+  const app = await bootApp({
+    host: 'vscode',
+    sessions: () => sessionList({ pinned }),
+    respond: () => snap({ conversationId: CONV }),
+  });
+  assert.equal(app.$('session-kind').textContent, 'Current');
+
+  // The toolbar pins the session Auto is already on: same snapshot, new mode.
+  pinned = CONV;
+  await app.hostRefresh();
+  assert.equal(app.hooks.state.resolvedConvId, CONV);
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+
+  // ...and back to Auto while that session is still the latest.
+  pinned = '';
+  await app.hostRefresh();
+  assert.equal(app.$('session-kind').textContent, 'Current');
+});

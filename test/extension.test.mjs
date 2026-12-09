@@ -410,4 +410,27 @@ test('Auto mode stays on the parent session when a subagent transcript is writte
   await send({ type: 'sessions', reqId: 4, method: 'POST', body: { pinned: '' } });
   assert.equal((await reply(4)).data.pinned, '');
   assert.equal(calls.statusBar.text, '$(warning) 60% · 600.0K/1M', 'reset goes back to Auto');
+
+  // The toolbar pins the session Auto is already on, then goes back to Auto:
+  // the tracked session never changes, so the open pane is told to refresh
+  // and re-reads the pin.
+  const refreshes = () => posted.filter((m) => m.type === 'forceRefresh').length;
+  const before = refreshes();
+  vscode.window.showQuickPick = async (items) => items.find((it) => it.id === PARENT);
+  await calls.commands.get('antigravityContextMonitor.selectSession')();
+  assert.equal(refreshes(), before + 1);
+  await send({ type: 'sessions', reqId: 5, method: 'GET', body: null });
+  assert.equal((await reply(5)).data.pinned, PARENT);
+
+  vscode.window.showQuickPick = async (items) => items.find((it) => it.id === '');
+  await calls.commands.get('antigravityContextMonitor.selectSession')();
+  assert.equal(refreshes(), before + 2);
+  await send({ type: 'sessions', reqId: 6, method: 'GET', body: null });
+  assert.equal((await reply(6)).data.pinned, '');
+  assert.equal(calls.statusBar.text, '$(warning) 60% · 600.0K/1M');
+
+  // A cancelled pick changes nothing and sends nothing.
+  vscode.window.showQuickPick = async () => undefined;
+  await calls.commands.get('antigravityContextMonitor.selectSession')();
+  assert.equal(refreshes(), before + 2);
 });
