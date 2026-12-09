@@ -47,6 +47,7 @@ jobs:
           node --check sidecars/context_monitor/parser.mjs
           node --check sidecars/context_monitor/main.mjs
           node --check sidecars/context_monitor/app.js
+          node --check legacy-view/sidecars/context_monitor/legacy-view.mjs
           node --check skills/context-intelligence/scripts/inspect.mjs
           node --check bench/run-bench.mjs
           node --check hooks/context-hooks.mjs

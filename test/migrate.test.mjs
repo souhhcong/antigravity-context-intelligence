@@ -1,15 +1,17 @@
 // Moving an install made under the old id (context-monitor) to the
 // current one: which old copies it may touch, the settings rewrite, the
-// plugin_data copy, and the agy disable -> uninstall sequence.
+// plugin_data copy, the agy disable -> uninstall sequence, and the view-only
+// plugin (legacy-view/) installed under the old id afterwards.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   LEGACY_PLUGIN_NAME,
+  LEGACY_VIEW_DIR,
   OUR_REPOS,
   RETRY_MS,
   copyPluginData,
@@ -26,6 +28,7 @@ import {
 } from '../sidecars/context_monitor/migrate.mjs';
 import { findAgyBinary } from '../sidecars/context_monitor/parser.mjs';
 import { PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
+import { repoDir } from './helpers/zip.mjs';
 
 const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
 
@@ -38,6 +41,7 @@ function setup(t, { legacy = 'ours' } = {}) {
   mkdirSync(join(root, 'cli'), { recursive: true });
   writeFileSync(join(root, 'plugin.json'), JSON.stringify({ name: PLUGIN_NAME, version: '2.0.0', repository: OUR_REPOS[0] }));
   writeFileSync(join(root, 'cli', 'statusline.mjs'), '');
+  cpSync(join(repoDir, LEGACY_VIEW_DIR), join(root, LEGACY_VIEW_DIR), { recursive: true });
   const old = legacyPath({ home });
   if (legacy === 'ours' || legacy === 'ours-old-url' || legacy === 'foreign') {
     mkdirSync(join(old, 'cli'), { recursive: true });
@@ -53,7 +57,10 @@ function setup(t, { legacy = 'ours' } = {}) {
   return { home, root, old };
 }
 
-/** agy stand-in: records each call; `uninstall` removes the old folder like agy does. */
+/**
+ * agy stand-in: records each call; `uninstall` removes the old folder and
+ * `install <dir>` copies a folder to plugins/<its plugin.json name>, like agy does.
+ */
 function fakeAgy({ home, fail = {} }) {
   const calls = [];
   const execFileImpl = (bin, args, opts, cb) => {
@@ -62,10 +69,20 @@ function fakeAgy({ home, fail = {} }) {
     const verb = args[1];
     if (fail[verb]) return setImmediate(() => cb(new Error(fail[verb]), '', fail[verb]));
     if (verb === 'uninstall') rmSync(legacyPath({ home }), { recursive: true, force: true });
+    if (verb === 'install') {
+      const { name } = JSON.parse(readFileSync(join(args[2], 'plugin.json'), 'utf8'));
+      const dest = join(home, '.gemini', 'config', 'plugins', name);
+      rmSync(dest, { recursive: true, force: true });
+      cpSync(args[2], dest, { recursive: true });
+    }
     return setImmediate(() => cb(null, verb === 'uninstall' ? `Uninstalled plugin "${args[2]}"` : '', ''));
   };
   return { calls, execFileImpl };
 }
+
+/** The agy calls that end every move: the view-only plugin goes in under the old id. */
+const viewCalls = (root) => [`plugin install ${join(root, LEGACY_VIEW_DIR)}`, `plugin enable ${LEGACY_PLUGIN_NAME}`];
+const MOVE_CALLS = (root) => [`plugin disable ${LEGACY_PLUGIN_NAME}`, `plugin uninstall ${LEGACY_PLUGIN_NAME}`, ...viewCalls(root)];
 
 const USER_STATUSLINE =
   'node -e "const fs=require(\'fs\'),p=process.argv[1];if(fs.existsSync(p))import(require(\'url\').pathToFileURL(p).href).catch(()=>{})" "/Users/u/.gemini/config/plugins/context-monitor/cli/statusline.mjs"';
@@ -183,7 +200,7 @@ test('copyPluginData copies each app\'s old plugin_data without overwriting', (t
   assert.equal(readFileSync(kept, 'utf8'), 'new', 'state the new copy already wrote wins');
 });
 
-test('runMigration disables, copies, repoints the statusline, then uninstalls the old copy', async (t) => {
+test('runMigration disables, copies, repoints the statusline, then swaps the old copy for the view', async (t) => {
   const { home, root, old } = setup(t);
   mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
   const settings = join(home, '.gemini', 'antigravity-cli', 'settings.json');
@@ -191,11 +208,14 @@ test('runMigration disables, copies, repoints the statusline, then uninstalls th
   const agy = fakeAgy({ home });
   const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
   assert.equal(res.status, 'done', res.detail);
-  assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`, `plugin uninstall ${LEGACY_PLUGIN_NAME}`]);
-  assert.equal(existsSync(old), false);
+  assert.deepEqual(agy.calls, MOVE_CALLS(root));
+  assert.equal(existsSync(join(old, 'cli')), false, 'the old install is gone');
+  assert.equal(legacyKind({ root, home }), 'view', 'the view-only plugin took its place');
   assert.equal(existsSync(join(root, 'plugin.json')), true, 'the current copy is untouched');
   assert.match(JSON.parse(readFileSync(settings, 'utf8')).statusLine.command, /plugins[\\/]context-intelligence[\\/]cli[\\/]statusline\.mjs/);
-  assert.equal(JSON.parse(readFileSync(statePath({ home }), 'utf8')).status, 'done');
+  const state = JSON.parse(readFileSync(statePath({ home }), 'utf8'));
+  assert.equal(state.status, 'done');
+  assert.equal(state.legacyView, true);
   assert.equal(needsMigration({ root, home, nowMs: 5 + RETRY_MS, env: {} }), false, 'nothing left to move');
 });
 
@@ -539,7 +559,7 @@ test('findAgyBinary finds the desktop binary in ~/.gemini/bin and runMigration u
   };
   const res = await runMigration({ root, home, env: {}, execFileImpl, nowMs: 5 });
   assert.equal(res.status, 'done', res.detail);
-  assert.deepEqual(bins, [desktopBin, desktopBin]);
+  assert.deepEqual(bins, [desktopBin, desktopBin, desktopBin, desktopBin]);
 });
 
 test('migrateSettings and runMigration keep the old copy disabled when a custom target is missing', async (t) => {
@@ -632,7 +652,8 @@ test('paths outside the active home install are left untouched and do not block 
   const agy = fakeAgy({ home });
   const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
   assert.equal(res.status, 'done', res.detail);
-  assert.equal(existsSync(old), false);
+  assert.equal(legacyKind({ root, home }), 'view');
+  assert.equal(existsSync(join(old, 'cli')), false);
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).statusLine.command, externalCmd, 'external path survives migration');
 
   // A command referencing both the active home and an external tree rewrites only the active home path.
@@ -699,8 +720,9 @@ test('in-place git checkouts are skipped, while clean agy shallow clones migrate
     const agy = fakeAgy({ home });
     const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
     assert.equal(res.status, 'done', res.detail);
-    assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`, `plugin uninstall ${LEGACY_PLUGIN_NAME}`]);
-    assert.equal(existsSync(old), false);
+    assert.deepEqual(agy.calls, MOVE_CALLS(root));
+    assert.equal(existsSync(join(old, '.git')), false);
+    assert.equal(legacyKind({ root, home }), 'view');
   }
 
   // An agy-managed shallow clone with local uncommitted edits is preserved.
@@ -926,4 +948,81 @@ test('a replacement script symlinked back into the old install is rejected', { s
   assert.equal(res.status, 'waiting', res.detail);
   assert.deepEqual(agy.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`]);
   assert.equal(existsSync(join(old, 'cli', 'statusline.mjs')), true);
+});
+
+test('an install a previous version already moved gets the view under the old id once', async (t) => {
+  // v1.5.0 uninstalled the old copy and recorded this, leaving saved tabs
+  // that name context-monitor/context_monitor with nothing to open them.
+  const { home, root, old } = setup(t, { legacy: 'none' });
+  const prev = { status: 'done', detail: 'moved from context-monitor to context-intelligence', steps: [], lastAttemptMs: 5, from: LEGACY_PLUGIN_NAME, to: PLUGIN_NAME };
+  writeFileSync(statePath({ home }), JSON.stringify(prev));
+  assert.equal(needsMigration({ root, home, nowMs: 6, env: {} }), false, 'still throttled by the last attempt');
+  assert.equal(needsMigration({ root, home, nowMs: 5 + RETRY_MS, env: {} }), true);
+  assert.equal(needsMigration({ root, home, nowMs: 5 + RETRY_MS, env: { AGY_CTX_NO_MIGRATE: '1' } }), false);
+  assert.equal(needsMigration({ root: join(home, 'elsewhere'), home, nowMs: 5 + RETRY_MS, env: {} }), false, 'only the current install');
+
+  const agy = fakeAgy({ home });
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 + RETRY_MS });
+  assert.equal(res.status, 'done', res.detail);
+  assert.deepEqual(agy.calls, viewCalls(root), 'nothing else to disable, copy or uninstall');
+  assert.equal(legacyKind({ root, home }), 'view');
+  assert.equal(existsSync(join(old, 'sidecars', 'context_monitor', 'legacy-view.mjs')), true);
+  assert.equal(JSON.parse(readFileSync(statePath({ home }), 'utf8')).legacyView, true);
+  assert.equal(needsMigration({ root, home, nowMs: 5 + 3 * RETRY_MS, env: {} }), false, 'done');
+
+  // Uninstalled by the user afterwards: it stays uninstalled.
+  rmSync(old, { recursive: true, force: true });
+  assert.equal(needsMigration({ root, home, nowMs: 5 + 3 * RETRY_MS, env: {} }), false);
+  const again = fakeAgy({ home });
+  assert.equal((await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: again.execFileImpl, nowMs: 5 + 3 * RETRY_MS })).status, 'skipped');
+  assert.deepEqual(again.calls, []);
+});
+
+test('the view goes in only for someone who had the old id', async (t) => {
+  // A fresh install, or one whose old copy was never ours to move.
+  for (const state of [null, { status: 'skipped', detail: 'old copy is foreign', from: LEGACY_PLUGIN_NAME, to: PLUGIN_NAME, lastAttemptMs: 1 }]) {
+    const { home, root } = setup(t, { legacy: 'none' });
+    if (state) writeFileSync(statePath({ home }), JSON.stringify(state));
+    assert.equal(needsMigration({ root, home, nowMs: 5 + RETRY_MS, env: {} }), false, JSON.stringify(state));
+    const agy = fakeAgy({ home });
+    const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 + RETRY_MS });
+    assert.equal(res.status, 'skipped');
+    assert.deepEqual(agy.calls, []);
+  }
+  // In place already: nothing to do.
+  const { home, root, old } = setup(t, { legacy: 'none' });
+  cpSync(join(root, LEGACY_VIEW_DIR), old, { recursive: true });
+  assert.equal(legacyKind({ root, home }), 'view');
+  assert.equal(needsMigration({ root, home, nowMs: 5, env: {} }), false);
+  // A copy of the view that names another repository is someone else's.
+  const manifest = JSON.parse(readFileSync(join(old, 'plugin.json'), 'utf8'));
+  writeFileSync(join(old, 'plugin.json'), JSON.stringify({ ...manifest, repository: 'https://github.com/someone-else/x', homepage: '' }));
+  assert.equal(legacyKind({ root, home }), 'foreign');
+});
+
+test('a view that fails to install or enable is retried, and the old copy stays gone', async (t) => {
+  const { home, root, old } = setup(t);
+  const installFails = fakeAgy({ home, fail: { install: 'disk full' } });
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: installFails.execFileImpl, nowMs: 5 });
+  assert.equal(res.status, 'failed');
+  assert.match(res.detail, /agy plugin install .*legacy-view failed: disk full/);
+  assert.equal(res.moved, true);
+  assert.deepEqual(installFails.calls, [`plugin disable ${LEGACY_PLUGIN_NAME}`, `plugin uninstall ${LEGACY_PLUGIN_NAME}`, `plugin install ${join(root, LEGACY_VIEW_DIR)}`], 'never enables what is not there');
+  assert.equal(existsSync(old), false);
+  assert.equal(needsMigration({ root, home, nowMs: 6, env: {} }), false, 'throttled');
+  assert.equal(needsMigration({ root, home, nowMs: 5 + RETRY_MS, env: {} }), true, 'retried later');
+
+  const enableFails = fakeAgy({ home, fail: { enable: 'nope' } });
+  const res2 = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: enableFails.execFileImpl, nowMs: 5 + RETRY_MS });
+  assert.equal(res2.status, 'failed');
+  assert.match(res2.detail, /agy plugin enable context-monitor failed/);
+  assert.deepEqual(enableFails.calls, viewCalls(root));
+  // The view is installed but disabled: the next attempt only enables it.
+  assert.equal(legacyKind({ root, home }), 'view');
+  assert.equal(needsMigration({ root, home, nowMs: 5 + 2 * RETRY_MS, env: {} }), true);
+  const agy = fakeAgy({ home });
+  const res3 = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 + 2 * RETRY_MS });
+  assert.equal(res3.status, 'done', res3.detail);
+  assert.deepEqual(agy.calls, [`plugin enable ${LEGACY_PLUGIN_NAME}`]);
+  assert.equal(needsMigration({ root, home, nowMs: 5 + 4 * RETRY_MS, env: {} }), false);
 });
