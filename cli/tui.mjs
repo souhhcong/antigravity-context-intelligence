@@ -40,7 +40,10 @@ import {
   fmtRelTime,
   fmtTok,
   fmtUsd,
-  forEachCliFlag,
+  cliUsage,
+  HELP_FLAG,
+  nonEmpty,
+  parseCliFlags,
   formatPresetLabel,
   friendlyAppLabel,
   isDirectEntrypoint,
@@ -70,8 +73,43 @@ const SIBLING_BUDGET_MS = 25;
 const MODEL_COLORS = [69, 208, 135, 77, 38];
 
 /** @param {string[]} [argv] */
+/** @type {import('./shared.mjs').CliFlag[]} */
+const FLAGS = [
+  {
+    names: ['-c', '--conversation'], key: 'conversation', arg: '<id>', help: 'Pin a conversation UUID (default: auto-follow)',
+    parse: (id) => {
+      if (id && id !== 'auto' && !ID_RE.test(id)) throw new Error(`Invalid --conversation UUID "${id}"`);
+      return id === 'auto' ? '' : id;
+    },
+  },
+  { names: ['-d', '--app-data-dir'], key: 'appDataDirs', repeat: true, parse: nonEmpty('--app-data-dir value'), arg: '<dir>', help: 'Add/override Antigravity app data dir (repeatable)' },
+  { names: ['--app'], key: 'app', parse: (v) => nonEmpty('--app value')(v.toLowerCase()), arg: '<name>', help: 'Filter app dirs: all (default), cli, app, ide' },
+  {
+    names: ['--tab'], key: 'tab', arg: '<name>', help: 'Initial tab: overview (default), history, cache, settings',
+    parse: (raw) => {
+      const val = raw.toLowerCase();
+      if (!VALID_TABS.has(val)) throw new Error(`Invalid --tab "${val}" (expected overview, history, cache, or settings)`);
+      return val;
+    },
+  },
+  {
+    names: ['--interval'], key: 'interval', arg: '<ms>', help: 'Poll interval in ms (default: 1000, range: 250-60000)',
+    parse: (raw) => {
+      if (!/^\d+$/.test(raw) || Number(raw) < 250 || Number(raw) > 60_000) {
+        throw new Error(`Invalid --interval "${raw}" (expected integer 250-60000 ms)`);
+      }
+      return Number(raw);
+    },
+  },
+  { names: ['--no-color'], key: 'color', value: false, help: 'Disable ANSI colors' },
+  { names: ['--color'], key: 'color' },
+  { names: ['--once'], key: 'once', help: 'Render one frame to stdout and exit' },
+  HELP_FLAG,
+];
+
+/** @param {string[]} [argv] */
 export function parseArgs(argv = [], { env = process.env } = {}) {
-  const opts = {
+  return parseCliFlags(argv, {
     conversation: '',
     appDataDirs: /** @type {string[]} */ ([]),
     app: 'all',
@@ -80,67 +118,16 @@ export function parseArgs(argv = [], { env = process.env } = {}) {
     color: !env?.NO_COLOR,
     once: false,
     help: false,
-  };
-
-  forEachCliFlag(argv, (flag, takeValue, arg) => {
-    if (flag === '--help' || flag === '-h') {
-      opts.help = true;
-    } else if (flag === '--once') {
-      opts.once = true;
-    } else if (flag === '--no-color') {
-      opts.color = false;
-    } else if (flag === '--color') {
-      opts.color = true;
-    } else if (flag === '--conversation' || flag === '-c') {
-      const id = takeValue().trim();
-      if (id && id !== 'auto' && !ID_RE.test(id)) {
-        throw new Error(`Invalid --conversation UUID "${id}"`);
-      }
-      opts.conversation = id === 'auto' ? '' : id;
-    } else if (flag === '--app-data-dir' || flag === '-d') {
-      const dir = takeValue().trim();
-      if (!dir) throw new Error('Invalid --app-data-dir value');
-      opts.appDataDirs.push(dir);
-    } else if (flag === '--app') {
-      const val = takeValue().trim().toLowerCase();
-      if (!val) throw new Error('Invalid --app value');
-      opts.app = val;
-    } else if (flag === '--tab') {
-      const val = takeValue().trim().toLowerCase();
-      if (!VALID_TABS.has(val)) {
-        throw new Error(`Invalid --tab "${val}" (expected overview, history, cache, or settings)`);
-      }
-      opts.tab = val;
-    } else if (flag === '--interval') {
-      const raw = takeValue().trim();
-      if (!/^\d+$/.test(raw) || Number(raw) < 250 || Number(raw) > 60_000) {
-        throw new Error(`Invalid --interval "${raw}" (expected integer 250-60000 ms)`);
-      }
-      opts.interval = Number(raw);
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
-  });
-  return opts;
+  }, FLAGS);
 }
 
 export function usageText() {
-  return [
+  return cliUsage([
     'Usage: tui.mjs [options]',
     '',
     'Interactive companion TUI for Antigravity CLI (4 tabs: Overview, History, Cache, Settings).',
     'Auto-follows the active agy terminal via the /statusline session beacon or latest transcript.',
-    '',
-    'Options:',
-    '  -c, --conversation <id>     Pin a conversation UUID (default: auto-follow)',
-    '  -d, --app-data-dir <dir>    Add/override Antigravity app data dir (repeatable)',
-    '      --app <name>            Filter app dirs: all (default), cli, app, ide',
-    '      --tab <name>            Initial tab: overview (default), history, cache, settings',
-    '      --interval <ms>         Poll interval in ms (default: 1000, range: 250-60000)',
-    '      --no-color              Disable ANSI colors',
-    '      --once                  Render one frame to stdout and exit',
-    '  -h, --help                  Show this help',
-  ].join('\n');
+  ], FLAGS);
 }
 
 /**

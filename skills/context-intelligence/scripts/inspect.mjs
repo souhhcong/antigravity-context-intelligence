@@ -23,7 +23,9 @@ import {
   fmtPct,
   fmtTok,
   fmtUsd as sharedFmtUsd,
-  forEachCliFlag,
+  cliUsage,
+  HELP_FLAG,
+  parseCliFlags,
   isDirectEntrypoint,
 } from '../../../cli/shared.mjs';
 
@@ -79,8 +81,43 @@ function parseTokenCount(raw) {
 /**
  * @param {string[]} [argv]
  */
+/** @type {import('../../../cli/shared.mjs').CliFlag[]} */
+const FLAGS = [
+  { names: ['-c', '--conversation'], key: 'conversation', parse: (v) => v, arg: '<id>', help: 'Conversation UUID (recommended inside sandbox)' },
+  { names: ['-d', '--app-data-dir'], key: 'appDataDirs', repeat: true, parse: (v) => v || undefined, arg: '<dir>', help: 'Antigravity app data dir (e.g. ~/.gemini/antigravity)' },
+  { names: ['-t', '--transcript'], key: 'transcript', parse: (v) => v, arg: '<path>', help: 'Direct path to transcript_full.jsonl or transcript.jsonl' },
+  {
+    names: ['-s', '--section'], key: 'section', arg: '<name>', help: 'summary (default), hogs, waste, cache, compaction, subagents, cost, all',
+    parse: (raw) => {
+      const sec = raw.toLowerCase();
+      if (!SECTIONS.has(sec)) throw new Error(`Invalid section "${sec}". Expected one of: ${[...SECTIONS].join(', ')}`);
+      return sec;
+    },
+  },
+  {
+    names: ['--limit'], key: 'limit', arg: '<tokens>', help: 'Override context window ceiling (e.g. 200k, 1m)',
+    parse: (raw) => {
+      const n = parseTokenCount(raw);
+      if (!Number.isFinite(n) || n <= 0) throw new Error('Invalid --limit value (expected positive token count like 200k)');
+      return n;
+    },
+  },
+  {
+    names: ['--turns'], key: 'turns', arg: '<n>', help: 'Include last N turns (with --json or --section all)',
+    parse: (raw) => {
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 0) throw new Error('Invalid --turns value (expected non-negative integer)');
+      return n;
+    },
+  },
+  { names: ['--json'], key: 'json', help: 'Output compact JSON' },
+  { names: ['--no-siblings'], key: 'noSiblings', help: 'Skip cross-session sibling learning' },
+  HELP_FLAG,
+];
+
+/** @param {string[]} [argv] */
 export function parseArgs(argv = []) {
-  const opts = {
+  return parseCliFlags(argv, {
     conversation: '',
     appDataDirs: /** @type {string[]} */ ([]),
     transcript: '',
@@ -90,60 +127,15 @@ export function parseArgs(argv = []) {
     turns: 0,
     noSiblings: false,
     help: false,
-  };
-
-  forEachCliFlag(argv, (flag, takeValue, arg) => {
-    if (flag === '--help' || flag === '-h') {
-      opts.help = true;
-    } else if (flag === '--json') {
-      opts.json = true;
-    } else if (flag === '--no-siblings') {
-      opts.noSiblings = true;
-    } else if (flag === '--conversation' || flag === '-c') {
-      opts.conversation = takeValue().trim();
-    } else if (flag === '--app-data-dir' || flag === '-d') {
-      const dir = takeValue().trim();
-      if (dir) opts.appDataDirs.push(dir);
-    } else if (flag === '--transcript' || flag === '-t') {
-      opts.transcript = takeValue().trim();
-    } else if (flag === '--section' || flag === '-s') {
-      const sec = takeValue().trim().toLowerCase();
-      if (!SECTIONS.has(sec)) {
-        throw new Error(`Invalid section "${sec}". Expected one of: ${[...SECTIONS].join(', ')}`);
-      }
-      opts.section = sec;
-    } else if (flag === '--limit') {
-      const n = parseTokenCount(takeValue());
-      if (!Number.isFinite(n) || n <= 0) throw new Error('Invalid --limit value (expected positive token count like 200k)');
-      opts.limit = n;
-    } else if (flag === '--turns') {
-      const n = Number(takeValue());
-      if (!Number.isInteger(n) || n < 0) throw new Error('Invalid --turns value (expected non-negative integer)');
-      opts.turns = n;
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
-  });
-  return opts;
+  }, FLAGS);
 }
 
 export function usageText() {
-  return [
+  return cliUsage([
     'Usage: inspect.mjs [options]',
     '',
     'Inspect live Antigravity session context, cache, compaction timing, waste, cost, and subagents.',
-    '',
-    'Options:',
-    '  -c, --conversation <id>     Conversation UUID (recommended inside sandbox)',
-    '  -d, --app-data-dir <dir>    Antigravity app data dir (e.g. ~/.gemini/antigravity)',
-    '  -t, --transcript <path>     Direct path to transcript_full.jsonl or transcript.jsonl',
-    '  -s, --section <name>        summary (default), hogs, waste, cache, compaction, subagents, cost, all',
-    '      --limit <tokens>        Override context window ceiling (e.g. 200k, 1m)',
-    '      --turns <n>             Include last N turns (with --json or --section all)',
-    '      --json                  Output compact JSON',
-    '      --no-siblings           Skip cross-session sibling learning',
-    '  -h, --help                  Show this help',
-  ].join('\n');
+  ], FLAGS);
 }
 
 function defaultCandidateAppDataDirs(home = homedir()) {

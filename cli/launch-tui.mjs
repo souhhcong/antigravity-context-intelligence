@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ID_RE } from '../sidecars/context_monitor/parser.mjs';
-import { forEachCliFlag, isDirectEntrypoint } from './shared.mjs';
+import { HELP_FLAG, isDirectEntrypoint, parseCliFlags } from './shared.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_TUI_PATH = join(__dirname, 'tui.mjs');
@@ -253,16 +253,13 @@ export function launchTui({
 
 /** @param {string[]} [argv] */
 function parseArgs(argv = []) {
-  const opts = { conversationId: '', appDataDir: '', tab: '', split: false, help: false };
-  forEachCliFlag(argv, (flag, takeValue, arg) => {
-    if (flag === '-h' || flag === '--help') opts.help = true;
-    else if (flag === '--split') opts.split = true;
-    else if (flag === '-c' || flag === '--conversation') opts.conversationId = takeValue().trim();
-    else if (flag === '-d' || flag === '--app-data-dir') opts.appDataDir = takeValue().trim();
-    else if (flag === '--tab') opts.tab = takeValue().trim().toLowerCase();
-    else throw new Error(`Unknown argument: ${arg}`);
-  });
-  return opts;
+  return parseCliFlags(argv, { conversationId: '', appDataDir: '', tab: '', split: false, help: false }, [
+    HELP_FLAG,
+    { names: ['--split'], key: 'split' },
+    { names: ['-c', '--conversation'], key: 'conversationId', parse: (v) => v },
+    { names: ['-d', '--app-data-dir'], key: 'appDataDir', parse: (v) => v },
+    { names: ['--tab'], key: 'tab', parse: (v) => v.toLowerCase() },
+  ]);
 }
 
 if (isDirectEntrypoint(import.meta.url)) {
