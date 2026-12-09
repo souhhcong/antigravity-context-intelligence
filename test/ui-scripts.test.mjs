@@ -39,7 +39,7 @@ test('index.html loads every ui/ script once, and its map says what each covers'
   const map = [...html.matchAll(/^ {9}([\w-]+\.js) +(\S.*)$/gm)].map(([, file, what]) => [`ui/${file}`, what]);
   assert.deepEqual(map.map(([file]) => file), scripts.map(({ file }) => file), 'the map lists the scripts in load order');
   for (const [i, { file, code }] of scripts.entries()) {
-    const header = code.split('\n')[0];
+    const header = code.split(/\r?\n/)[0];
     assert.match(header, /^\/\/ \S/, `${file} starts with a line saying what it covers`);
     assert.equal(map[i][1], header.slice(3).replace(/ Loads last\.$/, ''), `index.html's map and ${file}'s first line agree`);
   }
