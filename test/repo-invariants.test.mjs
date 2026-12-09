@@ -55,22 +55,29 @@ test('parser modules import only from modules listed before them in parser.mjs',
   for (const [i, mod] of order.entries()) {
     const code = read(`sidecars/context_monitor/parser/${mod}`);
     assert.match(code.split('\n')[1], /^\/\/ \S/, `${mod} starts with a line saying what it covers`);
+    // Without comments, so JSDoc import('./x.mjs') types (no runtime import) don't count.
+    const runtime = code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
     // Static imports and re-exports (with or without bindings) and dynamic imports.
-    const deps = [...code.matchAll(/^(?:import|export)\b[^;]*?'\.\/([\w-]+\.mjs)';$/gm), ...code.matchAll(/\bimport\(\s*'\.\/([\w-]+\.mjs)'/g)];
-    for (const [, dep] of deps) {
-      if (dep === 'types.mjs') continue; // typedefs only (JSDoc import() types)
+    const deps = [
+      ...runtime.matchAll(/^(?:import|export)\b[^;]*?(['"])\.\/([\w-]+\.mjs)\1;?$/gm),
+      ...runtime.matchAll(/\bimport\(\s*(['"`])\.\/([\w-]+\.mjs)\1/g),
+    ];
+    for (const [, , dep] of deps) {
       assert.ok(order.indexOf(dep) >= 0 && order.indexOf(dep) < i, `${mod} imports ${dep}, which parser.mjs lists after it`);
     }
-    assert.doesNotMatch(code, /from '\.\.\/parser\.mjs'/, `${mod} imports the public entry point`);
+    assert.doesNotMatch(runtime, /['"`]\.\.\/parser\.mjs['"`]/, `${mod} imports the public entry point`);
   }
 });
 
-test('parser.mjs exports every parser function the VS Code extension calls', async () => {
+test('parser.mjs exports everything the VS Code extension uses from it', async () => {
   // The extension loads parser.mjs itself, so it is the only consumer of the
   // public entry point that the parser's own tests (which import each module
   // directly) don't exercise.
   const parser = await import('../sidecars/context_monitor/parser.mjs');
-  const called = new Set([...read('vscode-extension/extension.cjs').matchAll(/\b(?:parser|p)\.(\w+)\(/g)].map((m) => m[1]));
-  assert.ok(called.size >= 10, `found the extension's parser calls (${called.size})`);
-  for (const name of called) assert.equal(typeof parser[name], 'function', `parser.mjs exports ${name}`);
+  // Every parser.<name> (also ?.), and p.<name> inside the parser import's callbacks.
+  const src = read('vscode-extension/extension.cjs');
+  const used = new Set([...src.matchAll(/\bparser\??\.(\w+)/g), ...src.matchAll(/\bp\??\.(predict\w+)/g)].map((m) => m[1]));
+  used.delete('mjs'); // the 'parser.mjs' file name
+  assert.ok(used.size >= 15, `found the extension's parser references (${[...used]})`);
+  for (const name of used) assert.notEqual(parser[name], undefined, `parser.mjs exports ${name}`);
 });
