@@ -827,3 +827,29 @@ test('the IDE extension host hides the update check entirely', async () => {
   assert.equal(app.$('update-banner'), null);
   assert.deepEqual(app.updateRequests, []);
 });
+
+test('a Retry whose re-check the sidecar never answers keeps the known release and Retry', async () => {
+  const app = await bootApp({ snapshot: SNAP, updateStatus: AVAILABLE });
+  const fresh = { ...AVAILABLE, latest: null, updateAvailable: false, lastUpdate: null };
+  restartingSidecar(app, [fresh, fresh, fresh], { down: 504 });
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await runRestartWaits(app);
+  const asked = [];
+  app.win.sidecar.fetch = async (url) => {
+    asked.push(String(url));
+    throw new TypeError('Failed to fetch');
+  };
+  app.$('update-btn').dispatchEvent({ type: 'click' });
+  await flush();
+  await flush();
+  assert.deepEqual(asked, ['/api/update-status?force=1'], 'never POSTs without a successful re-check');
+  assert.equal(app.$('update-banner-text').textContent, 'Couldn’t reach the Context sidecar. Reopen the pane, then retry.');
+  assert.equal(app.$('update-btn').textContent, 'Retry');
+  assert.equal(app.$('update-settings-btn').textContent, 'Update to v1.4.0');
+});
+
+test('Settings shows just the installed version until a release check has run', async () => {
+  const app = await bootApp({ snapshot: SNAP, updateStatus: { ...AVAILABLE, latest: null, updateAvailable: false } });
+  assert.equal(app.$('update-status').textContent, 'v1.3.1');
+  assert.ok(app.$('update-banner').classList.contains('hidden'));
+});

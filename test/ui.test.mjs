@@ -2832,3 +2832,314 @@ test('on VS Code, the picker drops a pin whose session is gone as soon as the em
   assert.equal(app.$('session-label').textContent, 'Current session');
   assert.equal(app.hooks.state.snapshot?.hasData, false, 'the overview clears too');
 });
+
+// Branches the tests above don't reach: rare cache events, extreme values and
+// the pane's own housekeeping (visibility, live tooltips, failed fetches).
+
+/** The text the turn detail shows for turn index `idx` of `app`'s snapshot. */
+function turnDetail(app, idx) {
+  app.hooks.state.hoverTurnIdx = idx;
+  app.hooks.renderTurnDetail(app.hooks.state.snapshot);
+  return app.$('turn-detail-secondary').textContent;
+}
+
+test('the turn detail names every kind of cache drop, including rare ones', async () => {
+  const turns = [
+    turn(1, 10_000),
+    turn(2, 20_000, { cacheEvent: 'likely_ttl_expired', gapMs: 270_000, missTtlMs: 300_000, missTtlSource: 'prior', cacheRate: 0 }),
+    turn(3, 21_000, { cacheEvent: 'cache_miss', gapMs: null, cacheRate: 0 }),
+    turn(4, 22_000, { cacheEvent: 'effort_switch' }),
+    turn(5, 23_000, { cacheEvent: 'model_switch' }),
+  ];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  assert.match(turnDetail(app, 1), /Likely TTL expired \(4m 30s, near default TTL ~5m\)$/);
+  assert.match(turnDetail(app, 2), /Cache miss \(cause unknown, no timestamps\)$/);
+  assert.match(turnDetail(app, 3), /Effort switch$/);
+  assert.match(turnDetail(app, 4), /Model switch$/);
+});
+
+test('a manual TTL reclassifies unexplained misses by how close their gap came to it', async () => {
+  const miss = (n, gapMs) => turn(n, 10_000 * n, { cacheEvent: 'cache_evicted', missUnattributed: true, gapMs, missTtlMs: 300_000, missTtlSource: 'prior', cacheRate: 0 });
+  const turns = [turn(1, 10_000), miss(2, 550_000), miss(3, 100_000)];
+  // 10m manual TTL: 9m10s is within 80% of it (likely expired), 1m40s is not (evicted).
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery, storage: { 'agy-ctx-ttl': '600000' } });
+  assert.match(turnDetail(app, 1), /Likely TTL expired \(9m 10s, near manual TTL ~10m\)$/);
+  assert.match(turnDetail(app, 2), /Cache evicted\? \(1m 40s < manual TTL ~10m, no visible cause\)$/);
+});
+
+test('a compaction tooltip reports how fast context recovered afterwards', async () => {
+  const compaction = { beforeTokens: 90_000, afterTokens: 20_000, reReadFiles: 0, reReadTokens: 0, files: [], windowTurns: 5, windowSize: 5, recoveryTurns: 2, recoveryWindow: 5 };
+  const turns = [turn(1, 90_000), turn(2, 20_000, { compacted: true, cacheEvent: 'compacted', compaction })];
+  const app = await bootApp({ snapshot: snap({ turns }), search: historyQuery });
+  turnDetail(app, 1);
+  assert.match(app.$('turn-detail-secondary').title, /Recovery: context grew ~2 turns' worth faster than usual over the next 5 turns$/);
+});
+
+test('cache countdowns past an hour read in hours, and a short learned TTL goes "Likely cold" within a minute', async () => {
+  const now = Date.now();
+  const long = { ttlMs: 2 * 3_600_000, source: 'learned', regime: 'fixed', sharpness: 8, sampleCount: 9, warmCount: 9, coldCount: 0, longestWarmMs: 0, shortestColdMs: 0, points: [] };
+  const a = await bootApp({ snapshot: snap({ ttl: long, lastTurnMs: now - 30 * 60_000 }) });
+  assert.equal(a.$('ttl-btn').textContent, '~1h 30m left');
+
+  const hour = await bootApp({ snapshot: snap({ lastTurnMs: now }), storage: { 'agy-ctx-ttl': '3600000' } });
+  assert.match(hour.$('ttl-btn').textContent, /^~(1h|59m) left$|^~59:\d\d left$/);
+
+  const short = { ttlMs: 10_000, source: 'learned', regime: 'variable', sharpness: 8, sampleCount: 9, warmCount: 4, coldCount: 5, longestWarmMs: 0, shortestColdMs: 0, points: [] };
+  const b = await bootApp({ snapshot: snap({ ttl: short, lastTurnMs: now - 30_000 }) });
+  assert.equal(b.$('ttl-btn').textContent, 'Likely cold');
+});
+
+test('costs of $1,000 or more are shown in thousands', async () => {
+  const app = await bootApp({ snapshot: snap({ cost: costSummary({ total: 1_234 }) }) });
+  assert.match(app.$('kv-cost').textContent, /^~\$1\.2K/);
+});
+
+test('a quota from a manual limit override says so in the cost tooltip', async () => {
+  const now = Date.now();
+  const window = (extra) => ({ budgetUsd: 50, sessionShare: 0.1, source: 'override', windowSpend: 10, windowTurns: 20, remainingFraction: 0.8, usedFraction: 0.2, resetTimeMs: now + 3_600_000, ...extra });
+  const quota = { group: 'gemini', groupName: 'Gemini Models', sessionCost: 5, totalSessionCost: 5, fetchedAtMs: now, fiveHour: window(), weekly: window({ budgetUsd: 200 }) };
+  const app = await bootApp({ snapshot: snap({ cost: costSummary({ total: 5, quota }) }) });
+  assert.match(app.$('kv-cost').title, /Gemini Models quota \(manual limit override\):/);
+});
+
+test('a model reset by compaction says so in the per-model cache rows', async () => {
+  const models = [
+    { modelName: 'Orchestrator', model: 'gemini-4-neon-high', cachedPrefix: 0, newInput: 9_000, cacheRate: 0, compacted: true, lastTurnMs: Date.now() - 10_000, turnCount: 3 },
+    { modelName: 'Gemini 4 Hydrogen', model: 'gemini-4-hydrogen-high', cachedPrefix: 30_000, newInput: 2_000, cacheRate: 0.9, compacted: false, lastTurnMs: Date.now() - 5_000, turnCount: 3 },
+  ];
+  const app = await bootApp({ snapshot: { ...orchestratorSnap(), cache: { ...orchestratorSnap().cache, models } } });
+  assert.match(app.$('cache-models').textContent, /Reset after compact/);
+});
+
+test('Auto picks the largest window tier when context outgrows them all', async () => {
+  const { hooks } = await bootApp();
+  assert.equal(hooks.resolveAutoLimit({ modelContextLimit: 1_000_000, cache: { peakContext: 3_000_000 } }), 2_000_000);
+});
+
+test('a compact alert at or past the window limit hides the marker; a plan floor above the cap becomes a safety cap', async () => {
+  // A fixed 512K alert on a 128K window: nothing to mark on the bar.
+  const past = await bootApp({ snapshot: snap(), storage: { 'agy-ctx-limit': '128000', 'agy-ctx-compact-at': '512000' } });
+  assert.equal(past.$('compact-btn').textContent, '512K');
+  assert.equal(past.$('compact-marker').classList.contains('hidden'), true);
+  const fits = await bootApp({ snapshot: snap(), storage: { 'agy-ctx-limit': '1000000', 'agy-ctx-compact-at': '512000' } });
+  assert.equal(fits.$('compact-marker').classList.contains('hidden'), false, 'the same alert shows on a 1M window');
+
+  const compactionPlan = { target: 300_000, lo: 250_000, hi: 400_000, floor: 260_000, params: {} };
+  const capped = await bootApp({ snapshot: snap({ compactionPlan }), storage: { 'agy-ctx-limit': '256000' } });
+  assert.equal(capped.$('compact-marker').classList.contains('hidden'), false);
+  assert.match(capped.$('compact-marker').title, /^Safety cap at 217\.6K \(85%\): this window is below the compaction floor$/);
+
+  // Floor below the cap but the whole band above it, with no cost model to
+  // place the band: the band collapses onto the cap.
+  const noParams = { target: 300_000, lo: 250_000, hi: 400_000, floor: 150_000, params: {} };
+  const collapsed = await bootApp({ snapshot: snap({ compactionPlan: noParams }), storage: { 'agy-ctx-limit': '256000' } });
+  assert.match(collapsed.$('compact-marker').title, /^Compact alert at 217\.6K \(85%\)$/);
+  assert.equal(collapsed.$('compact-band').classList.contains('hidden'), true);
+});
+
+test('settings still load when the webview blocks localStorage', async () => {
+  const blocked = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+    setItem() {
+      throw new Error('SecurityError');
+    },
+  };
+  const app = await bootApp({ snapshot: snap(), extraWindow: { localStorage: blocked } });
+  assert.equal(app.hooks.state.limitSetting, 'auto');
+  assert.equal(app.hooks.state.ttlSetting, 'auto');
+  assert.notEqual(app.$('used-pct').textContent, '');
+});
+
+test('the history chart draws nothing, without failing, for a snapshot with no turns or none of the filtered model', async () => {
+  const empty = await bootApp({ snapshot: snap({ turns: [turn(1, 10_000)] }), search: historyQuery });
+  empty.hooks.renderChart({ ...empty.hooks.state.snapshot, turns: [] });
+  assert.equal(empty.$('chart-area').getAttribute('d'), '');
+  assert.equal(empty.$('chart-active-dot').classList.contains('hidden'), true);
+
+  // The parser names the planner only from its own turns; a snapshot that
+  // names one with no turns (none in real data) selects it and draws nothing.
+  const inconsistent = snap({ plannerModelName: 'Orchestrator', executorModelName: 'Gemini 4 Hydrogen' });
+  const app = await bootApp({ snapshot: inconsistent, search: historyQuery });
+  assert.equal(app.hooks.state.chartModelFilter, 'Orchestrator');
+  assert.equal(app.$('chart-area').getAttribute('d'), '');
+  assert.equal(app.$('chart-crosshair').classList.contains('hidden'), true);
+});
+
+test('a model filter from another session is dropped when the new session has no such model', async () => {
+  const app = await bootApp({ snapshot: orchestratorSnap(), search: historyQuery });
+  app.hooks.state.chartModelFilter = 'Claude Sonnet 4.5';
+  app.hooks.render(orchestratorSnap());
+  assert.notEqual(app.hooks.state.chartModelFilter, 'Claude Sonnet 4.5');
+});
+
+test('a selected turn past the end of a shorter new snapshot is cleared', async () => {
+  const app = await bootApp({ snapshot: snap(), search: historyQuery });
+  app.hooks.state.hoverTurnIdx = 7;
+  app.hooks.render(snap());
+  assert.equal(app.hooks.state.hoverTurnIdx, null);
+});
+
+test('exported history cards handle a single turn and a trailing compaction', async () => {
+  const { hooks } = await bootApp({ snapshot: snap() });
+  const one = hooks.buildHistoryCardSvg(snap({ turns: [turn(1, 10_000)] }));
+  assert.match(one, /<path d="M\d+(\.\d+)? [\d.]+ L/);
+  const compacted = hooks.buildHistoryCardSvg(snap({ turns: [turn(1, 40_000), turn(2, 50_000), turn(3, 9_000, { isCheckpoint: true })] }));
+  assert.ok(compacted.includes('stroke-dasharray="3 3"'), 'dashed drop to the compaction');
+});
+
+test('exported cache cards show a manual TTL, the >15m miss count and effort-switch markers', async () => {
+  const app = await bootApp({ snapshot: snap({ survival: survivalFixture() }), storage: { 'agy-ctx-ttl': '600000' } });
+  const svg = app.hooks.buildCacheCardSvg(app.hooks.state.snapshot);
+  assert.ok(svg.includes('Manual TTL 10m'));
+  assert.match(svg, />1 miss</);
+  assert.ok(svg.includes('<polygon'), 'effort switch under 15m drawn as a diamond');
+});
+
+test('the Cache tab names a manual TTL and describes a hovered call dot', async () => {
+  const app = await bootApp({ snapshot: snap({ survival: survivalFixture() }), search: cacheQuery, storage: { 'agy-ctx-ttl': '600000' } });
+  assert.equal(app.$('curve-stat-ttl').textContent, 'Manual 10m');
+
+  const hit = app.hooks.state.curveDotCoords.find((c) => c.dot.kind === 'call' && c.dot.warm && c.dot.gapMs === 130_000);
+  pointer(app.$('curve-chart'), 'pointermove', hit.x, hit.y);
+  assert.equal(app.$('curve-detail-title').textContent, 'Cache hit · 2m 10s');
+  assert.equal(app.$('curve-detail-secondary').textContent, '95% prefix retained');
+});
+
+test('hovering the gap between the 10–15m and >15m bands selects >15m', async () => {
+  const app = await bootApp({ snapshot: snap({ survival: survivalFixture() }), search: cacheQuery });
+  const geom = app.hooks.state.curvePlotGeom;
+  pointer(app.$('curve-chart'), 'pointermove', geom.plotLeft + 0.87 * geom.plotW, 70);
+  assert.equal(app.hooks.state.curveHoverBinIdx, 7);
+
+  // Moving within one band keeps it selected and moves the crosshair with the pointer.
+  const x1 = geom.plotLeft + 0.05 * geom.plotW;
+  const x2 = geom.plotLeft + 0.08 * geom.plotW;
+  pointer(app.$('curve-chart'), 'pointermove', x1, 70);
+  assert.equal(app.hooks.state.curveHoverBinIdx, 0);
+  pointer(app.$('curve-chart'), 'pointermove', x2, 70);
+  assert.equal(app.hooks.state.curveHoverBinIdx, 0);
+  assert.ok(Math.abs(app.hooks.state.curveHoverX - x2) < 1e-9, 'crosshair follows the pointer');
+});
+
+test('showing the pane again refreshes it at once, and the 1s tick keeps the Cache tab live', async () => {
+  const app = await bootApp({ snapshot: snap({ survival: survivalFixture() }), search: cacheQuery });
+  const before = app.requests.length;
+  app.doc.hidden = false;
+  app.doc.dispatchEvent({ type: 'visibilitychange' });
+  await flush();
+  assert.equal(app.requests.length, before + 1, 'polled on becoming visible');
+
+  app.hooks.state.curveDotCoords.length = 0;
+  app.$('curve-detail-title').textContent = '';
+  app.tick();
+  assert.notEqual(app.$('curve-detail-title').textContent, '', 'the tick redraws the curve detail');
+
+  // With no session data yet, becoming visible resets the TTL readout.
+  const none = await bootApp({ snapshot: { conversationId: CONV, hasData: false, etag: 'none' } });
+  none.doc.hidden = false;
+  none.doc.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(none.$('ttl-btn').textContent, '—');
+});
+
+test('an open tooltip follows its control\'s title as it changes', async () => {
+  const app = await bootApp({ snapshot: snap({ lastTurnMs: Date.now() - 1_000 }) });
+  const btn = app.$('ttl-btn');
+  btn.dispatchEvent({ type: 'mouseover' });
+  app.timeouts.at(-1).fn();
+  const tip = app.$('cm-tip');
+  assert.equal(tip.hidden, false);
+
+  btn.setAttribute('title', 'Updated countdown');
+  app.intervals.at(-1).fn();
+  assert.equal(tip.textContent, 'Updated countdown');
+});
+
+test('sessions older than a day are listed as days ago, and a session list that fails to load leaves the picker hidden', async () => {
+  const sessions = { current: CONV, sessions: [{ id: CONV, title: 'Old work', mtimeMs: Date.now() - 3 * 86_400_000, isSubagent: false }], hasMore: false, asOf: Date.now() };
+  const app = await bootApp({ snapshot: snap(), sessions });
+  app.$('session-btn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.match(app.$('session-list').textContent, /3d ago/);
+
+  const failing = await bootApp({
+    snapshot: snap(),
+    sessions: () => {
+      throw new Error('network down');
+    },
+  });
+  await flush();
+  assert.equal(failing.$('session-bar').classList.contains('hidden'), true, 'no list: the picker stays hidden, as on an older host');
+  assert.notEqual(failing.$('used-pct').textContent, '', 'the overview still renders');
+});
+
+test('when exporting, a browser without Image falls back to saving the SVG', async () => {
+  const saved = [];
+  const app = await bootApp({
+    snapshot: snap(),
+    extraWindow: { Image: undefined, navigator: {}, Blob, btoa },
+  });
+  app.win.sidecar.saveExport = async (file) => {
+    saved.push(file);
+    return { ok: true };
+  };
+  const outcome = await app.hooks.exportCard('history');
+  assert.equal(outcome, 'saved');
+  assert.equal(saved.length, 1);
+  assert.match(saved[0].filename, /^context-turn-history-\d{8}-\d{4}\.svg$/);
+  assert.equal(saved[0].mime, 'image/svg+xml');
+});
+
+test('a refresh that lands after a newer page keeps that page and only takes the current session from the reply', async () => {
+  const all = manySessions(90);
+  const page = pagedSessions(all);
+  const held = {};
+  const hold = (kind, req) => new Promise((resolve) => (held[kind] = () => resolve(page(req))));
+  let holding = false;
+  const app = await bootApp({
+    sessions: (req) => (holding ? hold(req.query.cursor && req.query.limit !== '0' ? 'page' : 'refresh', req) : page(req)),
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  app.$('session-btn').click();
+  await flush();
+  more().click();
+  await flush();
+  assert.equal(ids().length, 40);
+
+  holding = true;
+  more().click();
+  await flush();
+  const refreshing = app.hooks.requestSessions();
+  await flush();
+  holding = false;
+  held.page();
+  await flush();
+  assert.equal(ids().length, 60, 'the page lands first');
+  held.refresh();
+  await refreshing;
+  await flush();
+  assert.deepEqual(ids(), all.slice(0, 60).map((s) => s.id), 'the late refresh leaves the paged list alone');
+});
+
+test('when exporting, a canvas that cannot draw falls back to saving the SVG', async () => {
+  // An Image that loads at once; the fake DOM's <canvas> has no 2D context.
+  class InstantImage {
+    addEventListener(type, fn) {
+      if (type === 'load') this.onLoad = fn;
+    }
+    set src(_v) {
+      queueMicrotask(() => this.onLoad?.());
+    }
+  }
+  const saved = [];
+  const app = await bootApp({ snapshot: snap(), extraWindow: { Image: InstantImage, navigator: {}, Blob, btoa } });
+  app.win.sidecar.saveExport = async (file) => {
+    saved.push(file);
+    return { ok: true };
+  };
+  assert.equal(await app.hooks.exportCard('cache'), 'saved');
+  assert.match(saved[0].filename, /^context-cache-survival-\d{8}-\d{4}\.svg$/);
+});
