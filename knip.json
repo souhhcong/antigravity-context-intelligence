@@ -1,0 +1,21 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "cli/*.mjs!",
+    "hooks/*.mjs!",
+    "skills/*/scripts/*.mjs!",
+    "vscode-extension/scripts/*.mjs",
+    "scripts/*.mjs",
+    "bench/*.mjs"
+  ],
+  "project": [
+    "**/*.{mjs,cjs,js}!"
+  ],
+  "ignoreDependencies": [
+    "sidecar_sdk",
+    "vscode"
+  ],
+  "ignoreBinaries": [
+    "agy"
+  ]
+}

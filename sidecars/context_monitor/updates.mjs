@@ -59,12 +59,12 @@ export function compareVersions(a, b) {
  * @param {unknown} a
  * @param {unknown} b
  */
-export function sameVersion(a, b) {
+function sameVersion(a, b) {
   return Boolean(a && b) && String(a).trim().replace(/^v/, '') === String(b).trim().replace(/^v/, '');
 }
 
 /** The `version` in the plugin's own plugin.json. */
-export function installedVersion(root = DEFAULT_ROOT) {
+function installedVersion(root = DEFAULT_ROOT) {
   try {
     return String(JSON.parse(readFileSync(join(root, 'plugin.json'), 'utf-8')).version || '');
   } catch {
@@ -232,7 +232,7 @@ export function installErrorText(err, output = '') {
  * The `agy plugin install` target for one release tag: agy clones that tag.
  * @param {string} tag
  */
-export function releaseInstallUrl(tag) {
+function releaseInstallUrl(tag) {
   return `${REPO_URL}/tree/${tag}`;
 }
 
