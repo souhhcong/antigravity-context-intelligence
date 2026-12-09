@@ -1,10 +1,10 @@
 // @ts-check
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 // @ts-expect-error -- Antigravity provides sidecar_sdk at runtime and publishes no types for it.
 import { SidecarApp, Response } from 'sidecar_sdk';
-import * as initialParserMod from './parser.mjs';
+import { ID_RE, listSessionChoices, loadBetaConfig, readContextSnapshot, refreshAccountUsage, saveBetaConfig } from './parser.mjs';
 import { checkForUpdate, runUpdate } from './updates.mjs';
 import { startMigration } from './migrate.mjs';
 
@@ -13,54 +13,6 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // pre-rename id: same pane, but the old-install move and update checks stay
 // with this plugin's own sidecar, so neither runs twice.
 const LEGACY_VIEW = process.env.AGY_CTX_LEGACY_VIEW === '1';
-const PARSER_PATH = join(__dirname, 'parser.mjs');
-const PARSER_URL = pathToFileURL(PARSER_PATH).href;
-
-/** @typedef {typeof import('./parser.mjs')} ParserModule */
-
-/** @type {ParserModule} */
-let parserMod = initialParserMod;
-let parserMtimeMs = 0;
-try {
-  parserMtimeMs = statSync(PARSER_PATH).mtimeMs;
-} catch {
-  // Keep initial static import if stat fails.
-}
-/** @type {Promise<ParserModule> | null} */
-let reloadPromise = null;
-
-function maybeReloadParser() {
-  let mtimeMs = parserMtimeMs;
-  try {
-    mtimeMs = statSync(PARSER_PATH).mtimeMs;
-  } catch {
-    return null;
-  }
-  if (mtimeMs === parserMtimeMs) return null;
-  if (!reloadPromise) {
-    reloadPromise = import(`${PARSER_URL}?t=${mtimeMs}`)
-      .then((mod) => {
-        parserMod = mod;
-        parserMtimeMs = mtimeMs;
-        return parserMod;
-      })
-      .catch(() => parserMod)
-      .finally(() => {
-        reloadPromise = null;
-      });
-  }
-  return reloadPromise;
-}
-
-/**
- * @template T
- * @param {(parser: ParserModule) => T} fn
- * @returns {T | Promise<T>}
- */
-function withParser(fn) {
-  const pending = maybeReloadParser();
-  return pending ? pending.then(fn) : fn(parserMod);
-}
 
 const STATIC = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
@@ -95,18 +47,15 @@ for (const [route, [file, contentType]] of Object.entries(STATIC)) {
 
 app.api(
   '/api/context',
-  (data) =>
-    withParser((parser) => {
-      const conv = data?.conversationId || app.config?.conversationId || '';
-      if (!conv || !parser.ID_RE.test(conv)) {
-        return { conversationId: null, hasData: false, etag: 'none' };
-      }
-      const etag = typeof data?.etag === 'string' ? data.etag : '';
-      parser.refreshAccountUsage?.({ force: etag === '' });
-      return parser.readContextSnapshot(conv, {
-        etag,
-      });
-    }),
+  (data) => {
+    const conv = data?.conversationId || app.config?.conversationId || '';
+    if (!conv || !ID_RE.test(conv)) {
+      return { conversationId: null, hasData: false, etag: 'none' };
+    }
+    const etag = typeof data?.etag === 'string' ? data.etag : '';
+    refreshAccountUsage({ force: etag === '' });
+    return readContextSnapshot(conv, { etag });
+  },
   'GET',
 );
 
@@ -117,24 +66,23 @@ app.api(
 // sessions by title or id.
 app.api(
   '/api/sessions',
-  (data) =>
-    withParser((parser) => {
-      const host = app.config?.conversationId || '';
-      const page = parser.listSessionChoices({
-        limit: data?.limit,
-        query: typeof data?.q === 'string' ? data.q : '',
-        cursor: data?.cursor,
-        since: data?.since,
-        movedAfter: data?.movedAfter,
-      });
-      return { current: parser.ID_RE.test(host) ? host : '', ...page };
-    }),
+  (data) => {
+    const host = app.config?.conversationId || '';
+    const page = listSessionChoices({
+      limit: data?.limit,
+      query: typeof data?.q === 'string' ? data.q : '',
+      cursor: data?.cursor,
+      since: data?.since,
+      movedAfter: data?.movedAfter,
+    });
+    return { current: ID_RE.test(host) ? host : '', ...page };
+  },
   'GET',
 );
 
 // Opt-in Beta features: the same file the plugin's hooks and the VS Code extension read.
-app.api('/api/beta-config', () => withParser((parser) => parser.loadBetaConfig()), 'GET');
-app.api('/api/beta-config', (data) => withParser((parser) => parser.saveBetaConfig(data)), 'POST');
+app.api('/api/beta-config', () => loadBetaConfig(), 'GET');
+app.api('/api/beta-config', (data) => saveBetaConfig(data), 'POST');
 
 // Update check (on by default; the pane stops calling it once "Check for updates" is off).
 // The legacy view only reports the installed version: it never asks GitHub,

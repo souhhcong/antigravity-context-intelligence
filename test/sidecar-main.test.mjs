@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -36,7 +36,27 @@ export class SidecarApp {
 }
 `;
 
-async function loadSidecar(t, { parserSource } = {}) {
+const VERSION_RE = /^const PARSER_VERSION = (\d+);$/m;
+
+/** The sidecar files that hold JS code, relative to its folder. */
+function parserFiles(dir) {
+  return ['parser.mjs', ...(existsSync(join(dir, 'parser')) ? readdirSync(join(dir, 'parser')).map((f) => join('parser', f)) : [])];
+}
+
+/** PARSER_VERSION in the repo's parser. */
+function currentParserVersion() {
+  const src = join(repoDir, 'sidecars', 'context_monitor');
+  for (const f of parserFiles(src)) {
+    const m = readFileSync(join(src, f), 'utf-8').match(VERSION_RE);
+    if (m) return Number(m[1]);
+  }
+  throw new Error('PARSER_VERSION not found');
+}
+
+// A fresh sidecar from a copy of the repo's (the same process, like a restart).
+// `parserVersion` stands in for an older install; `appData` reuses another
+// sidecar's sessions.
+async function loadSidecar(t, { parserVersion, appData: sharedAppData } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'agy-sidecar-'));
   const savedEnv = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   t.after(() => {
@@ -51,8 +71,13 @@ async function loadSidecar(t, { parserSource } = {}) {
   for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'migrate.mjs', 'index.html', 'styles.css', 'app.js', 'package.json']) {
     copyFileSync(join(src, f), join(dir, f));
   }
-  // Deploy a different parser first (as an older install would have).
-  if (parserSource !== undefined) writeFileSync(join(dir, 'parser.mjs'), parserSource);
+  if (existsSync(join(src, 'parser'))) cpSync(join(src, 'parser'), join(dir, 'parser'), { recursive: true });
+  if (parserVersion !== undefined) {
+    const file = parserFiles(dir).find((f) => VERSION_RE.test(readFileSync(join(dir, f), 'utf-8')));
+    assert.ok(file, 'PARSER_VERSION found');
+    const code = readFileSync(join(dir, file), 'utf-8');
+    writeFileSync(join(dir, file), code.replace(VERSION_RE, `const PARSER_VERSION = ${parserVersion};`));
+  }
   const sdk = join(dir, 'node_modules', 'sidecar_sdk');
   mkdirSync(sdk, { recursive: true });
   writeFileSync(join(sdk, 'package.json'), JSON.stringify({ name: 'sidecar_sdk', type: 'module', main: 'index.js' }));
@@ -60,7 +85,7 @@ async function loadSidecar(t, { parserSource } = {}) {
 
   // Antigravity sets this to <appData>/sidecar_data/<plugin>; the parser walks
   // up from it to find brain/.
-  const appData = join(root, 'appdata');
+  const appData = sharedAppData || join(root, 'appdata');
   mkdirSync(join(appData, 'brain'), { recursive: true });
   process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(appData, 'sidecar_data', 'context_monitor');
 
@@ -400,7 +425,7 @@ test('/api/sessions finds an uppercase id from any case, and lists and searches 
 // switch, so a panel holding one of its ETags must not be told "unchanged".
 const PRE_FIX_PARSER_VERSION = 18;
 
-test('/api/context answers an ETag from the pre-fix parser with the corrected delegation after hot reload', async (t) => {
+test('/api/context answers an ETag from the pre-fix parser with the corrected delegation after a restart', async (t) => {
   const saved = { pricing: process.env.AGY_CTX_PRICING_FILE, usage: process.env.AGY_CTX_DISABLE_USAGE };
   t.after(() => {
     for (const [name, value] of [['AGY_CTX_PRICING_FILE', saved.pricing], ['AGY_CTX_DISABLE_USAGE', saved.usage]]) {
@@ -408,13 +433,10 @@ test('/api/context answers an ETag from the pre-fix parser with the corrected de
       else process.env[name] = value;
     }
   });
-  const current = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'parser.mjs'), 'utf-8');
-  const versionRe = /^const PARSER_VERSION = (\d+);$/m;
-  const currentVersion = Number(current.match(versionRe)?.[1]);
+  const currentVersion = currentParserVersion();
   assert.ok(currentVersion > PRE_FIX_PARSER_VERSION, 'the delegation fix bumped PARSER_VERSION');
-  const preFix = current.replace(versionRe, `const PARSER_VERSION = ${PRE_FIX_PARSER_VERSION};`);
 
-  const { app, appData, dir } = await loadSidecar(t, { parserSource: preFix });
+  const { app, appData } = await loadSidecar(t, { parserVersion: PRE_FIX_PARSER_VERSION });
   // Built-in prices, and no account usage in the ETag.
   process.env.AGY_CTX_PRICING_FILE = join(appData, 'no-pricing.json');
   process.env.AGY_CTX_DISABLE_USAGE = '1';
@@ -445,13 +467,11 @@ test('/api/context answers an ETag from the pre-fix parser with the corrected de
   const before = await api({ conversationId: ID });
   assert.match(before.etag, new RegExp(`^v${PRE_FIX_PARSER_VERSION}:`));
 
-  // Hot reload: the current parser lands on disk with a newer mtime; the transcript is unchanged.
-  const parserPath = join(dir, 'parser.mjs');
-  writeFileSync(parserPath, current);
-  const later = new Date(Date.now() + 60_000);
-  utimesSync(parserPath, later, later);
+  // Update: Antigravity restarts the sidecar on the current parser; the transcript is unchanged.
+  const restarted = await loadSidecar(t, { appData });
+  const apiAfter = (data) => Promise.resolve(restarted.app.apis.get('/api/context').fn(data));
 
-  const after = await api({ conversationId: ID, etag: before.etag });
+  const after = await apiAfter({ conversationId: ID, etag: before.etag });
   assert.equal(after.unchanged, undefined, 'the pre-fix ETag is not answered as unchanged');
   assert.equal(after.hasData, true);
   // Same transcript, sidecar state and prices: only the parser version changed the ETag.
@@ -463,23 +483,20 @@ test('/api/context answers an ETag from the pre-fix parser with the corrected de
   // 32K new input: $0.04 on Hydrogen vs $0.128 on Neon.
   assert.ok(Math.abs(d.saved - 0.088) < 1e-9, `${d.saved} ≈ 0.088 saved`);
 
-  // The reloaded parser's own ETag is still answered as unchanged.
-  assert.deepEqual(await api({ conversationId: ID, etag: after.etag }), { conversationId: ID, unchanged: true, etag: after.etag });
+  // The new parser's own ETag is still answered as unchanged.
+  assert.deepEqual(await apiAfter({ conversationId: ID, etag: after.etag }), { conversationId: ID, unchanged: true, etag: after.etag });
 });
 
 // The last parser version before the cache-drop fix: it counted tokens the new
 // request no longer sent as rebilled.
 const PRE_CACHE_DROP_FIX_PARSER_VERSION = 21;
 
-test('after a parser hot reload, a poll with the pre-fix ETag gets the corrected cache-drop loss', async (t) => {
+test('after an update restarts the sidecar, a poll with the pre-fix ETag gets the corrected cache-drop loss', async (t) => {
   // The parser before PR #57 counted the whole previous context (100K) as
   // rebilled on a shrink. An open pane keeps polling with that parser's ETag,
   // so the fixed parser must answer it with a full snapshot.
-  const current = readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'parser.mjs'), 'utf-8');
-  const versionRe = /^const PARSER_VERSION = (\d+);$/m;
-  assert.ok(Number(current.match(versionRe)?.[1]) > PRE_CACHE_DROP_FIX_PARSER_VERSION, 'the cache-drop fix bumped PARSER_VERSION');
-  const preFix = current.replace(versionRe, `const PARSER_VERSION = ${PRE_CACHE_DROP_FIX_PARSER_VERSION};`);
-  const { app, appData, dir } = await loadSidecar(t, { parserSource: preFix });
+  assert.ok(currentParserVersion() > PRE_CACHE_DROP_FIX_PARSER_VERSION, 'the cache-drop fix bumped PARSER_VERSION');
+  const { app, appData } = await loadSidecar(t, { parserVersion: PRE_CACHE_DROP_FIX_PARSER_VERSION });
   const api = app.apis.get('/api/context').fn;
   const planner = (step, sec, extra) => ({
     step_index: step,
@@ -500,17 +517,15 @@ test('after a parser hot reload, a poll with the pre-fix ETag gets the corrected
   assert.match(old.etag, new RegExp(`^v${PRE_CACHE_DROP_FIX_PARSER_VERSION}:`));
   assert.deepEqual(await api({ conversationId: ID, etag: old.etag }), { conversationId: ID, unchanged: true, etag: old.etag });
 
-  // Hot reload: the fixed parser replaces the file under the running sidecar.
-  writeFileSync(join(dir, 'parser.mjs'), current);
-  const later = new Date(Date.now() + 60_000);
-  utimesSync(join(dir, 'parser.mjs'), later, later);
+  // Update: the sidecar restarts on the fixed parser.
+  const fixedApi = (await loadSidecar(t, { appData })).app.apis.get('/api/context').fn;
 
-  const poll = await api({ conversationId: ID, etag: old.etag });
+  const poll = await fixedApi({ conversationId: ID, etag: old.etag });
   assert.notEqual(poll.unchanged, true, 'the pre-fix ETag must not be answered as unchanged');
   assert.notEqual(poll.etag, old.etag);
   assert.equal(poll.turns[1].compacted, false);
   assert.equal(poll.cache.busts.wastedTokens, 71_000);
-  assert.deepEqual(await api({ conversationId: ID, etag: poll.etag }), { conversationId: ID, unchanged: true, etag: poll.etag });
+  assert.deepEqual(await fixedApi({ conversationId: ID, etag: poll.etag }), { conversationId: ID, unchanged: true, etag: poll.etag });
 });
 
 test('/api/beta-config reads and saves the shared beta config file', async (t) => {
