@@ -55,7 +55,11 @@ async function startTui(t, { args = [], cols = 100, rows = 30 } = {}) {
     await screen.dispose();
     sample.cleanup();
   });
-  await screen.waitForText('Refactor the parser');
+  // The first frame can reach the terminal in several chunks: wait for its
+  // header and its footer (the last row), not just the first line.
+  await screen.waitFor(() => screen.lines()[0].includes('Refactor the parser') && /1-4 tabs/.test(screen.lines().at(-1) ?? ''), {
+    what: 'the first full frame',
+  });
   return { screen, sample };
 }
 
