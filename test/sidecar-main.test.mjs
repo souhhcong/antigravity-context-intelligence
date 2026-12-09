@@ -53,17 +53,25 @@ function currentParserVersion() {
   throw new Error('PARSER_VERSION not found');
 }
 
+/** Tests whose ANTIGRAVITY_EXECUTABLE_DATA_DIR restore is already registered. */
+const envRestored = new WeakSet();
+
 // A fresh sidecar from a copy of the repo's (the same process, like a restart).
 // `parserVersion` stands in for an older install; `appData` reuses another
 // sidecar's sessions.
 async function loadSidecar(t, { parserVersion, appData: sharedAppData } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'agy-sidecar-'));
-  const savedEnv = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  t.after(() => {
-    if (savedEnv === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = savedEnv;
-    rmSync(root, { recursive: true, force: true });
-  });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  // Restore the value from before this test's first sidecar: after hooks run
+  // in order, so a second call's restore would leave the first (deleted) one.
+  if (!envRestored.has(t)) {
+    envRestored.add(t);
+    const savedEnv = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    t.after(() => {
+      if (savedEnv === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+      else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = savedEnv;
+    });
+  }
 
   const dir = join(root, 'sidecar');
   const src = join(repoDir, 'sidecars', 'context_monitor');

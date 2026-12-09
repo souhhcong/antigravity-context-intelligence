@@ -55,9 +55,22 @@ test('parser modules import only from modules listed before them in parser.mjs',
   for (const [i, mod] of order.entries()) {
     const code = read(`sidecars/context_monitor/parser/${mod}`);
     assert.match(code.split('\n')[1], /^\/\/ \S/, `${mod} starts with a line saying what it covers`);
-    for (const [, dep] of code.matchAll(/^(?:import|export) [^;]*? from '\.\/([\w-]+\.mjs)';$/gm)) {
+    // Static imports and re-exports (with or without bindings) and dynamic imports.
+    const deps = [...code.matchAll(/^(?:import|export)\b[^;]*?'\.\/([\w-]+\.mjs)';$/gm), ...code.matchAll(/\bimport\(\s*'\.\/([\w-]+\.mjs)'/g)];
+    for (const [, dep] of deps) {
+      if (dep === 'types.mjs') continue; // typedefs only (JSDoc import() types)
       assert.ok(order.indexOf(dep) >= 0 && order.indexOf(dep) < i, `${mod} imports ${dep}, which parser.mjs lists after it`);
     }
     assert.doesNotMatch(code, /from '\.\.\/parser\.mjs'/, `${mod} imports the public entry point`);
   }
+});
+
+test('parser.mjs exports every parser function the VS Code extension calls', async () => {
+  // The extension loads parser.mjs itself, so it is the only consumer of the
+  // public entry point that the parser's own tests (which import each module
+  // directly) don't exercise.
+  const parser = await import('../sidecars/context_monitor/parser.mjs');
+  const called = new Set([...read('vscode-extension/extension.cjs').matchAll(/\b(?:parser|p)\.(\w+)\(/g)].map((m) => m[1]));
+  assert.ok(called.size >= 10, `found the extension's parser calls (${called.size})`);
+  for (const name of called) assert.equal(typeof parser[name], 'function', `parser.mjs exports ${name}`);
 });

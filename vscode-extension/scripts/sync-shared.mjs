@@ -1,4 +1,4 @@
-import { copyFileSync, cpSync, mkdirSync, rmSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -14,9 +14,15 @@ mkdirSync(sharedDir, { recursive: true });
 mkdirSync(mediaDir, { recursive: true });
 
 copyFileSync(join(sidecarDir, 'parser.mjs'), join(sharedDir, 'parser.mjs'));
-// The modules parser.mjs re-exports (cleared first, so a removed module can't linger).
-rmSync(join(sharedDir, 'parser'), { recursive: true, force: true });
-cpSync(join(sidecarDir, 'parser'), join(sharedDir, 'parser'), { recursive: true });
+// The modules parser.mjs re-exports. Copied over the old ones rather than
+// clearing the folder first, so a build running at the same time (parallel
+// test files) never sees it empty; then a removed module is dropped.
+const parserSrc = join(sidecarDir, 'parser');
+const parserDst = join(sharedDir, 'parser');
+cpSync(parserSrc, parserDst, { recursive: true });
+for (const file of readdirSync(parserDst)) {
+  if (!existsSync(join(parserSrc, file))) rmSync(join(parserDst, file), { recursive: true, force: true });
+}
 for (const file of ['index.html', 'styles.css', 'app.js']) {
   copyFileSync(join(sidecarDir, file), join(mediaDir, file));
 }

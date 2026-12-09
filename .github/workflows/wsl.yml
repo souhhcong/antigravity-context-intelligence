@@ -9,6 +9,7 @@ on:
     paths:
       - 'cli/**'
       - 'sidecars/context_monitor/parser.mjs'
+      - 'sidecars/context_monitor/parser/**'
       - 'sidecars/context_monitor/main.mjs'
       - 'vscode-extension/extension.cjs'
       - 'vscode-extension/scripts/**'
