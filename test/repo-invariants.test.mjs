@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
 
@@ -45,4 +45,19 @@ test('agy plugin validate --strict passes and counts the hook, skills and sideca
   assert.equal(report.components.hooks, 1);
   assert.equal(report.components.skills, 2);
   assert.equal(report.components.sidecars, 1);
+});
+
+test('parser modules import only from modules listed before them in parser.mjs', () => {
+  // parser.mjs lists its modules in dependency order ("//   name.mjs   What it covers").
+  const order = [...read('sidecars/context_monitor/parser.mjs').matchAll(/^\/\/ {3}([\w-]+\.mjs) +\S/gm)].map((m) => m[1]);
+  const files = readdirSync(join(repoDir, 'sidecars/context_monitor/parser')).filter((f) => f !== 'types.mjs').sort();
+  assert.deepEqual([...order].sort(), files, 'parser.mjs lists every module in parser/ (types.mjs aside)');
+  for (const [i, mod] of order.entries()) {
+    const code = read(`sidecars/context_monitor/parser/${mod}`);
+    assert.match(code.split('\n')[1], /^\/\/ \S/, `${mod} starts with a line saying what it covers`);
+    for (const [, dep] of code.matchAll(/^(?:import|export) [^;]*? from '\.\/([\w-]+\.mjs)';$/gm)) {
+      assert.ok(order.indexOf(dep) >= 0 && order.indexOf(dep) < i, `${mod} imports ${dep}, which parser.mjs lists after it`);
+    }
+    assert.doesNotMatch(code, /from '\.\.\/parser\.mjs'/, `${mod} imports the public entry point`);
+  }
 });
