@@ -3951,6 +3951,10 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
     // read the hand-off's smaller context as a compaction. Outside plan/execute
     // every turn is the planner's, so this is simply the last model.
     const turnModel = inExecutionPhase ? executorModel : plannerModel;
+    // What model comparisons (compaction, model_switch) go by: the model, or,
+    // once the session has a known model, "this phase's unknown model", which
+    // is never the other phase's.
+    const modelIdentity = turnModel || (rawModel ? `?${inExecutionPhase ? 'exec' : 'plan'}` : '');
     // The latest turn's model is the session's active one (cache profile, header).
     if (turnModel) rawModel = turnModel;
 
@@ -4158,7 +4162,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
         }
       }
     } else {
-      const sameModel = !prevModel || turnModel === prevModel;
+      const sameModel = !prevModel || modelIdentity === prevModel;
       // Without a checkpoint only a large shrink of the model's own context
       // means compaction. A small drop is the same conversation (a cold cache
       // on it is an ordinary cache miss, attributed below), and a drop on a
@@ -4488,9 +4492,9 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
 
     prevCtx = ctx;
     prevOutput = output;
-    prevModel = turnModel || prevModel;
+    prevModel = modelIdentity || prevModel;
     if (!isIncompleteTurn) {
-      prevModelKey = turnModelKey || prevModelKey;
+      prevModelKey = modelIdentity ? turnModelKey : prevModelKey;
       prevPhase = phase;
     }
     prevTurnIdx = i;

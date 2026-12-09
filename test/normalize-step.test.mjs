@@ -209,3 +209,36 @@ test('the first executor turn with no usable model stays unknown, not the planne
   assert.equal(res.compactionCount, 0);
   assert.equal(res.rawModel, 'gemini-4-neon-high', 'the last known model stays the active one');
 });
+
+test('an executor turn with an unknown model is compared as its own model, not the planner\'s', () => {
+  const turn = (i, model, input, cached, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: cached, output_tokens: 10, ...extra });
+  const user = JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const approved = (i) => JSON.stringify({ step_index: i, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'plan approved' });
+
+  // The planner returning after an unknown executor is compared with its own
+  // last context (20K), not the executor's 120K: no compaction.
+  const back = parseTranscript(
+    [
+      user,
+      turn(1, 'gemini-4-neon-high', 20_000, 0, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      approved(2),
+      turn(3, { id: 'x' }, 120_000, 0, { tool_calls: [{ name: 'enter_plan_mode' }] }),
+      turn(4, 'gemini-4-neon-high', 1_000, 20_000),
+    ].join('\n'),
+  );
+  assert.equal(back.compactionCount, 0);
+  assert.deepEqual(back.turns.map((t) => Boolean(t.compacted)), [false, false, false]);
+
+  // Consecutive unknown executor turns: only the hand-off is a model switch.
+  const exec = parseTranscript(
+    [
+      user,
+      turn(1, 'gemini-4-neon-high', 20_000, 0, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      approved(2),
+      turn(3, { id: 'x' }, 30_000, 0),
+      turn(4, { id: 'x' }, 1_000, 30_000),
+    ].join('\n'),
+  );
+  assert.deepEqual(exec.turns.map((t) => t.cacheEvent), [null, 'model_switch', null]);
+});
