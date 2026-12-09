@@ -3526,10 +3526,11 @@ function isValidToolCall(tc) {
 }
 
 /**
- * A parsed transcript line as a TranscriptStep. A line that is valid JSON but
- * not an object (an array, a number) becomes an empty step `{}`: every line
- * is one logged step, and results pair with calls by position, so it keeps its
- * place. A known field holding the wrong type (a string token count, a model
+ * A parsed transcript line as a TranscriptStep, or null when it is not a step.
+ * Results pair with calls by position, so lines that are not objects keep
+ * the place they always had: an array line counts as an (empty) step `{}`,
+ * and any other value (`null`, a number, a string) is skipped. Both are
+ * counted as `step`. A known field holding the wrong type (a string token count, a model
  * that is not a string) is removed, so every reader sees it as absent
  * instead of each guessing on its own. A tool call that is not an object
  * becomes `{}`, and one with a non-string name loses the name: results pair
@@ -3538,12 +3539,12 @@ function isValidToolCall(tc) {
  * is removed. Removals are counted (stepFieldDrops()), so a
  * change in Antigravity's format shows up there instead of as odd numbers.
  * @param {unknown} obj
- * @returns {TranscriptStep}
+ * @returns {TranscriptStep | null}
  */
 export function normalizeStep(obj) {
   if (!isPlainObject(obj)) {
     droppedStepFields.step = (droppedStepFields.step || 0) + 1;
-    return {};
+    return Array.isArray(obj) ? {} : null;
   }
   const raw = /** @type {{ [key: string]: unknown }} */ (obj);
   /** @type {{ [key: string]: unknown }} */

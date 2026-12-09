@@ -18,14 +18,43 @@ test('normalizeStep passes a well-formed step through as the same object', () =>
   assert.equal(normalizeStep(step), step);
 });
 
-test('a line that is JSON but not an object becomes an empty step and is counted', () => {
+test('a line that is not an object keeps the place it had: arrays as empty steps, other values skipped', () => {
   clearParserCaches();
-  const values = [null, 'PLANNER_RESPONSE', 42, true, [], [{ type: 'PLANNER_RESPONSE' }]];
-  for (const v of values) {
+  for (const v of [[], [{ type: 'PLANNER_RESPONSE' }]]) {
     assert.deepEqual(normalizeStep(v), {}, JSON.stringify(v));
   }
-  assert.deepEqual(stepFieldDrops(), { step: values.length });
+  for (const v of [null, 'PLANNER_RESPONSE', 42, true]) {
+    assert.equal(normalizeStep(v), null, JSON.stringify(v));
+  }
+  assert.deepEqual(stepFieldDrops(), { step: 6 });
   clearParserCaches();
+});
+
+test('a stray null line changes nothing: a subagent result after it still links the child', () => {
+  const child = 'eeeeeeee-1111-2222-3333-444444444444';
+  const lines = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi', created_at: '2026-12-01T10:00:00Z' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      input_tokens: 10_000,
+      cache_read_tokens: 0,
+      output_tokens: 50,
+      created_at: '2026-12-01T10:00:01Z',
+      tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Checker' } }],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', created_at: '2026-12-01T10:00:50Z', content: `Created the following subagent:\n{ "conversationId": "${child}" }` }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 500, cache_read_tokens: 10_000, output_tokens: 20, created_at: '2026-12-01T10:00:51Z' }),
+  ];
+  const withNull = [lines[0], lines[1], 'null', lines[2], lines[3]];
+  const res = parseTranscript(withNull.join('\n'), 4096);
+  assert.deepEqual(res.subagentLinks.map((l) => l.id), [child]);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(res)),
+    JSON.parse(JSON.stringify(parseTranscript(lines.join('\n'), 4096))),
+    'the same analysis, timing and TTL learning included',
+  );
 });
 
 test('normalizeStep drops known fields of the wrong type, keeps the rest, and counts each drop', () => {
