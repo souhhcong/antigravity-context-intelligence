@@ -242,3 +242,23 @@ test('an executor turn with an unknown model is compared as its own model, not t
   );
   assert.deepEqual(exec.turns.map((t) => t.cacheEvent), [null, 'model_switch', null]);
 });
+
+test('unknown planner and executor models keep separate last contexts', () => {
+  const turn = (i, model, input, cached, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: cached, output_tokens: 10, ...extra });
+  // An unknown planner at 120K, the planner labeled at 90K, then an unknown
+  // executor at 70K: the executor has no earlier context of its own, so its
+  // first turn is not a 120K → 70K compaction of the planner's unknown model.
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' }),
+      turn(1, { id: 'x' }, 120_000, 0),
+      turn(2, 'gemini-4-neon-high', 1_000, 89_000, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      JSON.stringify({ step_index: 3, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'plan approved' }),
+      turn(4, { id: 'y' }, 70_000, 0),
+    ].join('\n'),
+  );
+  assert.equal(res.turns.length, 3);
+  assert.deepEqual(res.turns.map((t) => Boolean(t.compacted)), [false, false, false]);
+  assert.equal(res.compactionCount, 0);
+});

@@ -3955,6 +3955,10 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
     // once the session has a known model, "this phase's unknown model", which
     // is never the other phase's.
     const modelIdentity = turnModel || (rawModel ? `?${inExecutionPhase ? 'exec' : 'plan'}` : '');
+    // Which last context a turn is measured against when the previous turn ran
+    // another model: its model's, or, with none known, its phase's unknown
+    // model's, never the other phase's unknown one.
+    const ctxKey = turnModel ? normalizeModelKey(turnModel) : `?${inExecutionPhase ? 'exec' : 'plan'}`;
     // The latest turn's model is the session's active one (cache profile, header).
     if (turnModel) rawModel = turnModel;
 
@@ -4167,7 +4171,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
       // means compaction. A small drop is the same conversation (a cold cache
       // on it is an ordinary cache miss, attributed below), and a drop on a
       // hand-off to another model is just that model's smaller context.
-      const before = sameModel ? prevCtx : lastCtxByModel.get(normalizeModelKey(turnModel));
+      const before = sameModel ? prevCtx : lastCtxByModel.get(ctxKey);
       compacted = before != null && ctx < before * COMPACTION_SHRINK;
       if (compacted) compactBefore = before;
       buckets.systemPrompt = Math.min(buckets.systemPrompt, ctx);
@@ -4235,7 +4239,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
     // model's context size, not what was added.
     if (!compacted && topContributors == null && prevTurnIdx >= 0) {
       const crossModel = turnModelKey !== prevModelKey;
-      const prevOwnCtx = lastCtxByModel.get(turnModelKey);
+      const prevOwnCtx = lastCtxByModel.get(ctxKey);
       const ownDelta = crossModel ? (prevOwnCtx != null ? ctx - prevOwnCtx : null) : delta;
       const totalEst = DYNAMIC_KEYS.reduce((acc, k) => acc + est[k], 0);
       if (ownDelta != null && ownDelta > 0 && totalEst > 0) {
@@ -4441,7 +4445,7 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
     }
 
     if (!isIncompleteTurn) {
-      lastCtxByModel.set(turnModelKey, ctx);
+      lastCtxByModel.set(ctxKey, ctx);
       lastByModelPhase.set(modelPhaseKey, {
         stepIdx: i,
         ctx,
