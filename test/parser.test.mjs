@@ -673,6 +673,42 @@ test('extractConversationTitle and listRecentConversations scan appDataDirs newe
   }
 });
 
+test('extractConversationTitle titles from the user request, not the blocks Antigravity appends', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-ctx-test-'));
+  const titleOf = (content) => {
+    const file = join(root, `t-${Math.random().toString(36).slice(2)}.jsonl`);
+    writeFileSync(file, JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content }) + '\n');
+    return extractConversationTitle(file);
+  };
+  try {
+    // The shape every real first prompt has: a short request leaves room for
+    // the settings-change text to fill the rest of the 56-character title.
+    const settings =
+      '<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (Medium). No need to comment on this change if the user doesn\'t ask about it.\n</USER_SETTINGS_CHANGE>';
+    const metadata = '<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-08T21:15:01+01:00.\n</ADDITIONAL_METADATA>';
+    assert.equal(titleOf(`<USER_REQUEST>\nare pr 38 ready to merge?\n</USER_REQUEST>\n${metadata}\n${settings}`), 'are pr 38 ready to merge?');
+    assert.equal(titleOf(`<USER_REQUEST>\nReply with exactly: OK\n</USER_REQUEST>\n${settings}`), 'Reply with exactly: OK');
+    // A block Antigravity adds later is ignored without knowing its name.
+    assert.equal(titleOf('<USER_REQUEST>\nfix the parser\n</USER_REQUEST>\n<SOME_FUTURE_BLOCK>\nnoise\n</SOME_FUTURE_BLOCK>'), 'fix the parser');
+    // Without the wrapper, the known blocks are still stripped.
+    assert.equal(titleOf(`plain prompt\n${settings}\n${metadata}`), 'plain prompt');
+    // A request that is empty falls through to the next user message.
+    const file = join(root, 'empty-first.jsonl');
+    writeFileSync(
+      file,
+      [
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `<USER_REQUEST>\n \n</USER_REQUEST>\n${settings}` },
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\nsecond prompt\n</USER_REQUEST>' },
+      ]
+        .map((o) => JSON.stringify(o))
+        .join('\n') + '\n',
+    );
+    assert.equal(extractConversationTitle(file), 'second prompt');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('normalizeModelKey strips effort suffixes and normalizes casing', () => {
   assert.equal(normalizeModelKey('Gemini-4-Neon-High'), 'gemini-4-neon');
   assert.equal(normalizeModelKey('gemini-4-hydrogen-xhigh'), 'gemini-4-hydrogen');
