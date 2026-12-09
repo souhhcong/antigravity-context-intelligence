@@ -1461,6 +1461,17 @@ if (isDirectEntrypoint(import.meta.url)) {
     process.stdout.write('\x1b[?25h\x1b[?1049l');
   };
 
+  // Before switching screens: a signal that arrives while the first frame is
+  // drawing must still restore the terminal.
+  process.on('SIGINT', () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    cleanup();
+    process.exit(0);
+  });
+
   process.stdout.write('\x1b[?1049h\x1b[?25l');
   draw();
 
@@ -1495,13 +1506,4 @@ if (isDirectEntrypoint(import.meta.url)) {
     pollSnapshot(state, { appDataDirs: opts.appDataDirs, app: opts.app });
     draw();
   }, opts.interval);
-
-  process.on('SIGINT', () => {
-    cleanup();
-    process.exit(0);
-  });
-  process.on('SIGTERM', () => {
-    cleanup();
-    process.exit(0);
-  });
 }
