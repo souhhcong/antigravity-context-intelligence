@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LEGACY_PLUGIN_NAME } from '../sidecars/context_monitor/migrate.mjs';
@@ -172,6 +172,45 @@ test('ownsCurrentId: only the copy agy runs under the current id, and only once 
   assert.equal(ownsCurrentId(setup(t, { installAs: null })), false, 'not installed');
 });
 
+/** Writes agy's ~/.gemini/config/config.json `plugins` section, as `agy plugin enable/disable` do. */
+const setPlugins = (home, plugins) => writeFileSync(join(home, '.gemini', 'config', 'config.json'), JSON.stringify({ plugins, sidecars: {} }, null, 2));
+
+test('ownsCurrentId follows agy\'s enabled state: a disabled old copy no longer keeps its saved tabs', noSymlinks, (t) => {
+  const s = setup(t);
+  // The migration's waiting state: `agy plugin disable context-monitor` ran, the folder stays.
+  const old = join(s.plugins, LEGACY_PLUGIN_NAME);
+  mkdirSync(old);
+  writeFileSync(join(old, 'plugin.json'), JSON.stringify({ name: LEGACY_PLUGIN_NAME }));
+  assert.equal(ownsCurrentId(s), false, 'enabled by default (no config entry)');
+  setPlugins(s.home, { [LEGACY_PLUGIN_NAME]: { enabled: true } });
+  assert.equal(ownsCurrentId(s), false, 'enabled');
+  setPlugins(s.home, { [LEGACY_PLUGIN_NAME]: { enabled: false } });
+  assert.equal(ownsCurrentId(s), true, 'disabled: nothing registers the old id');
+  // agy keys the state by folder name, not by the id in plugin.json.
+  setPlugins(s.home, { [PLUGIN_NAME]: { enabled: false } });
+  assert.equal(ownsCurrentId(s), false, 'another entry disabled, the old copy still enabled');
+  writeFileSync(join(s.home, '.gemini', 'config', 'config.json'), '{ not json');
+  assert.equal(ownsCurrentId(s), false, 'an unreadable config counts as enabled');
+
+  // End to end: the disabled old copy no longer blocks the repair.
+  setPlugins(s.home, { [LEGACY_PLUGIN_NAME]: { enabled: false } });
+  const opts = { root: s.root, home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => false, spawnImpl: () => assert.fail('no waiter') };
+  assert.equal(startPaneTabRepair(opts), 'repaired');
+  assert.deepEqual(JSON.parse(readFileSync(s.file, 'utf8')), repairStoredTabs(storage()).items);
+});
+
+test('startPaneTabRepair leaves the tabs of an enabled old copy alone', noSymlinks, (t) => {
+  const s = setup(t);
+  const before = readFileSync(s.file, 'utf8');
+  const old = join(s.plugins, LEGACY_PLUGIN_NAME);
+  mkdirSync(old);
+  writeFileSync(join(old, 'plugin.json'), JSON.stringify({ name: LEGACY_PLUGIN_NAME }));
+  setPlugins(s.home, { [LEGACY_PLUGIN_NAME]: { enabled: true } });
+  const opts = { root: s.root, home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => false, spawnImpl: () => assert.fail('no waiter') };
+  assert.equal(startPaneTabRepair(opts), 'skipped');
+  assert.equal(readFileSync(s.file, 'utf8'), before);
+});
+
 test('startPaneTabRepair repairs at once when the app is closed, else starts one waiter', noSymlinks, (t) => {
   const s = setup(t);
   const spawned = [];
@@ -299,6 +338,61 @@ test('a write between reading and replacing the file is kept: the repair starts 
   assert.deepEqual(JSON.parse(readFileSync(s.file, 'utf8')), { ...repairStoredTabs(storage()).items, late: 'write' });
   assert.equal(staged, 2, 'started over from the newer file');
   assert.deepEqual(readdirSync(s.dir).filter((f) => f.endsWith('.tmp')), [], 'no temp file left behind');
+});
+
+/** Saves one setting the way the app's StorageManager does: read, write a temp file, rename it over. */
+function hostSave(file, key, value) {
+  const items = JSON.parse(readFileSync(file, 'utf8'));
+  const tmp = `${file}.${process.pid}.1.tmp`;
+  writeFileSync(tmp, JSON.stringify({ ...items, [key]: value }, null, 2));
+  renameSync(tmp, file);
+}
+
+test('a setting the app saves after the last look at its lock survives the repair', noSymlinks, (t) => {
+  const s = setup(t);
+  let writes = 0;
+  const writing = () => {
+    if (++writes === 1) hostSave(s.file, 'zoomLevel', '1.5');
+  };
+  const result = repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => false, writing });
+  assert.deepEqual(result, { status: 'repaired', changed: 3 });
+  assert.equal(writes, 2, 'the first write went to the replaced file; started over from the save');
+  assert.deepEqual(JSON.parse(readFileSync(s.file, 'utf8')), { ...repairStoredTabs(storage()).items, zoomLevel: '1.5' });
+});
+
+test('an app that replaces a stale lock and saves after the last lock check keeps its save', noSymlinks, (t) => {
+  const s = setup(t);
+  const before = JSON.parse(readFileSync(s.file, 'utf8'));
+  lockApp(s.dir, 42); // left by a crashed app
+  const alive = new Set();
+  let writes = 0;
+  const writing = () => {
+    if (++writes > 1) return;
+    // A new instance takes over the stale lock and saves, right before the repair writes.
+    unlockApp(s.dir);
+    lockApp(s.dir, 43);
+    alive.add(43);
+    hostSave(s.file, 'zoomLevel', '1.5');
+  };
+  const result = repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: (pid) => alive.has(pid), writing });
+  assert.deepEqual(result, { status: 'app-running' });
+  assert.equal(writes, 1);
+  assert.deepEqual(JSON.parse(readFileSync(s.file, 'utf8')), { ...before, zoomLevel: '1.5' }, 'the save stands, and nothing is written under the new instance');
+});
+
+test('a shorter repair is padded, never truncated, and keeps the file\'s mode', { skip: process.platform === 'win32' }, (t) => {
+  // Dropping a duplicate tab makes the text shorter than before.
+  const panes = { conversationPanes: { both: { tabs: [sidecarTab(LEGACY_SIDECAR_ID, 1), sidecarTab(SIDECAR_ID, 1)], activeTabId: 'x' } } };
+  const items = { 'aux-pane-v2-session': JSON.stringify(panes) };
+  const s = setup(t, { items });
+  chmodSync(s.file, 0o600);
+  const before = readFileSync(s.file);
+  assert.equal(repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => false }).status, 'repaired');
+  const after = readFileSync(s.file);
+  assert.equal(after.length, before.length);
+  assert.match(after.toString(), /\} +$/);
+  assert.deepEqual(JSON.parse(after.toString()), repairStoredTabs(items).items);
+  assert.equal(statSync(s.file).mode & 0o777, 0o600);
 });
 
 test('the file is left alone if the app starts while the repair is writing', noSymlinks, (t) => {

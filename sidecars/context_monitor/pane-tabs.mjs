@@ -13,7 +13,7 @@
 // when it already is (a hook run from agy CLI), otherwise by a small detached
 // process that waits for the app to quit.
 import { spawn } from 'node:child_process';
-import { chmodSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, fsyncSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -147,9 +147,22 @@ export function repairStoredTabs(items) {
 }
 
 /**
+ * Whether agy has disabled the plugin in plugins/<folder>. agy keeps that in
+ * ~/.gemini/config/config.json as `plugins.<folder>.enabled: false` (what
+ * `agy plugin disable` writes; the migration's first step), and runs a plugin
+ * that has no entry there.
+ */
+function pluginDisabled({ home }) {
+  const plugins = readJson(join(home, '.gemini', 'config', 'config.json'))?.plugins;
+  return (folder) => plugins?.[folder]?.enabled === false;
+}
+
+/**
  * True when agy runs this copy under the current id (a plugins/ entry,
  * symlinked or not, that resolves here and whose plugin.json names it), and
- * no installed plugin still registers the old sidecar id.
+ * no enabled plugin still registers the old sidecar id. A disabled old copy
+ * (the migration keeps one while settings still point into it) registers
+ * nothing, so its saved tabs already show the error.
  */
 export function ownsCurrentId({ root = DEFAULT_ROOT, home = homedir() } = {}) {
   if (PLUGIN_NAME === LEGACY_PLUGIN_NAME) return false;
@@ -162,10 +175,14 @@ export function ownsCurrentId({ root = DEFAULT_ROOT, home = homedir() } = {}) {
   } catch {
     return false;
   }
+  const disabled = pluginDisabled({ home });
   let owns = false;
   for (const name of entries) {
     const id = readJson(join(plugins, name, 'plugin.json'))?.name;
-    if (id === LEGACY_PLUGIN_NAME) return false;
+    if (id === LEGACY_PLUGIN_NAME) {
+      if (!disabled(name)) return false;
+      continue;
+    }
     if (id !== PLUGIN_NAME) continue;
     try {
       if (realpathSync(join(plugins, name)) === self) owns = true;
@@ -184,9 +201,8 @@ function readText(path) {
   }
 }
 
-/** The file's current text and its repaired form, or null when it has no old-id tab. */
-function planRepair(file) {
-  const text = readText(file);
+/** The repaired form of the file's text, or null when it has no old-id tab. */
+function planRepair(text) {
   if (text === null || !text.includes(LEGACY_SIDECAR_ID)) return null;
   let items;
   try {
@@ -197,7 +213,39 @@ function planRepair(file) {
   if (!items || typeof items !== 'object' || Array.isArray(items)) return null;
   const { items: fixed, changed } = repairStoredTabs(items);
   // The app's own format (JSON.stringify with 2-space indent).
-  return changed ? { text, out: JSON.stringify(fixed, null, 2), changed } : null;
+  return changed ? { out: JSON.stringify(fixed, null, 2), changed } : null;
+}
+
+function readFd(fd) {
+  try {
+    return readFileSync(fd, 'utf-8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Overwrites the open file from the start in one go. A shorter text is padded
+ * with trailing spaces (valid JSON), so no truncate leaves a moment where the
+ * file holds a cut-off copy.
+ */
+function overwrite(fd, text, oldText) {
+  const oldBytes = Buffer.byteLength(oldText);
+  let buf = Buffer.from(text, 'utf-8');
+  if (buf.length < oldBytes) buf = Buffer.concat([buf, Buffer.alloc(oldBytes - buf.length, 0x20)]);
+  for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off, off);
+  fsyncSync(fd);
+}
+
+/** True when `path` still names the open file (nothing was renamed over it). */
+function stillAt(fd, path) {
+  try {
+    const a = fstatSync(fd);
+    const b = statSync(path);
+    return a.ino === b.ino && a.dev === b.dev;
+  } catch {
+    return false;
+  }
 }
 
 const WRITE_ATTEMPTS = 3;
@@ -206,6 +254,15 @@ const WRITE_ATTEMPTS = 3;
  * Rewrites the app's saved old-id tabs if the app is closed. Returns
  * { status: 'repaired', changed } | { status: 'app-running' } | { status: 'none' }
  * | { status: 'busy' } (the file kept changing under it; a later run retries).
+ *
+ * The app has no lock on the file to share: it saves by reading it, writing a
+ * temp file and renaming that over it. So the repair writes into the file it
+ * read, through the descriptor it read it from, instead of renaming a copy
+ * over it. A save that lands at any point after that read, even after the
+ * last look at the app's lock, renames a new file over the path: it stands,
+ * the repair's write goes to the replaced file, and the repair starts over
+ * from the save. (The app writes in place only where rename is refused, on
+ * Windows, where the repair never writes.)
  */
 export function repairPaneTabs({
   home = homedir(),
@@ -213,42 +270,41 @@ export function repairPaneTabs({
   env = process.env,
   isAlive = pidAlive,
   host = hostname(),
-  // Runs between staging the new file and comparing (tests write there).
+  // Test hooks: after planning (before the last comparison), and after the
+  // last look at the app's lock (right before the write).
   staged = () => {},
+  writing = () => {},
 } = {}) {
   const dir = appDataDir({ home, platform, env });
   const file = join(dir, 'app_storage.json');
   const running = () => isAppRunning({ dir, platform, isAlive, host });
   // While the app runs, only look: it would write its in-memory copy back over a change.
-  if (running()) return { status: planRepair(file) ? 'app-running' : 'none' };
+  if (running()) return { status: planRepair(readText(file)) ? 'app-running' : 'none' };
   // Read only now that it's closed, so its last save on quit is in what gets rewritten.
   for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt++) {
-    const plan = planRepair(file);
-    if (!plan) return { status: 'none' };
-    let mode;
+    let fd;
     try {
-      mode = statSync(file).mode & 0o777;
+      fd = openSync(file, 'r+');
     } catch {
-      // Keep the default mode.
+      return { status: 'none' };
     }
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmp, plan.out, 'utf-8');
-    if (mode !== undefined && process.platform !== 'win32') chmodSync(tmp, mode);
-    staged();
-    // Replace the file only if nothing wrote it since it was read, and the app
-    // is still closed. The host check comes last, so the only gap left before
-    // the rename is a readlink and a kill(0): the app has no lock it shares to
-    // close it, and in that time it can't start, take its lock and save.
-    if (readText(file) !== plan.text) {
-      rmSync(tmp, { force: true });
-      continue;
+    try {
+      const text = readFd(fd);
+      const plan = planRepair(text);
+      if (!plan) return { status: 'none' };
+      staged();
+      // A writer that saved since the read: start over from its save.
+      if (!stillAt(fd, file) || readText(file) !== text) continue;
+      if (running()) return { status: 'app-running' };
+      writing();
+      overwrite(fd, plan.out, text);
+      // Something renamed a save over the file since it was opened: that save
+      // stands, and this write went to the file it replaced.
+      if (!stillAt(fd, file)) continue;
+      return { status: 'repaired', changed: plan.changed };
+    } finally {
+      closeSync(fd);
     }
-    if (running()) {
-      rmSync(tmp, { force: true });
-      return { status: 'app-running' };
-    }
-    renameSync(tmp, file);
-    return { status: 'repaired', changed: plan.changed };
   }
   return { status: 'busy' };
 }
