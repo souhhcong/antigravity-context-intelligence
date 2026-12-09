@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -96,6 +96,7 @@ function installBoth(t) {
   for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'index.html', 'styles.css', 'app.js', 'package.json']) {
     copyFileSync(join(repoDir, 'sidecars', 'context_monitor', f), join(current, f));
   }
+  cpSync(join(repoDir, 'sidecars', 'context_monitor', 'parser'), join(current, 'parser'), { recursive: true });
   writeFileSync(join(current, 'migrate.mjs'), 'export function startMigration() { globalThis.__migrationStarts = (globalThis.__migrationStarts || 0) + 1; }\n');
   const view = join(plugins, LEGACY_PLUGIN_NAME, 'sidecars', 'context_monitor');
   mkdirSync(view, { recursive: true });

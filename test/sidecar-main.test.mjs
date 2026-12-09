@@ -36,7 +36,7 @@ export class SidecarApp {
 }
 `;
 
-const VERSION_RE = /^const PARSER_VERSION = (\d+);$/m;
+const VERSION_RE = /^(export )?const PARSER_VERSION = (\d+);$/m;
 
 /** The sidecar files that hold JS code, relative to its folder. */
 function parserFiles(dir) {
@@ -48,7 +48,7 @@ function currentParserVersion() {
   const src = join(repoDir, 'sidecars', 'context_monitor');
   for (const f of parserFiles(src)) {
     const m = readFileSync(join(src, f), 'utf-8').match(VERSION_RE);
-    if (m) return Number(m[1]);
+    if (m) return Number(m[2]);
   }
   throw new Error('PARSER_VERSION not found');
 }
@@ -76,7 +76,7 @@ async function loadSidecar(t, { parserVersion, appData: sharedAppData } = {}) {
     const file = parserFiles(dir).find((f) => VERSION_RE.test(readFileSync(join(dir, f), 'utf-8')));
     assert.ok(file, 'PARSER_VERSION found');
     const code = readFileSync(join(dir, file), 'utf-8');
-    writeFileSync(join(dir, file), code.replace(VERSION_RE, `const PARSER_VERSION = ${parserVersion};`));
+    writeFileSync(join(dir, file), code.replace(VERSION_RE, `$1const PARSER_VERSION = ${parserVersion};`));
   }
   const sdk = join(dir, 'node_modules', 'sidecar_sdk');
   mkdirSync(sdk, { recursive: true });

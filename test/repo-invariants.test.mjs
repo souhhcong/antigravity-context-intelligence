@@ -12,6 +12,7 @@ const read = (p) => readFileSync(join(repoDir, p), 'utf8');
 // Same pairs vscode-extension/scripts/sync-shared.mjs generates at package time.
 const SYNCED = [
   ['sidecars/context_monitor/parser.mjs', 'vscode-extension/shared/parser.mjs'],
+  ['sidecars/context_monitor/parser', 'vscode-extension/shared/parser'],
   ['sidecars/context_monitor/index.html', 'vscode-extension/media/index.html'],
   ['sidecars/context_monitor/styles.css', 'vscode-extension/media/styles.css'],
   ['sidecars/context_monitor/app.js', 'vscode-extension/media/app.js'],

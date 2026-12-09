@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -14,6 +14,9 @@ mkdirSync(sharedDir, { recursive: true });
 mkdirSync(mediaDir, { recursive: true });
 
 copyFileSync(join(sidecarDir, 'parser.mjs'), join(sharedDir, 'parser.mjs'));
+// The modules parser.mjs re-exports (cleared first, so a removed module can't linger).
+rmSync(join(sharedDir, 'parser'), { recursive: true, force: true });
+cpSync(join(sidecarDir, 'parser'), join(sharedDir, 'parser'), { recursive: true });
 for (const file of ['index.html', 'styles.css', 'app.js']) {
   copyFileSync(join(sidecarDir, file), join(mediaDir, file));
 }

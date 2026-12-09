@@ -27,6 +27,8 @@ import { LEGACY_PLUGIN_NAME } from '../sidecars/context_monitor/migrate.mjs';
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(repo, p), 'utf8');
+// The parser's entry point and every module under parser/.
+const PARSER_FILES = ['sidecars/context_monitor/parser.mjs', ...readdirSync(join(repo, 'sidecars/context_monitor/parser')).map((f) => `sidecars/context_monitor/parser/${f}`)];
 const json = (p) => JSON.parse(read(p));
 const DOCS = ['README.md', 'docs/MANUAL.md', 'vscode-extension/README.md'];
 const readme = read('README.md');
@@ -180,7 +182,7 @@ test('"zero outbound network requests": parser, sidecar and extension host load 
     'cli/statusline.mjs',
     'cli/tui.mjs',
     'cli/launch-tui.mjs',
-    'sidecars/context_monitor/parser.mjs',
+    ...PARSER_FILES,
     'sidecars/context_monitor/main.mjs',
     'skills/context-intelligence/scripts/inspect.mjs',
     'bench/run-bench.mjs',
@@ -190,13 +192,13 @@ test('"zero outbound network requests": parser, sidecar and extension host load 
   const NET = /['"]node:(?:https?|http2|net|tls|dgram|dns)['"]|\bglobalThis\.fetch\b|\bnew WebSocket\b|\bXMLHttpRequest\b/;
   for (const f of files) assert.doesNotMatch(read(f), NET, `${f} reaches for the network`);
   // The webview's only fetch() is served by the extension host over postMessage.
-  assert.doesNotMatch(read('sidecars/context_monitor/parser.mjs'), /(?<![.\w])fetch\(/);
+  for (const f of PARSER_FILES) assert.doesNotMatch(read(f), /(?<![.\w])fetch\(/, f);
 });
 
 test('the opt-in update check is the one network request, and the manual says how it works', () => {
   const sidecarDir = 'sidecars/context_monitor';
   const NET = /(?<![.\w])fetch\(|\bglobalThis\.fetch\b|['"]node:(?:https?|http2|net|tls|dgram|dns)['"]/;
-  const netFiles = readdirSync(join(repo, sidecarDir))
+  const netFiles = [...readdirSync(join(repo, sidecarDir)), ...readdirSync(join(repo, sidecarDir, 'parser')).map((f) => `parser/${f}`)]
     .filter((f) => /\.m?js$/.test(f) && f !== 'app.js')
     .filter((f) => NET.test(read(`${sidecarDir}/${f}`)));
   assert.deepEqual(netFiles, ['updates.mjs'], 'only updates.mjs may reach the network');
@@ -248,7 +250,7 @@ test('context ceiling and Compact alert presets in the manual match app.js', () 
 test('numeric thresholds quoted in the manual match parser constants', () => {
   assert.match(manual, new RegExp(`in the ${COMPACTION_ROI_WINDOW} turns after compacting`));
   assert.match(manual, new RegExp(`inherited context of ${HEAVY_SUBAGENT_START / 1000}K\\+ or run ${LONG_SUBAGENT_TURNS}\\+ turns`));
-  const parser = read('sidecars/context_monitor/parser.mjs');
+  const parser = PARSER_FILES.map(read).join('\n');
   const maxSub = /const MAX_SUBAGENTS = (\d+);/.exec(parser)?.[1];
   assert.ok(maxSub && manual.includes(`Rollups past ${maxSub} children`));
   const cap = /const MAX_TARGET_SHARE = ([\d.]+);/.exec(parser)?.[1];
