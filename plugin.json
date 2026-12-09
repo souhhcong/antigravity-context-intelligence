@@ -1,7 +1,7 @@
 {
   "name": "context-intelligence",
   "displayName": "Context Intelligence",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Live context window, prompt cache, cost, and agent telemetry suite for Google Antigravity. Tracks token breakdown, cache TTL and bust causes, optimal compaction timing, orchestrator savings, and subagent usage using 0 extra LLM tokens by default, with optional opt-in self-inspection and guardrails.",
   "author": {
     "name": "souhhcong",
