@@ -118,7 +118,7 @@ Commits and PR titles must match `feat(<scope>): <description>` or `fix(<scope>)
 AGY_E2E=1 node --test test/update-e2e.test.mjs
 ```
 
-`e2e/` drives the Context pane in a real browser: the shipped sidecar and parser serve sample sessions from a scratch directory, offline. Unit tests already run `app.js` in a simulated DOM, so these cover what only a real browser and the real sidecar show: data flowing from transcript to page, the session picker, the limit and TTL menus kept across reloads, per-model cache curves, image export, and Settings. They also check that no view scrolls sideways at side-panel widths, and run axe accessibility checks in both themes. They use the installed Google Chrome:
+`e2e/` drives the Context pane in a real browser: the shipped sidecar and parser serve sample sessions from a scratch directory, offline. Unit tests already run the pane's scripts (`ui/`) in a simulated DOM, so these cover what only a real browser and the real sidecar show: data flowing from transcript to page, the session picker, the limit and TTL menus kept across reloads, per-model cache curves, image export, and Settings. They also check that no view scrolls sideways at side-panel widths, and run axe accessibility checks in both themes. They use the installed Google Chrome:
 
 ```bash
 npm ci

@@ -211,7 +211,7 @@ test('packager lists files with forward slashes and skips scripts, hidden folder
     const files = [
       'package.json',
       'extension.cjs',
-      join('media', 'app.js'),
+      join('media', 'ui', 'core.js'),
       join('media', 'deep', 'nested file.css'),
       join('shared', 'parser.mjs'),
       join('scripts', 'package-vsix.mjs'),
@@ -225,8 +225,8 @@ test('packager lists files with forward slashes and skips scripts, hidden folder
     }
     assert.deepEqual(listPackageFiles(root), [
       'extension.cjs',
-      'media/app.js',
       'media/deep/nested file.css',
+      'media/ui/core.js',
       'package.json',
       'shared/parser.mjs',
     ]);

@@ -93,10 +93,10 @@ function installBoth(t) {
   const plugins = join(home, 'plugins');
   const current = join(plugins, PLUGIN_NAME, 'sidecars', 'context_monitor');
   mkdirSync(current, { recursive: true });
-  for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'index.html', 'styles.css', 'app.js', 'package.json']) {
+  for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'index.html', 'styles.css', 'package.json']) {
     copyFileSync(join(repoDir, 'sidecars', 'context_monitor', f), join(current, f));
   }
-  cpSync(join(repoDir, 'sidecars', 'context_monitor', 'parser'), join(current, 'parser'), { recursive: true });
+  for (const d of ['parser', 'ui']) cpSync(join(repoDir, 'sidecars', 'context_monitor', d), join(current, d), { recursive: true });
   writeFileSync(join(current, 'migrate.mjs'), 'export function startMigration() { globalThis.__migrationStarts = (globalThis.__migrationStarts || 0) + 1; }\n');
   const view = join(plugins, LEGACY_PLUGIN_NAME, 'sidecars', 'context_monitor');
   mkdirSync(view, { recursive: true });
@@ -132,7 +132,7 @@ test('an old tab gets the current pane, without a second migration or update che
   assert.ok(app, 'the view started a sidecar app');
   assert.equal(app.running, true);
   assert.equal(app.pages.get('/')(), readFileSync(join(current, 'index.html'), 'utf8'), 'the same pane as new tabs');
-  assert.equal(app.apis.get('GET /app.js')().body, readFileSync(join(current, 'app.js'), 'utf8'));
+  assert.equal(app.apis.get('GET /ui/core.js')().body, readFileSync(join(current, 'ui', 'core.js'), 'utf8'));
   assert.deepEqual(app.apis.get('GET /api/context')({}), { conversationId: null, hasData: false, etag: 'none' });
 
   const status = await app.apis.get('GET /api/update-status')({ force: '1' });

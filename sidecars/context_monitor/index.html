@@ -6,7 +6,36 @@
   <title>Context</title>
   <script src="/preload.js"></script>
   <link rel="stylesheet" href="/styles.css">
-  <script src="/app.js" defer></script>
+  <!-- The pane's code, in load order. Plain scripts sharing one scope: each
+       sees every earlier file's top-level names, and code that runs while
+       loading may only use those (functions run later may use any file's).
+         core.js           Shared by every UI file: constants, the page state, saved settings, number formatting, fetching from the host, and tab switching.
+         compaction.js     The context limit and Compact controls, the turns-left estimate, and the burn and waste hints.
+         cache.js          Prompt-cache view: classifying cache misses, the cache TTL controls and the cache section.
+         sections.js       Overview sections: output, cost and quota, subagents, context hogs, and the selected turn's details.
+         history-chart.js  The History tab's context chart, and the axis and SVG helpers both charts use.
+         survival-chart.js The Cache tab's survival curve: model tabs, detail box and the now marker.
+         render.js         Rendering a snapshot and the Cache tab, polling the host, and the tab buttons.
+         cards.js          Shareable chart cards: building the SVG, rasterizing it and exporting it.
+         sessions.js       Popover menus (limit, Compact, cache TTL) and the session picker.
+         chart-hover.js    Hovering and scrubbing the History chart and the survival curve, and redrawing them on resize.
+         beta.js           The idle refresh of the Compact status, and the Beta settings (opt-in agent features).
+         updates.js        The plugin's update check, banner and in-pane Update (Antigravity only).
+         boot.js           Hover tooltips, the test hooks, and the first poll.
+  -->
+  <script src="/ui/core.js" defer></script>
+  <script src="/ui/compaction.js" defer></script>
+  <script src="/ui/cache.js" defer></script>
+  <script src="/ui/sections.js" defer></script>
+  <script src="/ui/history-chart.js" defer></script>
+  <script src="/ui/survival-chart.js" defer></script>
+  <script src="/ui/render.js" defer></script>
+  <script src="/ui/cards.js" defer></script>
+  <script src="/ui/sessions.js" defer></script>
+  <script src="/ui/chart-hover.js" defer></script>
+  <script src="/ui/beta.js" defer></script>
+  <script src="/ui/updates.js" defer></script>
+  <script src="/ui/boot.js" defer></script>
 </head>
 <body>
   <main class="panel">

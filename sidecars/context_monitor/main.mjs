@@ -1,5 +1,5 @@
 // @ts-check
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // @ts-expect-error -- Antigravity provides sidecar_sdk at runtime and publishes no types for it.
@@ -18,10 +18,12 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // with this plugin's own sidecar, so neither runs twice.
 const LEGACY_VIEW = process.env.AGY_CTX_LEGACY_VIEW === '1';
 
-const STATIC = {
-  '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
-  '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
-};
+/** @type {Record<string, [string, string]>} Route -> [file in this folder, content type]. */
+const STATIC = { '/styles.css': ['styles.css', 'text/css; charset=utf-8'] };
+// The pane's scripts (index.html loads them in order), whatever ui/ holds.
+for (const file of readdirSync(join(__dirname, 'ui'))) {
+  if (file.endsWith('.js')) STATIC[`/ui/${file}`] = [join('ui', file), 'application/javascript; charset=utf-8'];
+}
 
 /**
  * The part of the SDK's app this sidecar uses. Request data is whatever the

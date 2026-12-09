@@ -448,7 +448,7 @@ export function planCompaction(rawParams, { task = 'mixed', repeatDistances = nu
  * A plan fitted to the window in use: target and band clamped to 85% of
  * `limit`. When the whole band lies above that cap, the cap is the cheapest
  * reachable point and the band becomes the stretch below it costing within
- * 10% of it. Mirrored in app.js and extension.cjs (keep in sync).
+ * 10% of it. Mirrored in ui/core.js and extension.cjs (keep in sync).
  * @param {CompactionPlan | null | undefined} plan
  * @param {number} limit
  */

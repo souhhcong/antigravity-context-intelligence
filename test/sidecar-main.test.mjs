@@ -76,10 +76,10 @@ async function loadSidecar(t, { parserVersion, appData: sharedAppData } = {}) {
   const dir = join(root, 'sidecar');
   const src = join(repoDir, 'sidecars', 'context_monitor');
   mkdirSync(dir, { recursive: true });
-  for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'migrate.mjs', 'index.html', 'styles.css', 'app.js', 'package.json']) {
+  for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'migrate.mjs', 'index.html', 'styles.css', 'package.json']) {
     copyFileSync(join(src, f), join(dir, f));
   }
-  if (existsSync(join(src, 'parser'))) cpSync(join(src, 'parser'), join(dir, 'parser'), { recursive: true });
+  for (const d of ['parser', 'ui']) cpSync(join(src, d), join(dir, d), { recursive: true });
   if (parserVersion !== undefined) {
     const file = parserFiles(dir).find((f) => VERSION_RE.test(readFileSync(join(dir, f), 'utf-8')));
     assert.ok(file, 'PARSER_VERSION found');
@@ -114,7 +114,9 @@ test('main.mjs registers the page, static assets and the context API, then runs'
   const { app, dir } = await loadSidecar(t);
   assert.equal(app.running, true);
   assert.deepEqual([...app.pages.keys()], ['/']);
-  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/api/sessions', '/api/update-status', '/app.js', '/styles.css']);
+  const ui = readdirSync(join(dir, 'ui')).map((f) => `/ui/${f}`);
+  assert.ok(ui.length > 1);
+  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/api/sessions', '/api/update-status', '/styles.css', ...ui].sort());
   assert.deepEqual([...(app.posts?.keys() || [])], ['/api/beta-config', '/api/update']);
   for (const { method } of app.apis.values()) assert.equal(method, 'GET');
 
@@ -125,10 +127,12 @@ test('main.mjs registers the page, static assets and the context API, then runs'
   assert.equal(css.headers['Cache-Control'], 'no-store');
   assert.equal(css.body, readFileSync(join(dir, 'styles.css'), 'utf-8'));
 
-  const js = app.apis.get('/app.js').fn();
-  assert.equal(js.contentType, 'application/javascript; charset=utf-8');
-  assert.equal(js.headers['Cache-Control'], 'no-store');
-  assert.equal(js.body, readFileSync(join(dir, 'app.js'), 'utf-8'));
+  for (const route of ui) {
+    const js = app.apis.get(route).fn();
+    assert.equal(js.contentType, 'application/javascript; charset=utf-8');
+    assert.equal(js.headers['Cache-Control'], 'no-store');
+    assert.equal(js.body, readFileSync(join(dir, route.slice(1)), 'utf-8'));
+  }
 });
 
 test('/api/context rejects missing and malformed conversation ids before touching disk', async (t) => {

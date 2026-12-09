@@ -5,10 +5,10 @@ import { join } from 'node:path';
 import { buildSurvivalSummary } from '../sidecars/context_monitor/parser/prompt-cache.mjs';
 import { pageSessionChoices } from '../sidecars/context_monitor/parser/sessions.mjs';
 import { parseTranscript } from '../sidecars/context_monitor/parser/analyze.mjs';
-import { bootApp, flush, key, pointer, texts } from './helpers/dom.mjs';
+import { bootApp, flush, key, pointer, texts, uiScripts } from './helpers/dom.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
-// Boots the real app.js against the real index.html in a tiny fake DOM
+// Boots the pane's real scripts (ui/) against the real index.html in a tiny fake DOM
 // (test/helpers/dom.mjs) and checks what it draws.
 
 const CONV = 'aaaaaaaa-1111-2222-3333-444444444444';
@@ -550,10 +550,11 @@ test('UI sources stay CSP-safe: no inline handlers, javascript: URLs or eval', (
   assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'inline event handler in index.html');
   assert.doesNotMatch(html, /javascript:/i);
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i, 'inline <script> in index.html');
-  const js = readFileSync(join(dir, 'app.js'), 'utf-8');
-  assert.doesNotMatch(js, /\beval\s*\(|new\s+Function\s*\(|setTimeout\s*\(\s*['"`]/);
-  assert.doesNotMatch(js, /\.on[a-z]+\s*=/, 'property event handlers');
-  assert.doesNotMatch(js, /setAttribute\(\s*['"]on/i);
+  for (const { file, code } of uiScripts()) {
+    assert.doesNotMatch(code, /\beval\s*\(|new\s+Function\s*\(|setTimeout\s*\(\s*['"`]/, file);
+    assert.doesNotMatch(code, /\.on[a-z]+\s*=/, `property event handlers in ${file}`);
+    assert.doesNotMatch(code, /setAttribute\(\s*['"]on/i, file);
+  }
 });
 
 test('Overview shows a turns-to-compact hint only when the estimate is meaningful', async () => {
@@ -783,7 +784,7 @@ test('turns-to-compact in multi-model sessions names the model that gets there f
   assert.equal(app.$('burn-hint').title, 'Orchestrator growing ~1.0K/turn (median of last 5) · compact alert at 400.0K');
 });
 
-test('app.js turnsToTarget matches the parser\'s estimateTurnsToTarget', async () => {
+test('the pane\'s turnsToTarget matches the parser\'s estimateTurnsToTarget', async () => {
   const { estimateTurnsToTarget } = await import('../sidecars/context_monitor/parser/compaction.mjs');
   const { hooks } = await bootApp();
   const m = (contextTokens, perTurn, sampleTurns = 4, modelName = 'A') => ({ modelName, contextTokens, perTurn, sampleTurns });
@@ -1831,8 +1832,9 @@ test('a host that pushes snapshots replaces the page poll loop', async () => {
 });
 
 test('the page loads nothing from the network: no external fonts, styles or scripts', () => {
-  for (const file of ['index.html', 'styles.css', 'app.js']) {
-    const text = readFileSync(join(repoDir, 'sidecars', 'context_monitor', file), 'utf-8');
+  const dir = join(repoDir, 'sidecars', 'context_monitor');
+  const files = [...['index.html', 'styles.css'].map((file) => ({ file, code: readFileSync(join(dir, file), 'utf-8') })), ...uiScripts()];
+  for (const { file, code: text } of files) {
     assert.doesNotMatch(text, /fonts\.(googleapis|gstatic)\.com/, `${file} references Google Fonts`);
     if (file === 'index.html') assert.doesNotMatch(text, /(href|src)=["']https?:/i, 'index.html loads a remote URL');
     if (file === 'styles.css') assert.doesNotMatch(text, /@import|url\(\s*["']?https?:/i, 'styles.css loads a remote URL');

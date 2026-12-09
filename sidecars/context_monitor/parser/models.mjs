@@ -143,7 +143,7 @@ const AUTO_LIMIT_TIERS = [128_000, 200_000, 256_000, 400_000, 512_000, 1_000_000
  * The window context is measured against (the panel's and status bar's
  * `Auto`): the auto-compact point while context stays near it, else the
  * model's window, rounded up to a standard tier if context ran past even that.
- * app.js and extension.cjs carry copies of this rule; a test keeps them equal.
+ * ui/core.js and extension.cjs carry copies of this rule; a test keeps them equal.
  * @param {{ autoCompactLimit?: number, currentContext?: number, modelContextLimit?: number, cache?: { peakContext?: number } } | null | undefined} snapshot
  * @returns {number}
  */

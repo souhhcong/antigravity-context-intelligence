@@ -131,7 +131,7 @@ test(
 
     // 4. The still-running sidecar serves the new files, so the pane's reload
     //    picks up the release's UI.
-    const appJs = app.gets.get('/app.js')();
-    assert.equal(appJs.body, readFileSync(join(pluginDir, 'sidecars', 'context_monitor', 'app.js'), 'utf-8'));
+    const coreJs = app.gets.get('/ui/core.js')();
+    assert.equal(coreJs.body, readFileSync(join(pluginDir, 'sidecars', 'context_monitor', 'ui', 'core.js'), 'utf-8'));
   },
 );
