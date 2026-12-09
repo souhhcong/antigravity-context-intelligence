@@ -13,17 +13,19 @@
 // when it already is (a hook run from agy CLI), otherwise by a small detached
 // process that waits for the app to quit.
 import { spawn } from 'node:child_process';
-import { chmodSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { LEGACY_PLUGIN_NAME } from './migrate.mjs';
-import { PLUGIN_NAME } from './updates.mjs';
+import { LEGACY_PLUGIN_NAME, PLUGIN_NAME } from './updates.mjs';
 
 export const SIDECAR_NAME = 'context_monitor';
 export const LEGACY_SIDECAR_ID = `${LEGACY_PLUGIN_NAME}/${SIDECAR_NAME}`;
 export const SIDECAR_ID = `${PLUGIN_NAME}/${SIDECAR_NAME}`;
-export const POLL_MS = 2000;
+// Short, so a quit followed by a quick relaunch is still seen as a quit: the
+// relaunched app reads the old tabs back into memory, after which the file can
+// only be fixed when that instance quits. Each poll is a readlink and a kill(0).
+export const POLL_MS = 250;
 const DEFAULT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 /** The app's tab id for a sidecar view (`sidecar__<sidecar id>__<path>`). */
@@ -58,29 +60,38 @@ export function pidAlive(pid) {
 }
 
 /**
- * True while the app may be running. Electron holds a `SingletonLock` link to
- * `<host>-<pid>` in its user-data folder (macOS, Linux) or a `lockfile`
- * (Windows) while it runs. Anything unclear counts as running, so the file is
- * never written under a live app.
+ * Who holds the app's single-instance lock. Electron keeps a `SingletonLock`
+ * link to `<host>-<pid>` in its user-data folder (macOS, Linux) or a
+ * `lockfile` (Windows) while it runs. Returns { pid } for a process on this
+ * host, { unknown: true } when there is a lock without a pid to check, or {}.
  */
-export function isAppRunning({ dir, platform = process.platform, isAlive = pidAlive, host = hostname() }) {
+export function lockOwner({ dir, platform = process.platform, host = hostname() }) {
   if (platform === 'win32') {
     try {
       statSync(join(dir, 'lockfile'));
-      return true;
+      return { unknown: true };
     } catch (err) {
-      return err?.code !== 'ENOENT';
+      return err?.code === 'ENOENT' ? {} : { unknown: true };
     }
   }
   let target;
   try {
     target = readlinkSync(join(dir, 'SingletonLock'));
   } catch (err) {
-    return err?.code !== 'ENOENT';
+    return err?.code === 'ENOENT' ? {} : { unknown: true };
   }
   const m = /^(.*)-(\d+)$/.exec(target);
-  if (!m || m[1] !== host) return true;
-  return isAlive(Number(m[2]));
+  return m && m[1] === host ? { pid: Number(m[2]) } : { unknown: true };
+}
+
+/**
+ * True while the app may be running. Anything unclear (a lock from another
+ * host, an unreadable lock, Windows' lockfile) counts as running, so the file
+ * is never written under a live app.
+ */
+export function isAppRunning({ dir, platform = process.platform, isAlive = pidAlive, host = hostname() }) {
+  const owner = lockOwner({ dir, platform, host });
+  return owner.unknown ? true : owner.pid ? isAlive(owner.pid) : false;
 }
 
 /** Points one pane's old-id tabs at the current id. Returns how many it changed. */
@@ -165,46 +176,67 @@ export function ownsCurrentId({ root = DEFAULT_ROOT, home = homedir() } = {}) {
   return owns;
 }
 
-function writeAtomic(path, text) {
-  let mode;
+function readText(path) {
   try {
-    mode = statSync(path).mode & 0o777;
+    return readFileSync(path, 'utf-8');
   } catch {
-    // Keep the default mode.
+    return null;
   }
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, text, 'utf-8');
-  if (mode !== undefined && process.platform !== 'win32') chmodSync(tmp, mode);
-  renameSync(tmp, path);
 }
 
-/**
- * Rewrites the app's saved old-id tabs if the app is closed. Returns
- * { status: 'repaired', changed } | { status: 'app-running' } | { status: 'none' }.
- */
-export function repairPaneTabs({ home = homedir(), platform = process.platform, env = process.env, isAlive = pidAlive, host = hostname() } = {}) {
-  const dir = appDataDir({ home, platform, env });
-  const file = join(dir, 'app_storage.json');
-  let text;
-  try {
-    text = readFileSync(file, 'utf-8');
-  } catch {
-    return { status: 'none' };
-  }
-  if (!text.includes(LEGACY_SIDECAR_ID)) return { status: 'none' };
+/** The file's current text and its repaired form, or null when it has no old-id tab. */
+function planRepair(file) {
+  const text = readText(file);
+  if (text === null || !text.includes(LEGACY_SIDECAR_ID)) return null;
   let items;
   try {
     items = JSON.parse(text);
   } catch {
-    return { status: 'none' };
+    return null;
   }
-  if (!items || typeof items !== 'object' || Array.isArray(items)) return { status: 'none' };
+  if (!items || typeof items !== 'object' || Array.isArray(items)) return null;
   const { items: fixed, changed } = repairStoredTabs(items);
-  if (!changed) return { status: 'none' };
-  // Checked last, right before writing: a running app would write its in-memory copy back over this.
-  if (isAppRunning({ dir, platform, isAlive, host })) return { status: 'app-running' };
-  writeAtomic(file, JSON.stringify(fixed, null, 2));
-  return { status: 'repaired', changed };
+  // The app's own format (JSON.stringify with 2-space indent).
+  return changed ? { text, out: JSON.stringify(fixed, null, 2), changed } : null;
+}
+
+const WRITE_ATTEMPTS = 3;
+
+/**
+ * Rewrites the app's saved old-id tabs if the app is closed. Returns
+ * { status: 'repaired', changed } | { status: 'app-running' } | { status: 'none' }
+ * | { status: 'busy' } (the file kept changing under it; a later run retries).
+ */
+export function repairPaneTabs({ home = homedir(), platform = process.platform, env = process.env, isAlive = pidAlive, host = hostname() } = {}) {
+  const dir = appDataDir({ home, platform, env });
+  const file = join(dir, 'app_storage.json');
+  const running = () => isAppRunning({ dir, platform, isAlive, host });
+  // While the app runs, only look: it would write its in-memory copy back over a change.
+  if (running()) return { status: planRepair(file) ? 'app-running' : 'none' };
+  // Read only now that it's closed, so its last save on quit is in what gets rewritten.
+  for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt++) {
+    const plan = planRepair(file);
+    if (!plan) return { status: 'none' };
+    let mode;
+    try {
+      mode = statSync(file).mode & 0o777;
+    } catch {
+      // Keep the default mode.
+    }
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, plan.out, 'utf-8');
+    if (mode !== undefined && process.platform !== 'win32') chmodSync(tmp, mode);
+    // Replace the file only if the app is still closed and nothing wrote it since it was read.
+    const stillRunning = running();
+    if (stillRunning || readText(file) !== plan.text) {
+      rmSync(tmp, { force: true });
+      if (stillRunning) return { status: 'app-running' };
+      continue;
+    }
+    renameSync(tmp, file);
+    return { status: 'repaired', changed: plan.changed };
+  }
+  return { status: 'busy' };
 }
 
 /**
@@ -252,7 +284,13 @@ function readFileSafe(path) {
   }
 }
 
-/** Waits for the app to quit, then repairs. Resolves to repairPaneTabs' result. */
+/**
+ * Waits for the app to quit, then repairs. Resolves to repairPaneTabs' result.
+ * It waits for the process that held the lock to exit, not only for the lock
+ * to go, since the app may still be saving after removing its lock. A
+ * relaunch between two polls shows up as a new pid: the new instance already
+ * holds the old tabs in memory, so it waits for that one to quit too.
+ */
 export async function waitThenRepair({
   home = homedir(),
   platform = process.platform,
@@ -263,8 +301,15 @@ export async function waitThenRepair({
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
 } = {}) {
   const dir = appDataDir({ home, platform, env });
+  let lastPid = 0;
   for (;;) {
-    while (isAppRunning({ dir, platform, isAlive, host })) await sleep(pollMs);
+    const owner = lockOwner({ dir, platform, host });
+    if (owner.pid) lastPid = owner.pid;
+    const busy = owner.unknown || (owner.pid && isAlive(owner.pid)) || (lastPid && isAlive(lastPid));
+    if (busy) {
+      await sleep(pollMs);
+      continue;
+    }
     const result = repairPaneTabs({ home, platform, env, isAlive, host });
     if (result.status !== 'app-running') return result;
   }

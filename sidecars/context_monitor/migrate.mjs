@@ -25,9 +25,10 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findAgyBinary } from './parser.mjs';
-import { PLUGIN_NAME, installPath } from './updates.mjs';
+import { startPaneTabRepair } from './pane-tabs.mjs';
+import { LEGACY_PLUGIN_NAME, PLUGIN_NAME, installPath } from './updates.mjs';
 
-export const LEGACY_PLUGIN_NAME = 'context-monitor';
+export { LEGACY_PLUGIN_NAME };
 /** Repository URLs this project's plugin.json has carried, before and after the rename. */
 export const OUR_REPOS = Object.freeze([
   'https://github.com/souhhcong/antigravity-context-intelligence',
@@ -838,8 +839,24 @@ async function isCleanSingleCommitClone(dir) {
 /**
  * Runs the migration once. Resolves to the recorded state:
  * { status: 'done' | 'waiting' | 'failed' | 'skipped', detail, steps, lastAttemptMs }.
+ * Once it's done, also starts the repair of the app's saved Context tabs:
+ * the sidecar and hook that started this run checked too early (the old copy
+ * was still installed then), and nothing else may run before the app quits.
  */
-export async function runMigration({
+export async function runMigration({ repairTabs = startPaneTabRepair, ...opts } = {}) {
+  const result = await migrateOnce(opts);
+  if (result.status === 'done') {
+    const { root = DEFAULT_ROOT, home = homedir(), env = process.env } = opts;
+    try {
+      await repairTabs({ root, home, env });
+    } catch {
+      // Retried by the next sidecar start or hook run.
+    }
+  }
+  return result;
+}
+
+async function migrateOnce({
   root = DEFAULT_ROOT,
   home = homedir(),
   env = process.env,

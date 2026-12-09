@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LEGACY_PLUGIN_NAME } from '../sidecars/context_monitor/migrate.mjs';
@@ -203,16 +203,93 @@ test('startPaneTabRepair repairs at once when the app is closed, else starts one
   assert.equal(startPaneTabRepair(opts), 'none');
 });
 
-test('waitThenRepair polls until the app quits, then repairs', noSymlinks, async (t) => {
+test('waitThenRepair polls until the app process exits, then repairs', noSymlinks, async (t) => {
   const s = setup(t);
+  const alive = new Set([42]);
   lockApp(s.dir, 42);
   let polls = 0;
   const sleep = async () => {
-    if (++polls === 3) unlockApp(s.dir);
+    polls++;
+    // Electron removes its lock while the process is still saving: keep waiting for the pid.
+    if (polls === 2) unlockApp(s.dir);
+    if (polls === 4) alive.delete(42);
   };
-  const result = await waitThenRepair({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => true, sleep });
+  const result = await waitThenRepair({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: (pid) => alive.has(pid), sleep });
+  assert.deepEqual(result, { status: 'repaired', changed: 3 });
+  assert.equal(polls, 4);
+});
+
+test('a quit and relaunch between two polls is waited out, never written under the new instance', noSymlinks, async (t) => {
+  const s = setup(t);
+  const before = readFileSync(s.file, 'utf8');
+  const alive = new Set([42]);
+  lockApp(s.dir, 42);
+  let polls = 0;
+  const sleep = async () => {
+    polls++;
+    if (polls === 1) {
+      // The app quits and a replacement starts before the next poll.
+      alive.delete(42);
+      unlockApp(s.dir);
+      lockApp(s.dir, 43);
+      alive.add(43);
+    } else if (polls === 3) {
+      // It already read the old tabs into memory, so nothing was written under it.
+      assert.equal(readFileSync(s.file, 'utf8'), before);
+      alive.delete(43);
+    }
+  };
+  const result = await waitThenRepair({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: (pid) => alive.has(pid), sleep });
   assert.deepEqual(result, { status: 'repaired', changed: 3 });
   assert.equal(polls, 3);
+});
+
+test('a final save the app makes while quitting is kept', noSymlinks, (t) => {
+  const s = setup(t);
+  lockApp(s.dir, 42);
+  const finalSave = (key) => {
+    const items = JSON.parse(readFileSync(s.file, 'utf8'));
+    writeFileSync(s.file, JSON.stringify({ ...items, [key]: 'saved on quit' }, null, 2));
+  };
+  // The app saves and exits right as the repair checks on it.
+  let checks = 0;
+  const isAlive = () => {
+    if (++checks === 1) finalSave('zoomLevel');
+    return false;
+  };
+  assert.equal(repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive }).status, 'repaired');
+  const after = JSON.parse(readFileSync(s.file, 'utf8'));
+  assert.equal(after.zoomLevel, 'saved on quit');
+  assert.deepEqual(after, { ...repairStoredTabs(storage()).items, zoomLevel: 'saved on quit' });
+});
+
+test('a write between reading and replacing the file is kept: the repair starts over from it', noSymlinks, (t) => {
+  const s = setup(t);
+  lockApp(s.dir, 42);
+  let checks = 0;
+  const isAlive = () => {
+    // The second check sits between the read and the replace.
+    if (++checks === 2) {
+      const items = JSON.parse(readFileSync(s.file, 'utf8'));
+      writeFileSync(s.file, JSON.stringify({ ...items, late: 'write' }, null, 2));
+    }
+    return false;
+  };
+  assert.equal(repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive }).status, 'repaired');
+  assert.deepEqual(JSON.parse(readFileSync(s.file, 'utf8')), { ...repairStoredTabs(storage()).items, late: 'write' });
+  assert.ok(checks >= 3, 'checked the app again before the second attempt');
+  assert.deepEqual(readdirSync(s.dir).filter((f) => f.endsWith('.tmp')), [], 'no temp file left behind');
+});
+
+test('the file is left alone if the app starts while the repair is writing', noSymlinks, (t) => {
+  const s = setup(t);
+  const before = readFileSync(s.file, 'utf8');
+  lockApp(s.dir, 42);
+  let checks = 0;
+  const isAlive = () => ++checks > 1;
+  assert.deepEqual(repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive }), { status: 'app-running' });
+  assert.equal(readFileSync(s.file, 'utf8'), before);
+  assert.deepEqual(readdirSync(s.dir).filter((f) => f.endsWith('.tmp')), []);
 });
 
 test('the detached --wait process repairs the real file once the app process exits', { ...noSymlinks, timeout: 20_000 }, async (t) => {

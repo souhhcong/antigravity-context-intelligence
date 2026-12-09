@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -25,7 +25,9 @@ import {
   statePath,
 } from '../sidecars/context_monitor/migrate.mjs';
 import { findAgyBinary } from '../sidecars/context_monitor/parser.mjs';
+import { LEGACY_SIDECAR_ID, SIDECAR_ID, appDataDir, startPaneTabRepair } from '../sidecars/context_monitor/pane-tabs.mjs';
 import { PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
+import { repoDir } from './helpers/zip.mjs';
 
 const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
 
@@ -197,6 +199,62 @@ test('runMigration disables, copies, repoints the statusline, then uninstalls th
   assert.match(JSON.parse(readFileSync(settings, 'utf8')).statusLine.command, /plugins[\\/]context-intelligence[\\/]cli[\\/]statusline\.mjs/);
   assert.equal(JSON.parse(readFileSync(statePath({ home }), 'utf8')).status, 'done');
   assert.equal(needsMigration({ root, home, nowMs: 5 + RETRY_MS, env: {} }), false, 'nothing left to move');
+});
+
+test('a finished migration starts the saved-tab repair itself (the earlier check saw the old copy)', async (t) => {
+  const repaired = [];
+  const repairTabs = async (opts) => repaired.push(opts);
+  const done = setup(t);
+  const res = await runMigration({ ...done, env: {}, agyBin: 'agy', execFileImpl: fakeAgy({ home: done.home }).execFileImpl, nowMs: 5, repairTabs });
+  assert.equal(res.status, 'done');
+  assert.deepEqual(repaired, [{ root: done.root, home: done.home, env: {} }]);
+
+  const failed = setup(t);
+  await runMigration({ ...failed, env: {}, agyBin: 'agy', execFileImpl: fakeAgy({ home: failed.home, fail: { uninstall: 'nope' } }).execFileImpl, nowMs: 5, repairTabs });
+  assert.equal(repaired.length, 1, 'not while the old copy is still installed');
+});
+
+test('first run with both copies installed: the migration alone repoints the app\'s saved Context tab', async (t) => {
+  const { home, root } = setup(t);
+  // The app is closed (no SingletonLock), and no later hook or sidecar start happens.
+  const dir = appDataDir({ home, env: {} });
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'app_storage.json');
+  const tab = { id: `sidecar__${LEGACY_SIDECAR_ID}__/`, content: { type: 'sidecarView', sidecarView: { sidecarId: LEGACY_SIDECAR_ID, path: '/' } } };
+  writeFileSync(file, JSON.stringify({ 'aux-pane-v2-session': JSON.stringify({ conversationPanes: { c: { tabs: [tab], activeTabId: tab.id } } }) }, null, 2));
+  assert.equal(startPaneTabRepair({ root, home, env: {} }), 'skipped', 'the old copy still registers the old id');
+
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: fakeAgy({ home }).execFileImpl, nowMs: 5 });
+  assert.equal(res.status, 'done');
+  const pane = JSON.parse(JSON.parse(readFileSync(file, 'utf8'))['aux-pane-v2-session']).conversationPanes.c;
+  assert.equal(pane.activeTabId, `sidecar__${SIDECAR_ID}__/`);
+  assert.equal(pane.tabs[0].content.sidecarView.sidecarId, SIDECAR_ID);
+});
+
+test('the detached `migrate.mjs --run` process repoints the saved tab too (run as the entry point)', {
+  skip: process.platform === 'win32' && 'the agy stand-in is a shebang script',
+}, (t) => {
+  const { home, root } = setup(t);
+  // The real modules, deployed into the current copy as agy would.
+  const sidecar = join(root, 'sidecars', 'context_monitor');
+  mkdirSync(sidecar, { recursive: true });
+  for (const f of ['migrate.mjs', 'pane-tabs.mjs', 'updates.mjs', 'parser.mjs']) {
+    copyFileSync(join(repoDir, 'sidecars', 'context_monitor', f), join(sidecar, f));
+  }
+  const agy = join(home, 'agy');
+  writeFileSync(agy, `#!${process.execPath}\nconst [, , a, b, id] = process.argv;\nif (a === 'plugin' && b === 'uninstall') require('fs').rmSync(${JSON.stringify(legacyPath({ home }))}, { recursive: true, force: true });\n`);
+  chmodSync(agy, 0o755);
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), AGY_BIN: agy };
+  const dir = appDataDir({ home, env });
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'app_storage.json');
+  const tab = { id: `sidecar__${LEGACY_SIDECAR_ID}__/`, content: { type: 'sidecarView', sidecarView: { sidecarId: LEGACY_SIDECAR_ID, path: '/' } } };
+  writeFileSync(file, JSON.stringify({ 'aux-pane-v2-session': JSON.stringify({ conversationPanes: { c: { tabs: [tab], activeTabId: tab.id } } }) }, null, 2));
+
+  execFileSync(process.execPath, [join(sidecar, 'migrate.mjs'), '--run'], { env, timeout: 30_000 });
+  assert.equal(JSON.parse(readFileSync(statePath({ home }), 'utf8')).status, 'done');
+  const pane = JSON.parse(JSON.parse(readFileSync(file, 'utf8'))['aux-pane-v2-session']).conversationPanes.c;
+  assert.equal(pane.activeTabId, `sidecar__${SIDECAR_ID}__/`);
 });
 
 test('runMigration keeps the old copy disabled while settings still point into it', async (t) => {

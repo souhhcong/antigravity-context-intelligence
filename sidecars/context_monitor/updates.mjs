@@ -12,9 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { findAgyBinary } from './parser.mjs';
 
 // The plugin id from plugin.json: agy installs to plugins/<id> and namespaces
-// skills as /<id>:<skill>. It was 'context-monitor' before the rename; migrate.mjs
-// moves installs made under that id.
+// skills as /<id>:<skill>. It was LEGACY_PLUGIN_NAME before the rename;
+// migrate.mjs moves installs made under that id.
 export const PLUGIN_NAME = 'context-intelligence';
+export const LEGACY_PLUGIN_NAME = 'context-monitor';
 export const REPO_URL = 'https://github.com/souhhcong/antigravity-context-intelligence';
 export const LATEST_RELEASE_API = 'https://api.github.com/repos/souhhcong/antigravity-context-intelligence/releases/latest';
 export const CHECK_TTL_MS = 6 * 3_600_000;
