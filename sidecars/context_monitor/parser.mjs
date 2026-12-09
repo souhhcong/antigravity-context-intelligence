@@ -1086,9 +1086,16 @@ export function findTranscriptFile(conversationId, appDataDirs = findAppDataDirs
   return null;
 }
 
+// Antigravity wraps what the user typed in <USER_REQUEST> and appends blocks of
+// its own after it (<ADDITIONAL_METADATA>, <USER_SETTINGS_CHANGE>, ...). Title
+// from the request alone when it is there, so a block Antigravity adds later
+// can't leak into titles.
 function cleanUserPromptTitle(raw) {
-  let text = String(raw || '')
+  const source = String(raw || '');
+  const request = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(source);
+  let text = (request ? request[1] : source)
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, ' ')
     .replace(/<\/?USER_REQUEST>/gi, ' ')
     .replace(/<\/?CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi, ' ')
     .replace(/\s+/g, ' ')
