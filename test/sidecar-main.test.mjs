@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -198,6 +198,62 @@ test('/api/sessions pages past the first 20 sessions and searches all of them', 
   const paged = await api({ q: 'task number', limit: '5' });
   assert.deepEqual(paged.sessions.map((s) => s.id), ids.slice(0, 5));
   assert.equal(paged.hasMore, true);
+  const next = await api({ q: 'task number', limit: '5', offset: '5' });
+  assert.deepEqual(next.sessions.map((s) => s.id), ids.slice(5, 10));
+});
+
+test('/api/sessions pages through 501 sessions by offset, past the largest reply', async (t) => {
+  const { app, appData } = await loadSidecar(t);
+  const api = app.apis.get('/api/sessions').fn;
+  const ids = Array.from({ length: 501 }, (_, i) => `${String(i).padStart(8, '0')}-1111-2222-3333-444444444444`);
+  const now = Date.now();
+  ids.forEach((id, i) => {
+    writeTranscript(appData, id, [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `Matching task ${i}` }]);
+    const at = new Date(now - i * 1000);
+    utimesSync(join(appData, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'), at, at);
+  });
+
+  // One reply holds at most 200; offsets reach the rest.
+  assert.equal((await api({ limit: '1000' })).sessions.length, 200);
+  for (const q of ['', 'matching']) {
+    const seen = [];
+    let page;
+    do {
+      page = await api({ q, limit: '200', offset: String(seen.length) });
+      seen.push(...page.sessions.map((s) => s.id));
+    } while (page.hasMore);
+    assert.deepEqual(seen, ids, `all 501 in order${q ? ' (search)' : ''}`);
+    assert.equal(page.sessions.length, 101);
+  }
+  const past = await api({ offset: '501' });
+  assert.deepEqual([past.sessions, past.hasMore], [[], false]);
+  assert.deepEqual((await api({ offset: 'junk', limit: '1' })).sessions.map((s) => s.id), [ids[0]], 'a bad offset starts at the top');
+});
+
+test('/api/sessions finds an uppercase id from any case, and lists and searches the title of a replaced transcript', async (t) => {
+  const { app, appData } = await loadSidecar(t);
+  const api = app.apis.get('/api/sessions').fn;
+  const UPPER = 'ABCDEF44-1111-2222-3333-444444444444';
+  const prompt = (text) => ({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: text });
+  writeTranscript(appData, UPPER, [prompt('Original prompt')]);
+  writeTranscript(appData, ID, [prompt('Something else')]);
+  for (const q of ['ABCDEF44', 'abcdef44', 'AbCdEf']) {
+    assert.deepEqual((await api({ q })).sessions.map((s) => s.id), [UPPER], `finds ${q}`);
+  }
+  assert.equal((await api({ q: 'original' })).sessions[0].title, 'Original prompt');
+
+  // Replaced atomically (a new file renamed over it): a new inode and first prompt.
+  const file = join(appData, 'brain', UPPER, '.system_generated', 'logs', 'transcript.jsonl');
+  writeFileSync(`${file}.tmp`, JSON.stringify(prompt('Replacement prompt')) + '\n');
+  renameSync(`${file}.tmp`, file);
+  const listed = (await api({})).sessions.find((s) => s.id === UPPER);
+  assert.equal(listed.title, 'Replacement prompt');
+  assert.deepEqual((await api({ q: 'replacement' })).sessions.map((s) => s.id), [UPPER]);
+  assert.deepEqual((await api({ q: 'original' })).sessions, []);
+
+  // Rewritten in place (same inode, shorter): read again too.
+  writeFileSync(file, JSON.stringify(prompt('Short')) + '\n');
+  assert.deepEqual((await api({ q: 'short' })).sessions.map((s) => s.title), ['Short']);
 });
 
 // The last parser version before delegation counted only delegated execution

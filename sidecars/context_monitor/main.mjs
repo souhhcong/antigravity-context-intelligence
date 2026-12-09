@@ -90,8 +90,9 @@ app.api(
 );
 
 // Session picker: recent sessions plus the one the host hands the pane. The
-// pane keeps the choice itself and asks /api/context for that id. `limit`
-// asks for a longer list and `q` searches all sessions by title or id.
+// pane keeps the choice itself and asks /api/context for that id. The list
+// comes a page at a time (`offset`, `limit`), and `q` searches all sessions by
+// title or id.
 app.api(
   '/api/sessions',
   (data) =>
@@ -99,6 +100,7 @@ app.api(
       const host = app.config?.conversationId || '';
       const { sessions, hasMore } = parser.listSessionChoices({
         limit: data?.limit,
+        offset: data?.offset,
         query: typeof data?.q === 'string' ? data.q : '',
       });
       return { current: parser.ID_RE.test(host) ? host : '', sessions, hasMore };

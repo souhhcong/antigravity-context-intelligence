@@ -1311,7 +1311,8 @@ function openingSender(c) {
  * Recent Antigravity conversations across app data directories, newest first,
  * yielded one at a time so a caller can stop at the first that suits it. Takes
  * the same options as `listRecentConversations` except `limit`, and yields the
- * same entries without `title`.
+ * same entries without `title`, plus the transcript's inode (`ino`) so callers
+ * can tell a replaced file from the one they saw before.
  */
 export function* iterateRecentConversations({ appDataDirs = findAppDataDirs(), excludeSubagents = true, budgetMs = Infinity } = {}) {
   const deadline = performance.now() + Math.max(0, budgetMs);
@@ -1320,7 +1321,7 @@ export function* iterateRecentConversations({ appDataDirs = findAppDataDirs(), e
   for (const c of candidates) {
     const isSubagent = childIds.has(c.id) || Boolean(openingSender(c));
     if (isSubagent && excludeSubagents) continue;
-    yield { id: c.id, path: c.path, appName: c.appName, mtimeMs: c.mtimeMs, size: c.size, isSubagent };
+    yield { id: c.id, path: c.path, appName: c.appName, mtimeMs: c.mtimeMs, size: c.size, ino: c.ino, isSubagent };
   }
 }
 
@@ -1344,7 +1345,7 @@ export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit
   const out = [];
   if (!(limit > 0)) return out;
   for (const c of iterateRecentConversations({ appDataDirs, excludeSubagents, budgetMs })) {
-    const { isSubagent, ...rest } = c;
+    const { isSubagent, ino: _ino, ...rest } = c;
     out.push({ ...rest, title: extractConversationTitle(c.path), isSubagent });
     if (out.length >= limit) break;
   }
@@ -1353,44 +1354,66 @@ export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit
 
 // Picker titles by transcript path, so searching past the first page does
 // not re-read every transcript's opening on each keystroke. A title comes from
-// the first user prompt, which never changes once written; an empty one is not
-// kept (the prompt may still be on its way).
+// the first user prompt, which never changes once written, so an entry holds
+// while the file is the same one, only ever growing: a replaced file (new
+// inode) or a rewritten one (smaller than when read) is read again. An empty
+// title is not kept (the prompt may still be on its way).
 const titleCache = new Map();
 
 function cachedConversationTitle(c) {
   const hit = titleCache.get(c.path);
-  if (hit && hit.ino === c.ino) return hit.title;
+  if (hit && c.ino !== undefined && hit.ino === c.ino && c.size >= hit.size) return hit.title;
   const title = extractConversationTitle(c.path);
-  if (title) setLruCache(titleCache, c.path, { ino: c.ino, title }, SESSION_TITLE_CACHE_MAX);
+  if (title) setLruCache(titleCache, c.path, { ino: c.ino, size: c.size, title }, SESSION_TITLE_CACHE_MAX);
+  else titleCache.delete(c.path);
   return title;
 }
 
 export const SESSION_PAGE_SIZE = 20;
-const SESSION_LIMIT_MAX = 500;
+const SESSION_LIMIT_MAX = 200;
 const SESSION_TITLE_CACHE_MAX = 2000;
+
+const nonNegativeInt = (v, fallback) => {
+  const n = Math.floor(Number(v));
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+};
 
 /**
  * Sessions for the pane's session picker: recent conversations newest first,
  * subagents included but flagged, with only what the picker shows (no file
- * paths). The first `limit` (capped at 500) are returned; `hasMore` says more
- * exist, so the picker can ask for a longer list. A `query` keeps only
- * sessions whose title contains it or whose id starts with it (both ignoring
- * case), searching every transcript rather than just the first page.
- * `budgetMs` caps subagent detection as in `listRecentConversations`.
+ * paths). Returns one page: `limit` sessions (at most 200) after skipping
+ * `offset`, with `hasMore` set when later ones exist, so the picker can page
+ * through any number of sessions. A `query` keeps only sessions whose title
+ * contains it or whose id starts with it (both ignoring case), searching
+ * every transcript rather than just the first page; `offset` then counts
+ * matches. `budgetMs` caps subagent detection as in `listRecentConversations`.
  */
-export function listSessionChoices({ appDataDirs = findAppDataDirs(), limit = SESSION_PAGE_SIZE, query = '', budgetMs = 250 } = {}) {
-  const max = Math.min(SESSION_LIMIT_MAX, Math.max(1, Math.floor(Number(limit)) || SESSION_PAGE_SIZE));
+export function listSessionChoices({
+  appDataDirs = findAppDataDirs(),
+  limit = SESSION_PAGE_SIZE,
+  offset = 0,
+  query = '',
+  budgetMs = 250,
+} = {}) {
+  const max = Math.min(SESSION_LIMIT_MAX, nonNegativeInt(limit, SESSION_PAGE_SIZE) || SESSION_PAGE_SIZE);
+  let skip = nonNegativeInt(offset, 0);
   const needle = String(query || '').trim().toLowerCase();
   const sessions = [];
   let hasMore = false;
   for (const c of iterateRecentConversations({ appDataDirs, excludeSubagents: false, budgetMs })) {
-    const title = cachedConversationTitle(c);
-    if (needle && !title.toLowerCase().includes(needle) && !c.id.startsWith(needle)) continue;
+    if (needle) {
+      const title = cachedConversationTitle(c);
+      if (!title.toLowerCase().includes(needle) && !c.id.toLowerCase().startsWith(needle)) continue;
+    }
+    if (skip > 0) {
+      skip -= 1;
+      continue;
+    }
     if (sessions.length >= max) {
       hasMore = true;
       break;
     }
-    sessions.push({ id: c.id, title, mtimeMs: c.mtimeMs, isSubagent: Boolean(c.isSubagent) });
+    sessions.push({ id: c.id, title: cachedConversationTitle(c), mtimeMs: c.mtimeMs, isSubagent: Boolean(c.isSubagent) });
   }
   return { sessions, hasMore };
 }

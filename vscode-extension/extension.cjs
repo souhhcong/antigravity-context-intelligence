@@ -559,13 +559,18 @@ function activate(context) {
   }
 
   /**
-   * What the pane's session picker shows: recent sessions (`query.limit` of
-   * them, or those matching `query.q`), the Auto one, and the pin.
+   * What the pane's session picker shows: a page of recent sessions
+   * (`query.offset`, `query.limit`, or those matching `query.q`), the Auto
+   * one, and the pin.
    */
   function sessionList(parser, query) {
     const auto = parser.listRecentConversations({ limit: 1, excludeSubagents: true, budgetMs: SIBLING_BUDGET_MS })[0];
     const q = query && typeof query === 'object' ? query : {};
-    const { sessions, hasMore } = parser.listSessionChoices({ limit: q.limit, query: typeof q.q === 'string' ? q.q : '' });
+    const { sessions, hasMore } = parser.listSessionChoices({
+      limit: q.limit,
+      offset: q.offset,
+      query: typeof q.q === 'string' ? q.q : '',
+    });
     return { current: auto ? auto.id : '', pinned: pinnedConvId || '', sessions, hasMore };
   }
 
@@ -809,7 +814,7 @@ function activate(context) {
         })),
       ];
       const picked = await vscode.window.showQuickPick(items, {
-        placeHolder: 'Select an Antigravity conversation to inspect',
+        placeHolder: 'Select a recent Antigravity conversation (the pane\'s session dropdown reaches older ones)',
         matchOnDescription: true,
         matchOnDetail: true,
       });

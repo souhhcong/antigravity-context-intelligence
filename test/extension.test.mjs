@@ -411,6 +411,9 @@ test('Auto mode stays on the parent session when a subagent transcript is writte
   await send({ type: 'sessions', reqId: 12, method: 'GET', body: null, query: { limit: '1' } });
   const firstPage = (await reply(12)).data;
   assert.deepEqual([firstPage.sessions.map((s) => s.id), firstPage.hasMore], [[CHILD], true]);
+  await send({ type: 'sessions', reqId: 13, method: 'GET', body: null, query: { limit: '1', offset: '1' } });
+  const secondPage = (await reply(13)).data;
+  assert.deepEqual([secondPage.sessions.map((s) => s.id), secondPage.hasMore], [[PARENT], false]);
 
   await send({ type: 'sessions', reqId: 2, method: 'POST', body: { pinned: CHILD } });
   assert.equal((await reply(2)).data.pinned, CHILD);

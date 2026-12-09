@@ -2307,49 +2307,70 @@ test('a sidecar with the current session only in its config loads it on boot and
   assert.equal(app.requests.at(-1).conversationId, CONV, 'later polls stay on it');
 });
 
-test('the session picker pages past the first sessions and searches all of them', async () => {
+/** A host's /api/sessions over `all`: `limit` sessions after `offset`, or matches for `q`. */
+function pagedSessions(all, current = all[0].id) {
+  return (req) => {
+    const offset = Number(req.query.offset) || 0;
+    const limit = Math.min(200, Number(req.query.limit) || 20);
+    const q = (req.query.q || '').toLowerCase();
+    const hits = all.filter((s) => !q || s.title.toLowerCase().includes(q) || s.id.toLowerCase().startsWith(q));
+    return { current, sessions: hits.slice(offset, offset + limit), hasMore: hits.length > offset + limit };
+  };
+}
+
+function manySessions(n, title = (i) => `Task ${i}`) {
   const now = Date.now();
-  // 22 sessions; the host lists `limit` of them, or those matching `q`.
-  const all = Array.from({ length: 22 }, (_, i) => ({
+  return Array.from({ length: n }, (_, i) => ({
     id: `${String(i).padStart(8, '0')}-1111-2222-3333-444444444444`,
-    title: i === 21 ? 'Archived migration' : `Task ${i}`,
+    title: title(i),
     mtimeMs: now - i * 60_000,
     isSubagent: false,
   }));
-  const OLDEST = all[21].id;
-  const app = await bootApp({
-    sessions: (req) => {
-      const limit = Number(req.query.limit) || 20;
-      const q = (req.query.q || '').toLowerCase();
-      const hits = all.filter((s) => !q || s.title.toLowerCase().includes(q) || s.id.startsWith(q));
-      return { current: all[0].id, sessions: hits.slice(0, limit), hasMore: hits.length > limit };
-    },
-    respond: (q) => snap({ conversationId: q.conversationId }),
-  });
+}
+
+test('the session picker pages through every session, moving focus to each new page', async () => {
+  // 501 sessions: past the 200 one reply may hold, 26 pages of 20.
+  const all = manySessions(501, (i) => (i === 500 ? 'Archived migration' : `Task ${i}`));
+  const LAST = all[500].id;
+  const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
   const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
   const more = () => app.$('session-menu').querySelector('.session-more');
 
   app.$('session-btn').click();
   await flush();
   assert.equal(app.doc.activeElement, app.$('session-search'), 'opening the menu focuses the search box');
-  assert.equal(app.sessionRequests.at(-1).query.limit, '20');
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20' });
   assert.deepEqual(ids(), all.slice(0, 20).map((s) => s.id));
   assert.equal(more().textContent, 'Show older sessions');
 
-  // "Show more" lists the next page, and keyboard focus lands on its first session.
+  // Each "Show more" asks for the next page by offset; keyboard focus on the
+  // row moves to the first session it added.
   key(app.$('session-search'), 'ArrowUp');
   assert.equal(app.doc.activeElement, more());
-  more().click();
-  await flush();
-  assert.equal(app.sessionRequests.at(-1).query.limit, '40');
-  assert.deepEqual(ids(), all.map((s) => s.id));
-  assert.equal(more(), null, 'nothing left to show');
-  assert.equal(app.doc.activeElement.dataset.session, all[20].id);
+  for (let page = 1; more(); page++) {
+    more().focus();
+    more().click();
+    await flush();
+    assert.deepEqual(app.sessionRequests.at(-1).query, { offset: String(page * 20), limit: '20' });
+    assert.equal(ids().length, Math.min(501, (page + 1) * 20));
+    assert.equal(app.doc.activeElement.dataset.session, all[page * 20].id, `focus on the first session of page ${page + 1}`);
+  }
+  assert.deepEqual(ids(), all.map((s) => s.id), 'all 501, in order, once each');
+  assert.equal(more(), null, 'no Show more after the last page');
 
-  // A session past the first page can be picked.
-  app.$('session-menu').querySelectorAll('.session-opt').find((o) => o.dataset.session === OLDEST).click();
+  // A routine refresh keeps focus where it is and reloads what fits in one reply.
+  key(app.doc.activeElement, 'ArrowUp');
+  const focused = app.doc.activeElement.dataset.session;
+  await app.hooks.requestSessions();
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '200' });
+  assert.equal(ids().length, 501, 'pages past the refresh stay listed');
+  assert.equal(app.doc.activeElement.dataset.session, focused);
+  assert.equal(more(), null);
+
+  // The last session can be picked.
+  app.$('session-menu').querySelectorAll('.session-opt').find((o) => o.dataset.session === LAST).click();
   await flush();
-  assert.equal(app.requests.at(-1).conversationId, OLDEST);
+  assert.equal(app.requests.at(-1).conversationId, LAST);
   assert.equal(app.$('session-kind').textContent, 'Pinned');
   assert.equal(app.$('session-label').textContent, 'Archived migration');
 
@@ -2357,24 +2378,71 @@ test('the session picker pages past the first sessions and searches all of them'
   // it is not listed there.
   app.$('session-btn').click();
   await flush();
-  assert.equal(app.sessionRequests.at(-1).query.limit, '20');
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20' });
+  assert.equal(ids().length, 20);
+  assert.ok(more());
   assert.equal(app.$('session-label').textContent, 'Archived migration');
+});
 
-  // Search reaches every session, after a short pause in typing.
-  const search = app.$('session-search');
-  search.value = 'archived';
-  search.dispatchEvent({ type: 'input' });
-  app.timeouts.at(-1).fn();
+test('Show more leaves focus alone when it is elsewhere, and a page that lands after the menu closed is dropped', async () => {
+  let hold = null;
+  const page = pagedSessions(manySessions(45));
+  const app = await bootApp({
+    sessions: (req) => (hold ? new Promise((resolve) => (hold.resolve = () => resolve(page(req)))) : page(req)),
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  app.$('session-btn').click();
   await flush();
-  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20', q: 'archived' });
-  assert.deepEqual(sessionOpts(app).slice(1), [{ id: OLDEST, title: 'Archived migration', meta: '21m ago', active: true }]);
+  more().click();
+  await flush();
+  assert.equal(app.doc.activeElement, app.$('session-search'), 'focus stays in the search box');
+  assert.equal(sessionOpts(app).length, 41);
+
+  hold = {};
+  more().click();
+  key(app.$('session-search'), 'Escape');
+  hold.resolve();
+  hold = null;
+  await flush();
+  app.$('session-btn').click();
+  await flush();
+  assert.equal(sessionOpts(app).length, 21, 'the late page was not added to the reopened menu');
+});
+
+test('the session search reaches every session by title or id, any case, and pages its matches', async () => {
+  const all = manySessions(260, (i) => (i % 2 ? `Odd task ${i}` : `Even task ${i}`));
+  all[259].id = 'ABCDEF44-1111-2222-3333-444444444444';
+  const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const search = app.$('session-search');
+  const type = async (text) => {
+    search.value = text;
+    search.dispatchEvent({ type: 'input' });
+    app.timeouts.at(-1).fn();
+    await flush();
+  };
+  app.$('session-btn').click();
+  await flush();
+
+  // After a short pause in typing.
+  await type('abcdef44');
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20', q: 'abcdef44' });
+  assert.deepEqual(ids(), [all[259].id]);
   key(search, 'ArrowDown');
   assert.equal(app.doc.activeElement, app.$('session-menu').querySelectorAll('.session-opt')[0]);
 
-  search.value = 'nothing like this';
-  search.dispatchEvent({ type: 'input' });
-  app.timeouts.at(-1).fn();
-  await flush();
+  // 130 matches: Show more pages through them by offset.
+  await type('odd');
+  assert.equal(app.$('session-menu').querySelector('.session-more').textContent, 'Show more matches');
+  while (app.$('session-menu').querySelector('.session-more')) {
+    app.$('session-menu').querySelector('.session-more').click();
+    await flush();
+  }
+  assert.deepEqual(app.sessionRequests.at(-1).query, { offset: '120', limit: '20', q: 'odd' });
+  assert.deepEqual(ids(), all.filter((_, i) => i % 2).map((s) => s.id));
+
+  await type('nothing like this');
   assert.deepEqual(ids(), []);
   assert.equal(app.$('session-menu').querySelector('.session-none').textContent, 'No sessions match');
 
