@@ -129,9 +129,16 @@ test(
     assert.equal(entry?.version, latest);
     assert.equal(realpathSync(entry.path), realpathSync(pluginDir));
 
-    // 4. The still-running sidecar serves the new files, so the pane's reload
-    //    picks up the release's UI.
-    const coreJs = app.gets.get('/ui/core.js')();
-    assert.equal(coreJs.body, readFileSync(join(pluginDir, 'sidecars', 'context_monitor', 'ui', 'core.js'), 'utf-8'));
+    // 4. The still-running sidecar reads the pane's files from disk on each
+    //    request, so it serves the release's copies. Its routes stay the ones
+    //    it started with (Antigravity restarts the sidecar after an install,
+    //    which brings the release's own): each of its ui/ scripts the release
+    //    still has comes from the release.
+    const sidecar = join(pluginDir, 'sidecars', 'context_monitor');
+    assert.equal(app.gets.get('/styles.css')().body, readFileSync(join(sidecar, 'styles.css'), 'utf-8'));
+    for (const [route, serve] of app.gets) {
+      const file = join(sidecar, route.slice(1));
+      if (route.startsWith('/ui/') && existsSync(file)) assert.equal(serve().body, readFileSync(file, 'utf-8'), route);
+    }
   },
 );

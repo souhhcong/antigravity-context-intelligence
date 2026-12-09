@@ -61,6 +61,10 @@ test('ui/ scripts, joined in load order, declare each name once and use every on
   assert.deepEqual(messages.map((m) => `${where(m)}: ${m.message}`), []);
 });
 
+// Calls that keep a callback to run later: events, timers, observers, promise
+// handlers, and the host's on* subscriptions.
+const DEFERS = /^(addEventListener|setTimeout|setInterval|requestAnimationFrame|queueMicrotask|then|catch|finally|MutationObserver|ResizeObserver|IntersectionObserver|on[A-Z]\w*)$/;
+
 test('ui/ scripts run no code while loading that needs a later script', needsEslint, () => {
   const problems = [];
   const linter = new eslint.Linter();
@@ -87,9 +91,25 @@ test('ui/ scripts run no code while loading that needs a later script', needsEsl
                     return null;
                   };
                   const inside = (node, outer) => outer.range[0] <= node.range[0] && node.range[1] <= outer.range[1];
-                  // Is a reference evaluated while loading (not inside any function)?
+                  // Is a reference evaluated while loading? Code inside a function is,
+                  // unless the function is a top-level declaration (followed through
+                  // its calls below) or a callback handed to something that calls it
+                  // later. Any other callback (forEach, map, sort, new Promise, ...)
+                  // runs right away.
+                  const callsLater = (call) => {
+                    const callee = call.callee.type === 'MemberExpression' ? call.callee.property : call.callee;
+                    const name = callee?.type === 'Identifier' ? callee.name : '';
+                    return DEFERS.test(name);
+                  };
+                  const runsNow = (fnScope) => {
+                    const fn = fnScope.block;
+                    const parent = fn.parent;
+                    if (fn.type === 'FunctionDeclaration' || parent?.type === 'VariableDeclarator') return false;
+                    if ((parent?.type === 'CallExpression' || parent?.type === 'NewExpression') && parent.arguments.includes(fn)) return !callsLater(parent);
+                    return false;
+                  };
                   const atLoad = (ref) => {
-                    for (let s = ref.from; s && s !== top; s = s.upper) if (s.type === 'function') return false;
+                    for (let s = ref.from; s && s !== top; s = s.upper) if (s.type === 'function' && !runsNow(s)) return false;
                     return true;
                   };
                   const uses = (v) => {
