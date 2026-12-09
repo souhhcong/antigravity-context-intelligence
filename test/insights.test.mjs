@@ -3,21 +3,23 @@ import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { clearParserCaches } from '../sidecars/context_monitor/parser/state.mjs';
+import { findSubagentLinks } from '../sidecars/context_monitor/parser/tools.mjs';
 import {
-  COMPACTION_ROI_WINDOW,
   attributeCacheBreak,
   classifyCacheMisses,
   classifyUnattributedMiss,
-  clearParserCaches,
-  computeCostSummary,
   describeSystemMessage,
-  findSubagentLinks,
+} from '../sidecars/context_monitor/parser/prompt-cache.mjs';
+import { COMPACTION_ROI_WINDOW } from '../sidecars/context_monitor/parser/trackers.mjs';
+import {
+  computeCostSummary,
   loadPricingOverrides,
   normalizePricingOverrides,
-  parseTranscript,
-  readContextSnapshot,
   resolveModelPricing,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/pricing.mjs';
+import { parseTranscript } from '../sidecars/context_monitor/parser/analyze.mjs';
+import { readContextSnapshot } from '../sidecars/context_monitor/parser/snapshot.mjs';
 
 // Compaction ROI, cache-break attribution, cost and subagent rollups.
 

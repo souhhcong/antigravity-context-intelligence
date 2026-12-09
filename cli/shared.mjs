@@ -4,15 +4,17 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkS
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { effectiveContextLimit } from '../sidecars/context_monitor/parser/models.mjs';
 import {
-  BETA_FLAGS,
   applyManualTtl,
-  clampCompactionPlan,
-  effectiveContextLimit,
-  estimateTurnsToTarget,
-  findAppDataDirs,
   predictCacheWarmProbability,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/prompt-cache.mjs';
+import { findAppDataDirs } from '../sidecars/context_monitor/parser/platform.mjs';
+import {
+  clampCompactionPlan,
+  estimateTurnsToTarget,
+} from '../sidecars/context_monitor/parser/compaction.mjs';
+import { BETA_FLAGS } from '../sidecars/context_monitor/parser/beta.mjs';
 
 export { applyManualTtl };
 
@@ -750,26 +752,66 @@ export function isDirectEntrypoint(metaUrl, argv1 = process.argv[1]) {
 }
 
 /**
- * Calls `handler` once per argument; `takeValue` consumes the flag's value
- * (`--flag=value` or the next argument) and throws when there is none.
- * @param {string[]} argv
- * @param {(flag: string, takeValue: () => string, arg: string) => void} handler
+ * One command-line flag. Without `parse` it is a switch that sets `key` to
+ * `value` (true by default). With `parse` it takes a value (`--flag=value` or
+ * the next argument): `parse` gets it trimmed and returns what to store, or
+ * undefined to store nothing; `repeat` appends to the array at `key`.
+ * `help` (after `arg`, if any) is its usage line; flags without one are unlisted.
+ * @typedef {{ names: string[], key: string, value?: unknown, parse?: (raw: string, opts: any) => unknown, repeat?: boolean, arg?: string, help?: string }} CliFlag
  */
-export function forEachCliFlag(argv = [], handler) {
+
+/**
+ * `defaults` updated by `argv`; throws on an unknown flag or a missing value.
+ * @template T
+ * @param {string[]} argv
+ * @param {T} defaults
+ * @param {CliFlag[]} flags
+ * @returns {T}
+ */
+export function parseCliFlags(argv, defaults, flags) {
+  const opts = /** @type {any} */ (defaults);
+  const byName = new Map(flags.flatMap((f) => f.names.map((n) => [n, f])));
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    const eq = arg.indexOf('=');
-    const flag = eq > 0 && arg.startsWith('--') ? arg.slice(0, eq) : arg;
-    const inlineVal = eq > 0 && arg.startsWith('--') ? arg.slice(eq + 1) : null;
-    const takeValue = () => {
-      if (inlineVal !== null) return inlineVal;
-      if (i + 1 >= argv.length) throw new Error(`Missing value for ${flag}`);
-      i += 1;
-      return argv[i];
-    };
-    handler(flag, takeValue, arg);
+    const eq = arg.startsWith('--') ? arg.indexOf('=') : -1;
+    const name = eq > 0 ? arg.slice(0, eq) : arg;
+    const flag = byName.get(name);
+    if (!flag) throw new Error(`Unknown argument: ${arg}`);
+    if (!flag.parse) {
+      opts[flag.key] = 'value' in flag ? flag.value : true;
+      continue;
+    }
+    if (eq <= 0 && i + 1 >= argv.length) throw new Error(`Missing value for ${name}`);
+    const val = flag.parse((eq > 0 ? arg.slice(eq + 1) : argv[++i]).trim(), opts);
+    if (val === undefined) continue;
+    if (flag.repeat) opts[flag.key].push(val);
+    else opts[flag.key] = val;
   }
+  return defaults;
 }
+
+/**
+ * Help text: `head` lines, a blank line, then one aligned line per listed flag.
+ * @param {string[]} head
+ * @param {CliFlag[]} flags
+ */
+export function cliUsage(head, flags) {
+  const lines = flags.filter((f) => f.help).map((f) => {
+    const short = f.names.find((n) => !n.startsWith('--'));
+    const long = f.names.find((n) => n.startsWith('--'));
+    return `  ${short ? `${short}, ` : '    '}${long}${f.arg ? ` ${f.arg}` : ''}`.padEnd(30) + f.help;
+  });
+  return [...head, '', 'Options:', ...lines].join('\n');
+}
+
+/** A `parse` that rejects an empty value with `Invalid <what>`. @param {string} what */
+export const nonEmpty = (what) => (/** @type {string} */ v) => {
+  if (!v) throw new Error(`Invalid ${what}`);
+  return v;
+};
+
+/** The `--help` flag every command takes. @type {CliFlag} */
+export const HELP_FLAG = { names: ['-h', '--help'], key: 'help', help: 'Show this help' };
 
 export function saveCliConfig(patch = {}, { env = process.env, home = homedir() } = {}) {
   const current = loadCliConfig({ env, home });

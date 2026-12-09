@@ -4,7 +4,7 @@
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildSurvivalSummary } from '../../sidecars/context_monitor/parser.mjs';
+import { buildSurvivalSummary } from '../../sidecars/context_monitor/parser/prompt-cache.mjs';
 
 /** 2026-01-15T12:00:00Z */
 export const FIXED_NOW_MS = Date.UTC(2026, 0, 15, 12, 0, 0);

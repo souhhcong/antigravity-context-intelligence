@@ -19,6 +19,7 @@
   },
   "include": [
     "sidecars/context_monitor/*.mjs",
+    "sidecars/context_monitor/parser/*.mjs",
     "cli/*.mjs",
     "hooks/*.mjs",
     "skills/context-intelligence/scripts/*.mjs"

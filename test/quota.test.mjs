@@ -3,17 +3,17 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { clearParserCaches } from '../sidecars/context_monitor/parser/state.mjs';
+import { computeCostSummary } from '../sidecars/context_monitor/parser/pricing.mjs';
 import {
-  clearParserCaches,
-  computeCostSummary,
   computeQuotaSummary,
   loadQuotaOverrides,
   parseAgyUsageOutput,
   quotaGroupForModel,
-  readContextSnapshot,
   refreshAccountUsage,
   setCachedAccountUsage,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/quota.mjs';
+import { readContextSnapshot } from '../sidecars/context_monitor/parser/snapshot.mjs';
 
 const NOW = Date.parse('2026-12-04T15:17:00Z');
 const H5_RESET = '2026-12-04T17:58:16Z';

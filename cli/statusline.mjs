@@ -3,17 +3,21 @@
 import { readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { ID_RE } from '../sidecars/context_monitor/parser/transcript.mjs';
 import {
-  ID_RE,
   appDataDirFromTranscriptPath,
   findTranscriptFile,
+} from '../sidecars/context_monitor/parser/platform.mjs';
+import { listRecentConversations } from '../sidecars/context_monitor/parser/sessions.mjs';
+import {
   getCachedAccountUsage,
-  listRecentConversations,
   quotaBalanceForModel,
   quotaGroupForModel,
+} from '../sidecars/context_monitor/parser/quota.mjs';
+import {
   readContextSnapshot,
   readDirectTranscriptSnapshot,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/snapshot.mjs';
 import {
   ANSI,
   CATEGORIES,
@@ -27,7 +31,10 @@ import {
   fmtPct,
   fmtTok,
   fmtUsd,
-  forEachCliFlag,
+  cliUsage,
+  HELP_FLAG,
+  nonEmpty,
+  parseCliFlags,
   isDirectEntrypoint,
   loadCliConfig,
   paint,
@@ -77,9 +84,54 @@ const TTL_SET = new Set(TTL_PRESETS);
  * @param {string[]} [argv]
  * @param {{ env?: NodeJS.ProcessEnv, columns?: number }} [options]
  */
+/** A `parse` accepting only `set`'s values (lowercased). @param {string} flag @param {Set<string>} set */
+const oneOf = (flag, set) => (/** @type {string} */ raw) => {
+  const val = raw.toLowerCase();
+  if (!set.has(val)) throw new Error(`Invalid ${flag} "${val}"`);
+  return val;
+};
+
+/** @type {import('./shared.mjs').CliFlag[]} */
+const FLAGS = [
+  {
+    names: ['--lines'], key: 'lines', arg: '<auto|1|2>', help: 'auto (default: 2nd line on alerts), 1, or 2',
+    parse: (raw) => {
+      const v = raw.toLowerCase();
+      if (!VALID_LINES.has(v)) throw new Error(`Invalid --lines "${v}" (expected auto, 1, or 2)`);
+      return v;
+    },
+  },
+  {
+    names: ['--width'], key: 'width', arg: '<cols>', help: 'Max visible width (default: terminal columns or 100)',
+    parse: (raw, opts) => {
+      if (!/^\d+$/.test(raw) || Number(raw) < 20) throw new Error(`Invalid --width "${raw}" (expected integer >= 20)`);
+      opts.widthExplicit = true;
+      return Number(raw);
+    },
+  },
+  {
+    names: ['-c', '--conversation'], key: 'conversation', arg: '<id>', help: 'Conversation UUID (overrides stdin)',
+    parse: (id) => {
+      if (id && !ID_RE.test(id)) throw new Error(`Invalid --conversation UUID "${id}"`);
+      return id;
+    },
+  },
+  { names: ['-t', '--transcript'], key: 'transcript', parse: nonEmpty('--transcript path'), arg: '<path>', help: 'Direct transcript_full.jsonl or transcript.jsonl path' },
+  { names: ['-d', '--app-data-dir'], key: 'appDataDirs', repeat: true, parse: nonEmpty('--app-data-dir value'), arg: '<dir>', help: 'Add/override Antigravity app data dir (repeatable)' },
+  { names: ['--app'], key: 'app', parse: (v) => nonEmpty('--app value')(v.toLowerCase()), arg: '<name>', help: 'Filter app dirs: all (default), cli, app, ide' },
+  { names: ['--limit'], key: 'limit', parse: oneOf('--limit', LIMIT_SET), arg: '<preset>', help: 'Override context window ceiling' },
+  { names: ['--compact'], key: 'compact', parse: oneOf('--compact', COMPACT_SET), arg: '<preset>', help: 'Override compact alert threshold' },
+  { names: ['--ttl'], key: 'ttl', parse: oneOf('--ttl', TTL_SET), arg: '<preset>', help: 'Override cache TTL window' },
+  { names: ['--no-beacon'], key: 'beacon', value: false, help: 'Do not update the session beacon file' },
+  { names: ['--no-color'], key: 'color', value: false, help: 'Disable ANSI colors' },
+  { names: ['--color'], key: 'color' },
+  HELP_FLAG,
+];
+
+/** @param {string[]} [argv] */
 export function parseArgs(argv = [], { env = process.env, columns = process.stdout?.columns } = {}) {
   const defaultWidth = Number(columns) || Number(env?.COLUMNS) || 100;
-  const opts = {
+  return parseCliFlags(argv, {
     lines: 'auto',
     width: Math.max(20, Math.floor(defaultWidth)),
     widthExplicit: false,
@@ -93,84 +145,16 @@ export function parseArgs(argv = [], { env = process.env, columns = process.stdo
     beacon: true,
     color: !env?.NO_COLOR,
     help: false,
-  };
-
-  forEachCliFlag(argv, (flag, takeValue, arg) => {
-    if (flag === '--help' || flag === '-h') {
-      opts.help = true;
-    } else if (flag === '--no-beacon') {
-      opts.beacon = false;
-    } else if (flag === '--no-color') {
-      opts.color = false;
-    } else if (flag === '--color') {
-      opts.color = true;
-    } else if (flag === '--lines') {
-      const v = takeValue().trim().toLowerCase();
-      if (!VALID_LINES.has(v)) throw new Error(`Invalid --lines "${v}" (expected auto, 1, or 2)`);
-      opts.lines = v;
-    } else if (flag === '--width') {
-      const raw = takeValue().trim();
-      if (!/^\d+$/.test(raw) || Number(raw) < 20) {
-        throw new Error(`Invalid --width "${raw}" (expected integer >= 20)`);
-      }
-      opts.width = Number(raw);
-      opts.widthExplicit = true;
-    } else if (flag === '--conversation' || flag === '-c') {
-      const id = takeValue().trim();
-      if (id && !ID_RE.test(id)) throw new Error(`Invalid --conversation UUID "${id}"`);
-      opts.conversation = id;
-    } else if (flag === '--transcript' || flag === '-t') {
-      const p = takeValue().trim();
-      if (!p) throw new Error('Invalid --transcript path');
-      opts.transcript = p;
-    } else if (flag === '--app-data-dir' || flag === '-d') {
-      const dir = takeValue().trim();
-      if (!dir) throw new Error('Invalid --app-data-dir value');
-      opts.appDataDirs.push(dir);
-    } else if (flag === '--app') {
-      const val = takeValue().trim().toLowerCase();
-      if (!val) throw new Error('Invalid --app value');
-      opts.app = val;
-    } else if (flag === '--limit') {
-      const val = takeValue().trim().toLowerCase();
-      if (!LIMIT_SET.has(val)) throw new Error(`Invalid --limit "${val}"`);
-      opts.limit = val;
-    } else if (flag === '--compact') {
-      const val = takeValue().trim().toLowerCase();
-      if (!COMPACT_SET.has(val)) throw new Error(`Invalid --compact "${val}"`);
-      opts.compact = val;
-    } else if (flag === '--ttl') {
-      const val = takeValue().trim().toLowerCase();
-      if (!TTL_SET.has(val)) throw new Error(`Invalid --ttl "${val}"`);
-      opts.ttl = val;
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
-  });
-  return opts;
+  }, FLAGS);
 }
 
 export function usageText() {
-  return [
+  return cliUsage([
     'Usage: statusline.mjs [options]',
     '',
     'Compact 1-2 line Antigravity CLI (/statusline) telemetry radar.',
     'Reads agy session JSON on stdin when piped and writes a session beacon for tui.mjs.',
-    '',
-    'Options:',
-    '      --lines <auto|1|2>      auto (default: 2nd line on alerts), 1, or 2',
-    '      --width <cols>          Max visible width (default: terminal columns or 100)',
-    '  -c, --conversation <id>     Conversation UUID (overrides stdin)',
-    '  -t, --transcript <path>     Direct transcript_full.jsonl or transcript.jsonl path',
-    '  -d, --app-data-dir <dir>    Add/override Antigravity app data dir (repeatable)',
-    '      --app <name>            Filter app dirs: all (default), cli, app, ide',
-    '      --limit <preset>        Override context window ceiling',
-    '      --compact <preset>      Override compact alert threshold',
-    '      --ttl <preset>          Override cache TTL window',
-    '      --no-beacon             Do not update the session beacon file',
-    '      --no-color              Disable ANSI colors',
-    '  -h, --help                  Show this help',
-  ].join('\n');
+  ], FLAGS);
 }
 
 /**

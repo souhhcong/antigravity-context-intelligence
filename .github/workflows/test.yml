@@ -61,9 +61,7 @@ jobs:
           npm run lint
       - name: Typecheck
         run: npm run typecheck
-      # Unused files, exports and dependencies (config: knip.json). It can't see
-      # which parser.mjs exports main.mjs uses, since main.mjs imports the module
-      # as a namespace to reload it.
+      # Unused files, exports and dependencies (config: knip.json).
       - name: Unused code (knip)
         run: npm run knip
       - name: Run unit tests (Node 22)

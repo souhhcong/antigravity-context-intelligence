@@ -30,7 +30,7 @@ import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, r
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { findAgyBinary } from './parser.mjs';
+import { findAgyBinary } from './parser/platform.mjs';
 import { PLUGIN_NAME, installPath } from './updates.mjs';
 
 export const LEGACY_PLUGIN_NAME = 'context-monitor';

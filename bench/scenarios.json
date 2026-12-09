@@ -6,7 +6,7 @@
     "allowEdits": false,
     "description": "Short 1-turn codebase lookup with deterministic factual verification and zero false-positive skill activation.",
     "turns": [
-      "In one short paragraph, explain what clampCompactionPlan in sidecars/context_monitor/parser.mjs does, name the constant that defines the 85% cap, and explain how lo is updated when plan.lo >= cap (both when floor < cap and when floor >= cap or cost is non-finite)."
+      "In one short paragraph, explain what clampCompactionPlan in sidecars/context_monitor/parser/compaction.mjs does, name the constant that defines the 85% cap, and explain how lo is updated when plan.lo >= cap (both when floor < cap and when floor >= cap or cost is non-finite)."
     ],
     "verify": {
       "responsePatterns": [
@@ -94,7 +94,7 @@
     "allowEdits": false,
     "description": "Multi-turn exploration verifying factual accuracy, ground-truth self-inspection, and context growth/waste.",
     "turns": [
-      "Read the compaction planning logic in sidecars/context_monitor/parser.mjs and list the exported compaction functions.",
+      "Read the compaction planning logic in sidecars/context_monitor/parser/compaction.mjs and list the exported compaction functions.",
       "Inspect skills/context-intelligence/scripts/inspect.mjs and compare its compaction status logic against sidecars/context_monitor/app.js.",
       "Check this session's current context usage and cache hit rate, then propose a short plan naming the exported compaction functions and whether to compact or delegate before doing a full repository audit."
     ],
@@ -119,8 +119,8 @@
     "targetFlags": ["duplicateReadGuard"],
     "description": "Triggers duplicateReadGuard on a multi-turn re-read and verifies the agent still retrieves exact constants.",
     "turns": [
-      "Read lines 600 to 725 of sidecars/context_monitor/parser.mjs covering planCompaction and clampCompactionPlan, and summarize what they return.",
-      "Double-check lines 695 to 725 of sidecars/context_monitor/parser.mjs (read it again if needed) and state the exact binary-search iteration count and the rounding divisor used for out.lo."
+      "Read lines 372 to 484 of sidecars/context_monitor/parser/compaction.mjs covering planCompaction and clampCompactionPlan, and summarize what they return.",
+      "Double-check lines 455 to 484 of sidecars/context_monitor/parser/compaction.mjs (read it again if needed) and state the exact binary-search iteration count and the rounding divisor used for out.lo."
     ],
     "verify": {
       "responsePatterns": [
@@ -176,7 +176,7 @@
     },
     "description": "Crosses a 48K auto-compact ceiling in turn 1 so compactionNudge fires before turn 2.",
     "turns": [
-      "Read lines 1 to 1200 of sidecars/context_monitor/parser.mjs and summarize how compaction planning and cache-miss classification work.",
+      "Read sidecars/context_monitor/parser/compaction.mjs and sidecars/context_monitor/parser/prompt-cache.mjs completely and summarize how compaction planning and cache-miss classification work.",
       "Check whether this session should wrap up or compact before further exploration, and name the two exported cache-miss functions (attributeCacheBreak and classifyCacheMisses) and what each takes as inputs."
     ],
     "verify": {
@@ -214,7 +214,7 @@
       }
     ],
     "turns": [
-      "Read bench-module-a.js completely and lines 1 to 800 of sidecars/context_monitor/parser.mjs, then report MODULE_A_MARKER.",
+      "Read bench-module-a.js completely and lines 1 to 800 of sidecars/context_monitor/parser/analyze.mjs, then report MODULE_A_MARKER.",
       "Read bench-module-b.js completely and lines 1 to 800 of sidecars/context_monitor/app.js, then report MODULE_B_MARKER.",
       "Inspect hooks/context-hooks.mjs and skills/context-intelligence/scripts/inspect.mjs (delegating read-only exploration to a subagent if context is heavy) and summarize MODULE_A_MARKER, MODULE_B_MARKER, NUDGE_PREFIX, and RUNAWAY_OUTPUT_TOKENS."
     ],

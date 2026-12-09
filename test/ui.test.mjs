@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { buildSurvivalSummary, pageSessionChoices, parseTranscript } from '../sidecars/context_monitor/parser.mjs';
+import { buildSurvivalSummary } from '../sidecars/context_monitor/parser/prompt-cache.mjs';
+import { pageSessionChoices } from '../sidecars/context_monitor/parser/sessions.mjs';
+import { parseTranscript } from '../sidecars/context_monitor/parser/analyze.mjs';
 import { bootApp, flush, key, pointer, texts } from './helpers/dom.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
@@ -782,7 +784,7 @@ test('turns-to-compact in multi-model sessions names the model that gets there f
 });
 
 test('app.js turnsToTarget matches the parser\'s estimateTurnsToTarget', async () => {
-  const { estimateTurnsToTarget } = await import('../sidecars/context_monitor/parser.mjs');
+  const { estimateTurnsToTarget } = await import('../sidecars/context_monitor/parser/compaction.mjs');
   const { hooks } = await bootApp();
   const m = (contextTokens, perTurn, sampleTurns = 4, modelName = 'A') => ({ modelName, contextTokens, perTurn, sampleTurns });
   const cases = [

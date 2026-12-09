@@ -4,15 +4,17 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import {
-  extractConversationTitle,
   findAppDataDirs,
   findTranscriptFile,
   isWsl,
-  listRecentConversations,
-  parseTranscript,
-  readContextSnapshot,
   wslWindowsGeminiRoots,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/platform.mjs';
+import {
+  extractConversationTitle,
+  listRecentConversations,
+} from '../sidecars/context_monitor/parser/sessions.mjs';
+import { parseTranscript } from '../sidecars/context_monitor/parser/analyze.mjs';
+import { readContextSnapshot } from '../sidecars/context_monitor/parser/snapshot.mjs';
 import { buildZip, listPackageFiles } from '../vscode-extension/scripts/package-vsix.mjs';
 import { readZip } from './helpers/zip.mjs';
 

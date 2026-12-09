@@ -9,7 +9,7 @@ import {
   cycleCost,
   learnCompactionParams,
   planCompaction,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/compaction.mjs';
 
 // Optimal compaction threshold: cycle-cost model, learning, task profile.
 
