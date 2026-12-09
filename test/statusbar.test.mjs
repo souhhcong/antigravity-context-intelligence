@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import Module, { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { compileFunction } from 'node:vm';
 import { extDir } from './helpers/zip.mjs';
 import { bootApp } from './helpers/dom.mjs';
 import * as parserMod from '../sidecars/context_monitor/parser.mjs';
@@ -347,7 +348,7 @@ test('the webview bridge mirrors only the limit, compact alert and TTL override 
   // later writes as they happen, other keys never.
   const posted = [];
   const fakeWindow = { addEventListener() {} };
-  const run = new Function('window', 'acquireVsCodeApi', 'URL', src); // test-only: executes the generated bridge
+  const run = compileFunction(src, ['window', 'acquireVsCodeApi', 'URL']); // test-only: executes the generated bridge
   run(fakeWindow, () => ({ getState: () => ({ 'agy-ctx-limit': '400000', 'agy-ctx-ttl': '600000', 'agy-ctx-other': 'x' }), setState() {}, postMessage: (m) => posted.push(m) }), URL);
   assert.deepEqual(posted, [
     { type: 'uiSetting', key: 'agy-ctx-limit', value: '400000' },

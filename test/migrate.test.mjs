@@ -816,16 +816,16 @@ test('dynamic paths do not leak command text into the migration log, and the log
   const dir = join(home, '.gemini', 'antigravity-cli');
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'settings.json');
-  const secret = 'SECRET_TOKEN_XYZ';
+  const canary = 'CANARY_VALUE_XYZ';
 
   for (const cmd of [
-    `node ~/.gemini/config/plugins/context-monitor/cli/$SCRIPT --token ${secret}`,
-    `node ~/.gemini/config/plugins/context-monitor/cli/'unterminated --token ${secret}`,
+    `node ~/.gemini/config/plugins/context-monitor/cli/$SCRIPT --token ${canary}`,
+    `node ~/.gemini/config/plugins/context-monitor/cli/'unterminated --token ${canary}`,
   ]) {
     writeFileSync(file, JSON.stringify({ statusLine: { command: cmd } }));
     const m = migrateSettings({ home });
     assert.deepEqual(m, { rewritten: [], stillReferenced: [file], unresolved: ['<dynamic path>'] }, cmd);
-    assert.equal(JSON.stringify(m).includes(secret), false, cmd);
+    assert.equal(JSON.stringify(m).includes(canary), false, cmd);
   }
 
   const prev = process.platform === 'win32' ? null : process.umask(0o022);
@@ -834,7 +834,7 @@ test('dynamic paths do not leak command text into the migration log, and the log
     const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: agy.execFileImpl, nowMs: 5 });
     assert.equal(res.status, 'waiting', res.detail);
     const logText = readFileSync(statePath({ home }), 'utf8');
-    assert.equal(logText.includes(secret), false, 'secret argument never appears in migration log');
+    assert.equal(logText.includes(canary), false, 'secret argument never appears in migration log');
     if (process.platform !== 'win32') {
       assert.equal(statSync(statePath({ home })).mode & 0o777, 0o600);
     }

@@ -696,12 +696,12 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     // Sandboxed node verifier blocks fs write, outside fs read, child_process, network, and host env leakage
     const outsideSecret = join(tmpdir(), `agy-bench-outside-${Date.now()}.txt`);
     writeFileSync(outsideSecret, 'secret');
-    const prevSecretEnv = process.env.AGY_BENCH_TEST_SECRET;
-    process.env.AGY_BENCH_TEST_SECRET = 'do-not-leak';
+    const prevCanaryEnv = process.env.AGY_BENCH_TEST_CANARY;
+    process.env.AGY_BENCH_TEST_CANARY = 'do-not-leak';
     try {
       assert.equal(
         evaluateVerify(
-          { nodeEval: `if (process.env.AGY_BENCH_TEST_SECRET || process.env.HOME) process.exit(1);` },
+          { nodeEval: `if (process.env.AGY_BENCH_TEST_CANARY || process.env.HOME) process.exit(1);` },
           { workDir: tempDir, allowHostFallback: true },
         ).passed,
         true,
@@ -772,8 +772,8 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
       assert.equal(travMut.passed, false);
       assert.match(travMut.checks[0].detail, /escapes workspace/i);
     } finally {
-      if (prevSecretEnv === undefined) delete process.env.AGY_BENCH_TEST_SECRET;
-      else process.env.AGY_BENCH_TEST_SECRET = prevSecretEnv;
+      if (prevCanaryEnv === undefined) delete process.env.AGY_BENCH_TEST_CANARY;
+      else process.env.AGY_BENCH_TEST_CANARY = prevCanaryEnv;
       rmSync(outsideSecret, { force: true });
     }
 
