@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LEGACY_PLUGIN_NAME } from '../sidecars/context_monitor/migrate.mjs';
@@ -214,7 +214,7 @@ test('waitThenRepair polls until the app process exits, then repairs', noSymlink
     if (polls === 2) unlockApp(s.dir);
     if (polls === 4) alive.delete(42);
   };
-  const result = await waitThenRepair({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: (pid) => alive.has(pid), sleep });
+  const result = await waitThenRepair({ root: s.root, home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: (pid) => alive.has(pid), sleep });
   assert.deepEqual(result, { status: 'repaired', changed: 3 });
   assert.equal(polls, 4);
 });
@@ -239,9 +239,31 @@ test('a quit and relaunch between two polls is waited out, never written under t
       alive.delete(43);
     }
   };
-  const result = await waitThenRepair({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: (pid) => alive.has(pid), sleep });
+  const result = await waitThenRepair({ root: s.root, home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: (pid) => alive.has(pid), sleep });
   assert.deepEqual(result, { status: 'repaired', changed: 3 });
   assert.equal(polls, 3);
+});
+
+test('a waiter re-checks the installed plugins before it writes: a restored old copy keeps its saved tab', noSymlinks, async (t) => {
+  const s = setup(t);
+  const before = readFileSync(s.file, 'utf8');
+  const alive = new Set([42]);
+  lockApp(s.dir, 42);
+  let polls = 0;
+  const sleep = async () => {
+    if (++polls === 1) {
+      // While the waiter is pending, the current copy is removed and the old one comes back.
+      rmSync(join(s.plugins, PLUGIN_NAME), { recursive: true, force: true });
+      const old = join(s.home, 'old-copy');
+      mkdirSync(old);
+      writeFileSync(join(old, 'plugin.json'), JSON.stringify({ name: LEGACY_PLUGIN_NAME }));
+      symlinkSync(old, join(s.plugins, LEGACY_PLUGIN_NAME), DIR_LINK);
+      alive.delete(42);
+    }
+  };
+  const result = await waitThenRepair({ root: s.root, home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: (pid) => alive.has(pid), sleep });
+  assert.deepEqual(result, { status: 'skipped' });
+  assert.equal(readFileSync(s.file, 'utf8'), before, 'the old-id tab still names the installed old copy');
 });
 
 test('a final save the app makes while quitting is kept', noSymlinks, (t) => {
@@ -265,19 +287,17 @@ test('a final save the app makes while quitting is kept', noSymlinks, (t) => {
 
 test('a write between reading and replacing the file is kept: the repair starts over from it', noSymlinks, (t) => {
   const s = setup(t);
-  lockApp(s.dir, 42);
-  let checks = 0;
-  const isAlive = () => {
-    // The second check sits between the read and the replace.
-    if (++checks === 2) {
+  let staged = 0;
+  const lateWrite = () => {
+    // Another writer (a second repair run, say) saves after the read, before the replace.
+    if (++staged === 1) {
       const items = JSON.parse(readFileSync(s.file, 'utf8'));
       writeFileSync(s.file, JSON.stringify({ ...items, late: 'write' }, null, 2));
     }
-    return false;
   };
-  assert.equal(repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive }).status, 'repaired');
+  assert.equal(repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => false, staged: lateWrite }).status, 'repaired');
   assert.deepEqual(JSON.parse(readFileSync(s.file, 'utf8')), { ...repairStoredTabs(storage()).items, late: 'write' });
-  assert.ok(checks >= 3, 'checked the app again before the second attempt');
+  assert.equal(staged, 2, 'started over from the newer file');
   assert.deepEqual(readdirSync(s.dir).filter((f) => f.endsWith('.tmp')), [], 'no temp file left behind');
 });
 
@@ -297,8 +317,12 @@ test('the detached --wait process repairs the real file once the app process exi
   const app = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
   t.after(() => app.kill());
   lockApp(s.dir, app.pid, hostname());
-  const env = { ...process.env, HOME: s.home, XDG_CONFIG_HOME: join(s.home, '.config') };
-  const waiter = spawn(process.execPath, [join(repoDir, 'sidecars', 'context_monitor', 'pane-tabs.mjs'), '--wait'], { env, stdio: 'ignore' });
+  const env = { ...process.env, HOME: s.home, XDG_CONFIG_HOME: join(s.home, '.config'), AGY_CTX_NO_MIGRATE: '' };
+  // Run from the installed copy, as the sidecar would: the waiter checks that it still is one.
+  const sidecar = join(s.root, 'sidecars', 'context_monitor');
+  mkdirSync(sidecar, { recursive: true });
+  for (const f of ['pane-tabs.mjs', 'updates.mjs', 'parser.mjs']) copyFileSync(join(repoDir, 'sidecars', 'context_monitor', f), join(sidecar, f));
+  const waiter = spawn(process.execPath, [join(sidecar, 'pane-tabs.mjs'), '--wait'], { env, stdio: 'ignore' });
   t.after(() => waiter.kill());
   await new Promise((r) => setTimeout(r, 500));
   assert.match(readFileSync(s.file, 'utf8'), new RegExp(LEGACY_SIDECAR_ID), 'untouched while the app runs');

@@ -207,7 +207,15 @@ const WRITE_ATTEMPTS = 3;
  * { status: 'repaired', changed } | { status: 'app-running' } | { status: 'none' }
  * | { status: 'busy' } (the file kept changing under it; a later run retries).
  */
-export function repairPaneTabs({ home = homedir(), platform = process.platform, env = process.env, isAlive = pidAlive, host = hostname() } = {}) {
+export function repairPaneTabs({
+  home = homedir(),
+  platform = process.platform,
+  env = process.env,
+  isAlive = pidAlive,
+  host = hostname(),
+  // Runs between staging the new file and comparing (tests write there).
+  staged = () => {},
+} = {}) {
   const dir = appDataDir({ home, platform, env });
   const file = join(dir, 'app_storage.json');
   const running = () => isAppRunning({ dir, platform, isAlive, host });
@@ -226,12 +234,18 @@ export function repairPaneTabs({ home = homedir(), platform = process.platform, 
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(tmp, plan.out, 'utf-8');
     if (mode !== undefined && process.platform !== 'win32') chmodSync(tmp, mode);
-    // Replace the file only if the app is still closed and nothing wrote it since it was read.
-    const stillRunning = running();
-    if (stillRunning || readText(file) !== plan.text) {
+    staged();
+    // Replace the file only if nothing wrote it since it was read, and the app
+    // is still closed. The host check comes last, so the only gap left before
+    // the rename is a readlink and a kill(0): the app has no lock it shares to
+    // close it, and in that time it can't start, take its lock and save.
+    if (readText(file) !== plan.text) {
       rmSync(tmp, { force: true });
-      if (stillRunning) return { status: 'app-running' };
       continue;
+    }
+    if (running()) {
+      rmSync(tmp, { force: true });
+      return { status: 'app-running' };
     }
     renameSync(tmp, file);
     return { status: 'repaired', changed: plan.changed };
@@ -292,6 +306,7 @@ function readFileSafe(path) {
  * holds the old tabs in memory, so it waits for that one to quit too.
  */
 export async function waitThenRepair({
+  root = DEFAULT_ROOT,
   home = homedir(),
   platform = process.platform,
   env = process.env,
@@ -310,6 +325,10 @@ export async function waitThenRepair({
       await sleep(pollMs);
       continue;
     }
+    // Checked again now, not only when the wait began: the plugins may have
+    // changed meanwhile (e.g. the old copy reinstalled), and the old id must
+    // stay in saved tabs while a plugin still registers it.
+    if (env.AGY_CTX_NO_MIGRATE === '1' || !ownsCurrentId({ root, home })) return { status: 'skipped' };
     const result = repairPaneTabs({ home, platform, env, isAlive, host });
     if (result.status !== 'app-running') return result;
   }
