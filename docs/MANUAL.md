@@ -115,3 +115,21 @@ Commits and PR titles must match `feat(<scope>): <description>` or `fix(<scope>)
 ```bash
 AGY_E2E=1 node --test test/update-e2e.test.mjs
 ```
+
+### Testing the CLI TUI
+
+The TUI has three suites besides the unit tests in `test/cli-tui.test.mjs`. Run `npm ci` first: the PTY suite needs the dev dependencies `@lydell/node-pty` (a node-pty fork with prebuilt binaries) and `@xterm/headless`, and skips itself without them.
+
+- **Golden frames** (`test/cli-tui-golden.test.mjs`) render every tab and overlay at 40x12, 80x24 and 120x40 from fixed sample sessions, plus one colored frame per tab, and compare them with the text files in `test/golden/tui/`. After an intended layout change, rewrite the files and review their diff:
+
+  ```bash
+  UPDATE_GOLDEN=1 node --test test/cli-tui-golden.test.mjs
+  ```
+
+- **Real terminal** (`test/cli-tui-pty.test.mjs`) starts `node cli/tui.mjs` in a pseudo-terminal against sample sessions in a temporary `HOME`, and asserts on the screen a headless xterm shows: alternate screen and hidden cursor, tab keys, `q`/Ctrl-C/SIGTERM cleanup, resizing, polling and saving settings. Linux and macOS only.
+- **Launcher** (`test/cli-launch-tui.test.mjs`) runs `cli/launch-tui.mjs` with fake `tmux` and `osascript` binaries first on `PATH` and checks the arguments they receive. Opening a real terminal app is still a manual check.
+
+```bash
+node --test test/cli-tui-golden.test.mjs test/cli-tui-pty.test.mjs test/cli-launch-tui.test.mjs
+node --test --experimental-test-coverage --test-coverage-include='cli/**'
+```

@@ -1,0 +1,40 @@
+Context Intelligence [AUTO·CLI] · Orchestrator · Hydrogen · Refactor CLI telemetry
+[1 Overview]  2 History (4)   3 Cache   4 Settings
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+51% used                                       260K / 512K │ Cache                                            84% cached
+█████████████████████████████░░░│░░░░░░░░░░░░░░░░░░░░░░░░░ │ Status                                  ● Warm · ~4:15 left
++12K/t · ~2t to compact · In compact band                  │ TTL                                    ~5m learned (6 gaps)
+▾ Reclaimable: 32K (2 stale, 1 dup) [w]                    │ Cached / New                                     210K / 50K
+  20K src/auth.ts (stale)                                  │ Cache drops                                        2 (-55K)
+                                                           │
+Breakdown                                          4 turns │ Cost & Output                                         $2.34
+● Files         ████░░░░░░                        110K 42% │ Cache savings                                         $4.12
+● Thinking      ██░░░░░░░░                         60K 23% │ Orchestrator saved                                    $0.85
+● Assistant     ██░░░░░░░░                         40K 15% │ Quota (Pro)                                 5h 72% · wk 88%
+● Terminal      █░░░░░░░░░                        25K 9.6% │ Output (last/total)                             900 / 12.4K
+● System prompt █░░░░░░░░░                        15K 5.8% │
+● User messages █░░░░░░░░░                        10K 3.8% │ ▾ Subagents [u]                                     2 · 80K
+  Free space                                      252K 49% │ Cache / Cost                                    65% · $0.42
+                                                           │   Codebase Researcher (8t, 160K) [heavy]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+1-4 tabs · ↑↓ scroll · w waste · u subagents · s sessions · r refresh · ? help · q quit

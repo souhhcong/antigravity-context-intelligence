@@ -1,0 +1,6 @@
+51% 260K/512K
+Cache 84%
+
+
+
+Resize >= 30x12 · q quit

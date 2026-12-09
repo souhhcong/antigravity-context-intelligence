@@ -1,0 +1,24 @@
+⎋[1mContext Intelligence⎋[0m [⎋[32mAUTO·CLI⎋[0m] · Orchestrator · Hydrogen · Refactor CLI teleme…⎋[0m
+⎋[2m 1 Overview ⎋[0m ⎋[2m 2 History (4) ⎋[0m ⎋[1m⎋[36m[3 Cache]⎋[0m ⎋[2m 4 Settings ⎋[0m
+⎋[90m────────────────────────────────────────────────────────────────────────────────⎋[0m
+⎋[1mCache survival⎋[0m                                                  ⎋[2mOrchestrator [m]⎋[0m
+⎋[1m▸⎋[0m   0–1m ⎋[32m████████████████████████████⎋[0m 100% (1/1)
+    1–2m ⎋[32m████████████████████████████⎋[0m 100% (1/1)
+    2–3m ⎋[90m░░░░░░░░░░░░░░░░░░░░░░░░░░░░⎋[0m ⎋[2m  -  (0)⎋[0m
+    3–4m ⎋[90m░░░░░░░░░░░░░░░░░░░░░░░░░░░░⎋[0m ⎋[2m  -  (0)⎋[0m
+    4–5m ⎋[90m░░░░░░░░░░░░░░░░░░░░░░░░░░░░⎋[0m ⎋[2m  -  (0)⎋[0m
+   5–10m ⎋[90m░░░░░░░░░░░░░░░░░░░░░░░░░░░░⎋[0m   0% (0/1)
+  10–15m ⎋[90m░░░░░░░░░░░░░░░░░░░░░░░░░░░░⎋[0m ⎋[2m  -  (0)⎋[0m
+    >15m ⎋[90m░░░░░░░░░░░░░░░░░░░░░░░░░░░░⎋[0m ⎋[2m  -  (0)⎋[0m
+
+⎋[1mBin 0–1m: 100% (1 hits / 0 misses)⎋[0m
+
+⎋[1mForensics⎋[0m                                                                ⎋[2m3 calls⎋[0m
+⎋[2mLearned TTL⎋[0m                                                 ~5m learned (4 gaps)
+⎋[2mLongest warm hit⎋[0m                                                     ⎋[32m1m30s (92%)⎋[0m
+⎋[2mSelf-evictions⎋[0m                                                          ⎋[33m1 (-40K)⎋[0m
+⎋[2mEffort switches⎋[0m                                                     ⎋[33m1 (1 missed)⎋[0m
+⎋[2mTop bust causes⎋[0m                                              SKILL.md loaded (1)
+
+⎋[90m────────────────────────────────────────────────────────────────────────────────⎋[0m
+⎋[2m1-4 tabs · ←→ bin · ↑↓ scroll · m model · s sessions · r refresh · ? help · q q…⎋[0m

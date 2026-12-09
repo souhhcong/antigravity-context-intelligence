@@ -1,0 +1,40 @@
+Context Intelligence [AUTO·CLI] · Orchestrator · Hydrogen · Refactor CLI telemetry
+[1 Overview]  2 History (4)   3 Cache   4 Settings
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+┌─ Keybindings (? or Esc to close) ────────────────────────────────┐
+│1-4 / Tab       Switch tabs (Overview, History, Cache, Settings)  │
+│Up/Down/j/k     Scroll tabs / navigate Settings & Sessions        │
+│Left/Right/h/l  Scrub turns (History) or bins (Cache) / cycle set…│
+│Home / End      Jump to first / last turn, bin, or Overview edge  │
+│w / u           Expand waste / subagents on Overview              │
+│m               Cycle model filter on History / Cache             │
+│s               Open session switcher (Auto or pin any session)   │
+│r               Force refresh                                     │
+│q / Ctrl+C      Quit                                              │
+│                                                                  │
+│tmux popup tip:                                                   │
+│tmux display-popup -E -w 85% -h 85% "node .../cli/tui.mjs"        │
+└──────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+1-4 tabs · ↑↓ scroll · w waste · u subagents · s sessions · r refresh · ? help · q quit

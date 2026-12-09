@@ -1,0 +1,24 @@
+⎋[1mContext Intelligence⎋[0m [⎋[32mAUTO·CLI⎋[0m] · Orchestrator · Hydrogen · Refactor CLI teleme…⎋[0m
+⎋[2m 1 Overview ⎋[0m ⎋[2m 2 History (4) ⎋[0m ⎋[2m 3 Cache ⎋[0m ⎋[1m⎋[36m[4 Settings]⎋[0m
+⎋[90m────────────────────────────────────────────────────────────────────────────────⎋[0m
+⎋[1mDisplay settings⎋[0m                                         ⎋[2mshared with /statusline⎋[0m
+⎋[2m⎋[1m▸⎋[0m Context ceiling⎋[0m                                                       ⎋[1m⎋[36m< Auto >⎋[0m
+⎋[2m  Compact alert⎋[0m                                                         < Auto >
+⎋[2m  Cache TTL⎋[0m                                                             < Auto >
+
+⎋[1mBeta features (opt-in)⎋[0m                                                       ⎋[2m0/6⎋[0m
+  ⎋[2m[ ]⎋[0m Compaction nudge ⎋[2m(PreInvocation)⎋[0m
+      ⎋[2mNudge agent to wrap up and suggest /compact when compact-ready.⎋[0m
+  ⎋[2m[ ]⎋[0m Duplicate read guard ⎋[2m(PreToolUse)⎋[0m
+      ⎋[2mBlock unchanged re-reads still in context once; retry goes through.⎋[0m
+  ⎋[2m[ ]⎋[0m Runaway output alert ⎋[2m(PreInvocation)⎋[0m
+      ⎋[2mNudge toward filtered/paged output after a 25K+ token tool step.⎋[0m
+  ⎋[2m[ ]⎋[0m Heavy-context subagent nudge ⎋[2m(PreInvocation)⎋[0m
+      ⎋[2mSuggest delegating research at 150K+ context growing 5K+/turn.⎋[0m
+  ⎋[2m[ ]⎋[0m Quota pressure nudge ⎋[2m(PreInvocation)⎋[0m
+      ⎋[2mKeep steps lean when active model group has <= 20% 5h/weekly quota.⎋[0m
+  ⎋[2m[ ]⎋[0m Self-inspection CLI ⎋[2m(Skill)⎋[0m
+      ⎋[2mUnlock the context-intelligence skill local CLI.⎋[0m
+
+⎋[90m────────────────────────────────────────────────────────────────────────────────⎋[0m
+⎋[2m1-4 tabs · ↑↓ select · Space toggle · s sessions · r refresh · ? help · q quit⎋[0m
