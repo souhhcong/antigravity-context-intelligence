@@ -38,11 +38,18 @@ test('decodeKey ignores escape sequences it has no binding for', () => {
   assert.equal(decodeKey('\x1bOP'), '', 'F1');
 });
 
+test('splitKeys keeps a parameterized SS3 key (F13 as ESC O 2 P) as one ignored key', () => {
+  assert.deepEqual(keysOf('\x1bO2P2'), ['\x1bO2P', '2']);
+  assert.deepEqual(keysOf('\x1bO1;2Aq').map(decodeKey), ['', 'q']);
+  assert.equal(decodeKey('\x1bO2P'), '');
+});
+
 test('splitKeys holds back a key that the read cut short', () => {
   assert.deepEqual(splitKeys('2\x1b'), { keys: ['2'], rest: '\x1b' });
   assert.deepEqual(splitKeys('\x1b['), { keys: [], rest: '\x1b[' });
   assert.deepEqual(splitKeys('j\x1b[1;'), { keys: ['j'], rest: '\x1b[1;' });
   assert.deepEqual(splitKeys('\x1bO'), { keys: [], rest: '\x1bO' });
+  assert.deepEqual(splitKeys('\x1bO2'), { keys: [], rest: '\x1bO2' });
   assert.deepEqual(splitKeys('\x1b\x1b['), { keys: [], rest: '\x1b\x1b[' });
 });
 
@@ -51,6 +58,7 @@ test('splitKeys with flush hands back whatever arrived as keys', () => {
   assert.deepEqual(splitKeys('\x1b[', { flush: true }).keys.map(decodeKey), ['']);
   assert.deepEqual(splitKeys('\x1b[1;', { flush: true }).keys.map(decodeKey), ['']);
   assert.deepEqual(splitKeys('\x1bO', { flush: true }).keys.map(decodeKey), ['']);
+  assert.deepEqual(splitKeys('\x1bO2', { flush: true }).keys.map(decodeKey), [''], 'the modifier digit is not a tab key');
   assert.deepEqual(splitKeys('\x1b\x1b', { flush: true }).keys.map(decodeKey), ['']);
 });
 
@@ -112,6 +120,15 @@ test('key reader joins an arrow split right after its Escape', () => {
   assert.equal(r.timerMs, ESCAPE_TIMEOUT_MS);
   r.reader.push('[B');
   assert.deepEqual(r.batches, [['down']]);
+});
+
+test('key reader joins a parameterized SS3 key split across reads', () => {
+  const r = manualReader();
+  r.reader.push('\x1bO2');
+  assert.deepEqual(r.batches, []);
+  assert.equal(r.timerMs, PARTIAL_SEQUENCE_TIMEOUT_MS);
+  r.reader.push('P');
+  assert.deepEqual(r.batches, [['']]);
 });
 
 test('key reader reports a lone Escape once nothing follows it', () => {

@@ -242,6 +242,22 @@ test('tui pty: Meta+q (ESC q) is ignored instead of quitting', { skip }, async (
   assert.equal(screen.bufferType, 'alternate');
 });
 
+test('tui pty: F13 sent as SS3 with a modifier (ESC O 2 P) does not switch tabs', { skip }, async (t) => {
+  const { screen } = await startTui(t);
+  // konsole and xterm-xf86-v44 terminfo send F13 as `ESC O 2 P`; the 2 is a
+  // modifier, not the History key. Send it in one read, then split after the
+  // digit, as a slow link can deliver it.
+  screen.write('\x1bO2P');
+  screen.write('\x1bO2');
+  await delay(100);
+  screen.write('P');
+  // Keys are handled in order, so once the help overlay is up both F13s are done.
+  screen.write('?');
+  await screen.waitForText('Keybindings');
+  assert.match(screen.lines()[1], /\[1 Overview\]/, `F13 must leave Overview active\n${screen.describe()}`);
+  assert.doesNotMatch(screen.output, /Turn history/, 'History was never drawn');
+});
+
 test('tui pty: Meta+Space on a beta feature leaves it and the saved settings unchanged', { skip }, async (t) => {
   const { screen, sample } = await startTui(t);
   screen.write('4');

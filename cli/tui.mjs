@@ -340,7 +340,7 @@ export const PARTIAL_SEQUENCE_TIMEOUT_MS = 500;
  * ends before the sequence does and more bytes may still arrive. With
  * `flush`, whatever has arrived counts as complete.
  *
- * - CSI `ESC [ params final` and SS3 `ESC O x` are one key each.
+ * - CSI `ESC [ params final` and SS3 `ESC O params final` are one key each.
  * - ESC before any other character is Meta (Alt) held with that key, which
  *   terminals encode with an Escape prefix: `ESC q` is Meta+q, one key.
  * - `ESC ESC [ A` is Meta with an arrow (iTerm2's Option+Up), also one key.
@@ -352,19 +352,16 @@ export const PARTIAL_SEQUENCE_TIMEOUT_MS = 500;
 function escapeLength(s, i, flush) {
   const next = s[i + 1];
   if (next === undefined) return flush ? 1 : -1;
-  if (next === '[') {
+  if (next === '[' || next === 'O') {
     let j = i + 2;
-    // Parameter (0x30-0x3f) and intermediate (0x20-0x2f) bytes.
+    // Parameter (0x30-0x3f) and intermediate (0x20-0x2f) bytes. SS3 takes them
+    // too: some terminfo entries send F13 as `ESC O 2 P` (Shift+F1).
     while (j < s.length && s.charCodeAt(j) >= 0x20 && s.charCodeAt(j) <= 0x3f) j += 1;
     if (j >= s.length) return flush ? j - i : -1;
     const c = s.charCodeAt(j);
-    // A final byte ends the CSI; anything else means it was Meta+[ after all.
+    // A final byte ends the sequence; anything else means it was Meta+[ or
+    // Meta+O after all, and the bytes after it are keys of their own.
     return c >= 0x40 && c <= 0x7e ? j + 1 - i : 2;
-  }
-  if (next === 'O') {
-    if (i + 2 >= s.length) return flush ? 2 : -1;
-    const c = s.charCodeAt(i + 2);
-    return c >= 0x40 && c <= 0x7e ? 3 : 2;
   }
   if (next === ESC) {
     const inner = escapeLength(s, i + 1, flush);
