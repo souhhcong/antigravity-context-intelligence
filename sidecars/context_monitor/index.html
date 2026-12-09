@@ -15,6 +15,17 @@
       <span id="model-name" class="model-name"></span>
     </header>
 
+    <div id="session-bar" class="session-bar hidden">
+      <div class="session-wrap">
+        <button type="button" id="session-btn" class="session-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="session-menu" title="Choose which session this pane tracks">
+          <span id="session-kind" class="session-kind">Current</span>
+          <span id="session-label" class="session-label">Current session</span>
+          <svg class="session-caret" width="8" height="8" viewBox="0 0 8 8" aria-hidden="true"><path d="M1.5 3l2.5 2.5L6.5 3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <div id="session-menu" class="session-menu hidden" role="menu" aria-label="Tracked session"></div>
+      </div>
+    </div>
+
     <div id="update-banner" class="update-banner hidden" role="status" aria-live="polite">
       <span id="update-banner-text" class="update-banner-text"></span>
       <button type="button" id="update-btn" class="update-btn">Update</button>

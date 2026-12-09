@@ -220,6 +220,14 @@ test('installed extension activates and shows the latest session on this OS', as
   assert.equal(res.ok, true);
   assert.deepEqual(await res.json(), { quotaPressureNudge: true });
 
+  // ...and /api/sessions (the session picker) to its own handler.
+  const sessionsPending = page.sidecar.fetch('/api/sessions', { method: 'POST', body: JSON.stringify({ pinned: ID }) });
+  const sessionsOut = toHost.find((m) => m.type === 'sessions');
+  assert.deepEqual({ ...sessionsOut, reqId: 0 }, { type: 'sessions', reqId: 0, method: 'POST', body: { pinned: ID } });
+  assert.ok(!toHost.some((m) => m.type === 'fetchContext'));
+  onPage({ data: { type: 'sessionsResult', reqId: sessionsOut.reqId, data: { current: ID, pinned: ID, sessions: [] } } });
+  assert.deepEqual(await (await sessionsPending).json(), { current: ID, pinned: ID, sessions: [] });
+
   // 6. The open command focuses the view.
   await calls.commands.get('antigravityContextMonitor.open')();
   assert.deepEqual(calls.executed, ['antigravityContextMonitor.view.focus']);
@@ -371,4 +379,35 @@ test('Auto mode stays on the parent session when a subagent transcript is writte
   const child = pickItems.find((it) => it.id === CHILD);
   assert.ok(child, 'child listed in the picker');
   assert.match(child.description, /^subagent · /);
+
+  // The pane's session picker lists the same sessions and shares the pin with
+  // the status bar.
+  const { view, posted, send } = makeWebviewView();
+  calls.views.get('antigravityContextMonitor.view').resolveWebviewView(view);
+  const reply = (reqId) => waitFor(() => posted.find((m) => m.type === 'sessionsResult' && m.reqId === reqId), `sessions reply ${reqId}`);
+
+  await send({ type: 'sessions', reqId: 1, method: 'GET', body: null });
+  const list = await reply(1);
+  assert.equal(list.error, undefined);
+  assert.equal(list.data.current, PARENT, 'Follow tracks the parent');
+  assert.equal(list.data.pinned, '');
+  assert.deepEqual(
+    list.data.sessions.map((s) => [s.id, s.title, s.isSubagent]),
+    [
+      [CHILD, 'Check it', true],
+      [PARENT, 'Big parent task', false],
+    ],
+  );
+  assert.ok(list.data.sessions.every((s) => !('path' in s)), 'no file paths reach the page');
+
+  await send({ type: 'sessions', reqId: 2, method: 'POST', body: { pinned: CHILD } });
+  assert.equal((await reply(2)).data.pinned, CHILD);
+  assert.equal(calls.statusBar.text, '$(pulse) 6% · 30.0K/512K', 'the status bar follows the pin');
+
+  await send({ type: 'sessions', reqId: 3, method: 'POST', body: { pinned: '../../etc' } });
+  assert.match((await reply(3)).error, /Invalid session id/);
+
+  await send({ type: 'sessions', reqId: 4, method: 'POST', body: { pinned: '' } });
+  assert.equal((await reply(4)).data.pinned, '');
+  assert.equal(calls.statusBar.text, '$(warning) 60% · 600.0K/1M', 'reset goes back to Auto');
 });

@@ -1351,7 +1351,21 @@ export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit
   return out;
 }
 
-const UPPER_TOKENS = new Set(['gpt', 'o1', 'o3', 'o4', 'ai']);
+/**
+ * Sessions for the pane's session picker: recent conversations newest first,
+ * subagents included but flagged, with only what the picker shows (no file
+ * paths). `budgetMs` caps subagent detection as in `listRecentConversations`.
+ */
+export function listSessionChoices({ appDataDirs, limit = 20, budgetMs = 250 } = {}) {
+  return listRecentConversations({ appDataDirs, limit, excludeSubagents: false, budgetMs }).map(({ id, title, mtimeMs, isSubagent }) => ({
+    id,
+    title: title || '',
+    mtimeMs,
+    isSubagent: Boolean(isSubagent),
+  }));
+}
+
+const UPPER_TOKENS =new Set(['gpt', 'o1', 'o3', 'o4', 'ai']);
 
 /**
  * Normalize a raw model identifier by lowercasing and stripping effort-level suffixes.

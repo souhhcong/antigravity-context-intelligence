@@ -1803,6 +1803,7 @@ test('a host that pushes snapshots replaces the page poll loop', async () => {
         host: 'vscode',
         fetch: async (url) => {
           if (url.startsWith('/api/beta-config')) return { ok: true, status: 200, json: async () => ({}) };
+          if (url.startsWith('/api/sessions')) return { ok: false, status: 404, json: async () => ({}) };
           requests.push(url);
           return { ok: true, status: 200, json: async () => structuredClone(first) };
         },
@@ -2064,4 +2065,141 @@ test('hovering a selectable control shows its title in the in-page tooltip, then
   assert.equal(row.title, rowTitle);
   assert.equal(app.timeouts.length, before);
   assert.equal(tip.hidden, true);
+});
+
+const OTHER = 'bbbbbbbb-1111-2222-3333-444444444444';
+const CHILD = 'cccccccc-1111-2222-3333-444444444444';
+
+function sessionList(extra = {}) {
+  const now = Date.now();
+  return {
+    current: CONV,
+    sessions: [
+      { id: CHILD, title: 'Check the build', mtimeMs: now - 30_000, isSubagent: true },
+      { id: CONV, title: 'Refactor the parser', mtimeMs: now - 5 * 60_000, isSubagent: false },
+      { id: OTHER, title: 'Write release notes', mtimeMs: now - 3 * 3_600_000, isSubagent: false },
+    ],
+    ...extra,
+  };
+}
+
+function sessionOpts(app) {
+  return app.$('session-menu').querySelectorAll('.session-opt').map((o) => ({
+    id: o.dataset.session,
+    title: o.querySelector('.session-opt-title').textContent,
+    meta: o.querySelector('.session-opt-meta').textContent,
+    active: o.classList.contains('active'),
+  }));
+}
+
+test('the session picker stays hidden on a host without /api/sessions', async () => {
+  const app = await bootApp({ snapshot: snap() });
+  assert.equal(app.sessionRequests.length, 1);
+  assert.ok(app.$('session-bar').classList.contains('hidden'));
+});
+
+test('the session picker lists recent sessions and tracks the chosen one until reset to the current session', async () => {
+  const app = await bootApp({
+    sessions: sessionList(),
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  assert.equal(app.$('session-bar').classList.contains('hidden'), false);
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+
+  app.$('session-btn').click();
+  await flush();
+  assert.equal(app.$('session-menu').classList.contains('hidden'), false);
+  assert.equal(app.$('session-btn').getAttribute('aria-expanded'), 'true');
+  assert.equal(app.sessionRequests.length, 2, 'opening the menu refreshes the list');
+  assert.deepEqual(sessionOpts(app), [
+    { id: '', title: 'Follow current session', meta: 'Refactor the parser', active: true },
+    { id: CHILD, title: 'Check the build', meta: 'just now · subagent', active: false },
+    { id: CONV, title: 'Refactor the parser', meta: '5m ago · current', active: false },
+    { id: OTHER, title: 'Write release notes', meta: '3h ago', active: false },
+  ]);
+
+  const opt = app.$('session-menu').querySelectorAll('.session-opt').find((o) => o.dataset.session === OTHER);
+  opt.click();
+  await flush();
+  assert.ok(app.$('session-menu').classList.contains('hidden'));
+  assert.equal(app.requests.at(-1).conversationId, OTHER, 'the pane asks for the chosen session');
+  assert.equal(app.hooks.state.resolvedConvId, OTHER);
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.ok(app.$('session-kind').classList.contains('pinned'));
+  assert.equal(app.$('session-label').textContent, 'Write release notes');
+  await app.pollNow();
+  assert.equal(app.requests.at(-1).conversationId, OTHER, 'later polls keep the choice');
+  assert.equal(app.sessionRequests.every((r) => r.method === 'GET'), true, 'the sidecar keeps the choice in the pane');
+
+  app.$('session-btn').click();
+  await flush();
+  assert.deepEqual(
+    sessionOpts(app).filter((o) => o.active).map((o) => o.id),
+    [OTHER],
+  );
+  app.$('session-menu').querySelectorAll('.session-opt')[0].click();
+  await flush();
+  assert.equal(app.requests.at(-1).conversationId, CONV, 'reset follows the current session again');
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+});
+
+test('the session menu works from the keyboard, and Escape or a click elsewhere closes it', async () => {
+  const app = await bootApp({ snapshot: snap(), sessions: sessionList() });
+  const btn = app.$('session-btn');
+  btn.click();
+  // Escape right after opening, with focus still on the button.
+  key(btn, 'Escape');
+  assert.ok(app.$('session-menu').classList.contains('hidden'));
+  assert.equal(btn.getAttribute('aria-expanded'), 'false');
+
+  btn.click();
+  key(btn, 'ArrowDown');
+  const opts = app.$('session-menu').querySelectorAll('.session-opt');
+  assert.equal(app.doc.activeElement, opts[0]);
+  key(opts[0], 'ArrowDown');
+  assert.equal(app.doc.activeElement, opts[1]);
+  key(opts[1], 'ArrowUp');
+  key(opts[0], 'ArrowUp');
+  assert.equal(app.doc.activeElement, opts.at(-1), 'wraps around');
+  key(opts.at(-1), 'Escape');
+  assert.ok(app.$('session-menu').classList.contains('hidden'));
+  assert.equal(app.doc.activeElement, btn, 'focus goes back to the button');
+
+  app.$('session-btn').click();
+  assert.equal(app.$('session-menu').classList.contains('hidden'), false);
+  app.$('tabbtn-history').click();
+  assert.ok(app.$('session-menu').classList.contains('hidden'));
+});
+
+test('on a host that keeps the pin (VS Code), the picker shows it and sends changes to the host', async () => {
+  let pinned = OTHER;
+  const app = await bootApp({
+    host: 'vscode',
+    sessions: (req) => {
+      if (req.method === 'POST') pinned = req.body.pinned;
+      return sessionList({ pinned });
+    },
+    respond: () => snap({ conversationId: pinned || CONV }),
+  });
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.equal(app.$('session-label').textContent, 'Write release notes');
+
+  app.$('session-btn').click();
+  await flush();
+  app.$('session-menu').querySelectorAll('.session-opt')[0].click();
+  await flush();
+  assert.deepEqual(app.sessionRequests.filter((r) => r.method === 'POST').map((r) => r.body), [{ pinned: '' }]);
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.hooks.state.resolvedConvId, CONV);
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+
+  // The host's own Select Session command moves the pin: the next snapshot
+  // for another session refreshes the list and the picker follows.
+  pinned = CHILD;
+  app.hooks.applySnapshot(snap({ conversationId: CHILD }));
+  await flush();
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.equal(app.$('session-label').textContent, 'Check the build');
 });

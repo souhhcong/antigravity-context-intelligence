@@ -355,7 +355,7 @@ function buildBridgeScript() {
         if (!entry) return;
         pending.delete(msg.reqId);
         entry.resolve(msg.result || { error: 'No result' });
-      } else if (msg.type === 'fetchContextResult' || msg.type === 'betaConfigResult') {
+      } else if (msg.type === 'fetchContextResult' || msg.type === 'betaConfigResult' || msg.type === 'sessionsResult') {
         const entry = pending.get(msg.reqId);
         if (!entry) return;
         pending.delete(msg.reqId);
@@ -435,11 +435,11 @@ function buildBridgeScript() {
               reject(err);
             },
           });
-          if (pathname === '/api/beta-config') {
+          if (pathname === '/api/beta-config' || pathname === '/api/sessions') {
             const method = String((init && init.method) || 'GET').toUpperCase();
             let body = null;
             try { body = init && init.body ? JSON.parse(init.body) : null; } catch {}
-            vscode.postMessage({ type: 'betaConfig', reqId, method, body });
+            vscode.postMessage({ type: pathname === '/api/sessions' ? 'sessions' : 'betaConfig', reqId, method, body });
             return;
           }
           vscode.postMessage({ type: 'fetchContext', reqId, etag });
@@ -553,6 +553,12 @@ function activate(context) {
     const latestConv = parser.listRecentConversations({ limit: 1, excludeSubagents: true, budgetMs })[0];
     if (!latestConv) return { id: '', title: '' };
     return { id: latestConv.id, title: latestConv.title || '' };
+  }
+
+  /** What the pane's session picker shows: recent sessions, the Auto one, and the pin. */
+  function sessionList(parser) {
+    const auto = parser.listRecentConversations({ limit: 1, excludeSubagents: true, budgetMs: SIBLING_BUDGET_MS })[0];
+    return { current: auto ? auto.id : '', pinned: pinnedConvId || '', sessions: parser.listSessionChoices() };
   }
 
   function applyStatusBar(snap, sessionTitle = '') {
@@ -706,6 +712,27 @@ function activate(context) {
           } catch (err) {
             webviewView.webview.postMessage({
               type: 'betaConfigResult',
+              reqId: msg.reqId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+          return;
+        }
+        if (msg && msg.type === 'sessions') {
+          // The pane's session picker. The pin is the same one the Select
+          // Session command sets, so the status bar tracks the choice too.
+          try {
+            const parser = await parserReady;
+            if (msg.method === 'POST') {
+              const want = msg.body && typeof msg.body.pinned === 'string' ? msg.body.pinned : '';
+              if (want && !parser.ID_RE.test(want)) throw new Error('Invalid session id');
+              pinnedConvId = want || null;
+              await tick({ force: true });
+            }
+            webviewView.webview.postMessage({ type: 'sessionsResult', reqId: msg.reqId, data: sessionList(parser) });
+          } catch (err) {
+            webviewView.webview.postMessage({
+              type: 'sessionsResult',
               reqId: msg.reqId,
               error: err instanceof Error ? err.message : String(err),
             });

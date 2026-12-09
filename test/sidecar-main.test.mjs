@@ -81,7 +81,7 @@ test('main.mjs registers the page, static assets and the context API, then runs'
   const { app, dir } = await loadSidecar(t);
   assert.equal(app.running, true);
   assert.deepEqual([...app.pages.keys()], ['/']);
-  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/api/update-status', '/app.js', '/styles.css']);
+  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/api/sessions', '/api/update-status', '/app.js', '/styles.css']);
   assert.deepEqual([...(app.posts?.keys() || [])], ['/api/beta-config', '/api/update']);
   for (const { method } of app.apis.values()) assert.equal(method, 'GET');
 
@@ -137,6 +137,29 @@ test('/api/context falls back to app.config, returns a snapshot, then answers a 
   // The request's id wins over app.config.
   const other = 'eeeeeeee-1111-2222-3333-444444444444';
   assert.deepEqual(api({ conversationId: other }), { conversationId: other, etag: 'empty', hasData: false });
+});
+
+test('/api/sessions lists recent sessions newest first with the host session as current', async (t) => {
+  const { app, appData } = await loadSidecar(t);
+  const api = app.apis.get('/api/sessions').fn;
+  const OLDER = 'ffffffff-1111-2222-3333-444444444444';
+  const prompt = (text) => ({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` });
+  writeTranscript(appData, OLDER, [prompt('Older task')]);
+  writeTranscript(appData, ID, [prompt('Newer task')]);
+  const old = new Date(Date.now() - 3_600_000);
+  utimesSync(join(appData, 'brain', OLDER, '.system_generated', 'logs', 'transcript.jsonl'), old, old);
+
+  assert.deepEqual(await api({}), {
+    current: '',
+    sessions: [
+      { id: ID, title: 'Newer task', mtimeMs: (await api({})).sessions[0].mtimeMs, isSubagent: false },
+      { id: OLDER, title: 'Older task', mtimeMs: old.getTime(), isSubagent: false },
+    ],
+  });
+  app.config = { conversationId: OLDER };
+  assert.equal((await api({})).current, OLDER);
+  app.config = { conversationId: '../../etc' };
+  assert.equal((await api({})).current, '', 'a malformed host id is not reported');
 });
 
 // The last parser version before delegation counted only delegated execution

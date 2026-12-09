@@ -69,6 +69,15 @@
     wasteOpen: false,
     convId: '',
     resolvedConvId: '',
+    // Session picker: the id the user chose ('' = follow the current session),
+    // the listed sessions, the host's current one, and whether the host keeps
+    // the choice (the VS Code extension pins it, so its status bar agrees).
+    pickedConv: '',
+    sessions: [],
+    hostConvId: '',
+    hostPinsSession: false,
+    sessionsSeq: 0,
+    sessionsLoaded: false,
     etag: '',
     snapshot: null,
     rawSnapshot: null,
@@ -372,7 +381,11 @@
   }
 
   function currentConv() {
-    return window.sidecar?.conversationId || params.get('conversationId') || '';
+    return state.pickedConv || window.sidecar?.conversationId || params.get('conversationId') || '';
+  }
+
+  function apiFetch() {
+    return window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
   }
 
   async function fetchContext(convId, etag) {
@@ -2903,6 +2916,13 @@
         state.curveHoverX = null;
       }
       state.resolvedConvId = data.conversationId;
+      // The label follows it. Once the list has loaded, refresh it
+      // for a session not listed yet (just started) or when the host keeps
+      // the pin (its own Select Session command may have moved it).
+      renderSessionPicker();
+      if (state.sessionsLoaded && (state.hostPinsSession || !state.sessions.some((s) => s.id === data.conversationId))) {
+        requestSessions();
+      }
     }
     if (data.etag) state.etag = data.etag;
     if (data.unchanged) return;
@@ -2912,6 +2932,7 @@
   window.sidecar?.onRefresh?.(() => {
     state.etag = '';
     poll();
+    requestSessions();
   });
 
   // Hosts that poll on their own (the VS Code extension, at its
@@ -3544,6 +3565,9 @@
   const ttlMenu = $('ttl-menu');
   const ttlMultiBtn = $('ttl-multi-btn');
   const ttlMultiMenu = $('ttl-multi-menu');
+  const sessionBar = $('session-bar');
+  const sessionBtn = $('session-btn');
+  const sessionMenu = $('session-menu');
 
   function closeMenus() {
     limitMenu.classList.add('hidden');
@@ -3554,6 +3578,8 @@
     ttlBtn.setAttribute('aria-expanded', 'false');
     ttlMultiMenu.classList.add('hidden');
     ttlMultiBtn.setAttribute('aria-expanded', 'false');
+    sessionMenu.classList.add('hidden');
+    sessionBtn.setAttribute('aria-expanded', 'false');
   }
 
   function wireTtlPopover(btn, menu) {
@@ -3615,9 +3641,155 @@
   });
 
   document.addEventListener('click', (e) => {
-    if (!e.target.closest('.limit-wrap')) {
+    if (!e.target.closest('.limit-wrap, .session-wrap')) {
       closeMenus();
     }
+  });
+
+  // ---- Session picker -------------------------------------------------------
+  // Lists recent sessions (GET /api/sessions) and lets the pane track one of
+  // them instead of the session the host hands it. The sidecar keeps the
+  // choice here and asks /api/context for that id; a host that answers with
+  // `pinned` (the VS Code extension) keeps it itself and is told via POST.
+  // Hosts without the route never show the picker.
+
+  function fmtAgo(ms) {
+    const d = Date.now() - Number(ms);
+    if (!Number.isFinite(d)) return '';
+    if (d < 60_000) return 'just now';
+    if (d < 3_600_000) return `${Math.floor(d / 60_000)}m ago`;
+    if (d < 86_400_000) return `${Math.floor(d / 3_600_000)}h ago`;
+    return `${Math.floor(d / 86_400_000)}d ago`;
+  }
+
+  /** The session "Follow current session" tracks: the host's own id, else the one the server reported. */
+  function followedConv() {
+    if (state.hostPinsSession) return state.hostConvId;
+    return window.sidecar?.conversationId || params.get('conversationId') || state.hostConvId;
+  }
+
+  function sessionTitle(id) {
+    if (!id) return '';
+    return state.sessions.find((s) => s.id === id)?.title || id.slice(0, 8);
+  }
+
+  function renderSessionPicker() {
+    const picked = state.pickedConv;
+    const kind = $('session-kind');
+    kind.textContent = picked ? 'Pinned' : 'Current';
+    kind.classList.toggle('pinned', Boolean(picked));
+    $('session-label').textContent = sessionTitle(picked || state.resolvedConvId || followedConv()) || 'Current session';
+    sessionBtn.title = picked
+      ? 'Tracking a session you chose. Pick "Follow current session" to go back.'
+      : 'Following the current session. Click to track another one.';
+    if (!sessionMenu.classList.contains('hidden')) renderSessionMenu();
+  }
+
+  function sessionOption(id, title, meta, active) {
+    const opt = document.createElement('button');
+    opt.type = 'button';
+    opt.className = active ? 'session-opt active' : 'session-opt';
+    opt.setAttribute('role', 'menuitemradio');
+    opt.setAttribute('aria-checked', String(active));
+    opt.dataset.session = id;
+    const titleEl = document.createElement('span');
+    titleEl.className = 'session-opt-title';
+    titleEl.textContent = title;
+    const metaEl = document.createElement('span');
+    metaEl.className = 'session-opt-meta';
+    metaEl.textContent = meta;
+    opt.append(titleEl, metaEl);
+    return opt;
+  }
+
+  function renderSessionMenu() {
+    sessionMenu.innerHTML = '';
+    const current = followedConv();
+    sessionMenu.append(
+      sessionOption('', 'Follow current session', current ? sessionTitle(current) : 'Whichever session is open', !state.pickedConv),
+    );
+    const sep = document.createElement('div');
+    sep.className = 'session-sep';
+    sep.setAttribute('role', 'separator');
+    sessionMenu.append(sep);
+    for (const s of state.sessions) {
+      const meta = [fmtAgo(s.mtimeMs), s.isSubagent ? 'subagent' : '', s.id === current ? 'current' : ''].filter(Boolean).join(' · ');
+      sessionMenu.append(sessionOption(s.id, s.title || s.id.slice(0, 8), meta, s.id === state.pickedConv));
+    }
+  }
+
+  function applySessions(data) {
+    if (!data || typeof data !== 'object' || !Array.isArray(data.sessions)) return;
+    state.sessions = data.sessions.filter((s) => s && typeof s.id === 'string');
+    state.hostConvId = typeof data.current === 'string' ? data.current : '';
+    if (typeof data.pinned === 'string') {
+      state.hostPinsSession = true;
+      state.pickedConv = data.pinned;
+    }
+    state.sessionsLoaded = true;
+    sessionBar.classList.remove('hidden');
+    renderSessionPicker();
+  }
+
+  /** GET (or POST a new pin to) /api/sessions; a reply overtaken by a newer request is dropped. */
+  async function requestSessions(pinned) {
+    const seq = ++state.sessionsSeq;
+    const init =
+      pinned === undefined
+        ? { method: 'GET' }
+        : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pinned }) };
+    try {
+      // No deadline: nothing waits on this, and a newer request supersedes it.
+      const res = await apiFetch()('/api/sessions', init);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (seq === state.sessionsSeq) applySessions(data);
+    } catch {
+      // Keep the last list; a host without the route keeps the picker hidden.
+    }
+  }
+
+  async function selectSession(id) {
+    closeMenus();
+    sessionBtn.focus?.();
+    if (id === state.pickedConv) return;
+    state.pickedConv = id;
+    renderSessionPicker();
+    if (state.hostPinsSession) await requestSessions(id);
+    state.etag = '';
+    await poll();
+  }
+
+  sessionBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const opening = sessionMenu.classList.contains('hidden');
+    closeMenus();
+    if (!opening) return;
+    renderSessionMenu();
+    sessionMenu.classList.remove('hidden');
+    sessionBtn.setAttribute('aria-expanded', 'true');
+    // Refresh in the background; the open menu re-renders when it lands.
+    requestSessions();
+  });
+  sessionMenu.addEventListener('click', (e) => {
+    const opt = e.target.closest('.session-opt');
+    if (opt) selectSession(opt.dataset.session || '');
+  });
+  // Keys work from the button and from inside the open menu.
+  sessionBtn.parentElement.addEventListener('keydown', (e) => {
+    if (sessionMenu.classList.contains('hidden')) return;
+    if (e.key === 'Escape') {
+      closeMenus();
+      sessionBtn.focus?.();
+      return;
+    }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault?.();
+    const opts = [...sessionMenu.querySelectorAll('.session-opt')];
+    const i = opts.indexOf(e.target.closest?.('.session-opt'));
+    const down = e.key === 'ArrowDown';
+    const next = i < 0 ? (down ? 0 : opts.length - 1) : (i + (down ? 1 : opts.length - 1)) % opts.length;
+    opts[next]?.focus?.();
   });
 
   // Interactive sparkline hover & responsive resize
@@ -4367,6 +4539,8 @@
       SURVIVAL_BANDS,
       loadBeta,
       checkUpdates,
+      requestSessions,
+      selectSession,
       runPluginUpdate,
       resolveAutoLimit,
       showTip,
@@ -4375,6 +4549,7 @@
   }
 
   poll().then(schedulePoll);
+  requestSessions();
   loadBeta();
   checkUpdates(false);
 })();

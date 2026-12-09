@@ -89,6 +89,21 @@ app.api(
   'GET',
 );
 
+// Session picker: recent sessions plus the one the host hands the pane. The
+// pane keeps the choice itself and asks /api/context for that id.
+app.api(
+  '/api/sessions',
+  () =>
+    withParser((parser) => {
+      const host = app.config?.conversationId || '';
+      return {
+        current: parser.ID_RE.test(host) ? host : '',
+        sessions: parser.listSessionChoices(),
+      };
+    }),
+  'GET',
+);
+
 // Opt-in Beta features: the same file the plugin's hooks and the VS Code extension read.
 app.api('/api/beta-config', () => withParser((parser) => parser.loadBetaConfig()), 'GET');
 app.api('/api/beta-config', (data) => withParser((parser) => parser.saveBetaConfig(data)), 'POST');

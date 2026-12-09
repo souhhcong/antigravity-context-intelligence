@@ -412,6 +412,7 @@ export async function bootApp({
   betaFails = false,
   updateStatus = null,
   updateResult = null,
+  sessions = null,
   host,
 } = {}) {
   const dir = join(repoDir, 'sidecars', 'context_monitor');
@@ -436,6 +437,9 @@ export async function bootApp({
   // Models /api/update-status and /api/update (also kept out of `requests`).
   const updateRequests = [];
   const updateBodies = [];
+  // Models /api/sessions: `sessions` is a reply, or a function of
+  // { method, body } returning one; null answers 404 (an older host).
+  const sessionRequests = [];
   let current = snapshot;
   const timeouts = [];
   const intervals = [];
@@ -467,6 +471,13 @@ export async function bootApp({
           if (betaFails) return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
           if (method === 'POST') Object.assign(betaStore, body);
           return { ok: true, status: 200, json: async () => ({ ...betaStore }) };
+        }
+        if (parsed.pathname === '/api/sessions') {
+          const req = { method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null };
+          sessionRequests.push(req);
+          const data = typeof sessions === 'function' ? sessions(req) : sessions;
+          if (!data) return { ok: false, status: 404, json: async () => ({}) };
+          return { ok: true, status: 200, json: async () => structuredClone(data) };
         }
         if (parsed.pathname === '/api/update-status' || parsed.pathname === '/api/update') {
           const method = init.method || 'GET';
@@ -534,6 +545,7 @@ export async function bootApp({
     betaStore,
     updateRequests,
     updateBodies,
+    sessionRequests,
     store,
     intervals,
     timeouts,
