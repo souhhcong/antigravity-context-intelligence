@@ -12,6 +12,14 @@ for (const width of [300, 380, 560]) {
       await openSession(page, SESSIONS.refactor);
       if (theme === 'dark') await useDarkTheme(page);
 
+      // The tab row fits inside the content box, not just the window: the
+      // page-edge check alone missed it until a wider Linux font hit the edge.
+      const tabs = await page.locator('.tabs').evaluate((nav) => ({
+        right: nav.getBoundingClientRect().right,
+        lastTab: Math.max(...[...nav.querySelectorAll('.tab')].map((t) => t.getBoundingClientRect().right)),
+      }));
+      expect(tabs.lastTab, `tab row at ${width}px`).toBeLessThanOrEqual(tabs.right + 0.5);
+
       for (const tab of TABS) {
         await page.getByRole('tab', { name: new RegExp(`^${tab}`) }).click();
         await expect(page.locator(`#tab-${tab.toLowerCase()}`)).toBeVisible();
