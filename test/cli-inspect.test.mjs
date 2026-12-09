@@ -13,7 +13,8 @@ import {
   parseArgs,
   resolveSnapshot,
 } from '../skills/context-intelligence/scripts/inspect.mjs';
-import { clearParserCaches, parseTranscript } from '../sidecars/context_monitor/parser.mjs';
+import { clearParserCaches } from '../sidecars/context_monitor/parser/state.mjs';
+import { parseTranscript } from '../sidecars/context_monitor/parser/analyze.mjs';
 
 const INSPECT_SCRIPT = join(repoDir, 'skills', 'context-intelligence', 'scripts', 'inspect.mjs');
 

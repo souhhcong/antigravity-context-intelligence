@@ -10,7 +10,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findAgyBinary } from './parser.mjs';
+import { findAgyBinary } from './parser/platform.mjs';
 
 // The plugin id from plugin.json: agy installs to plugins/<id> and namespaces
 // skills as /<id>:<skill>. It was 'context-monitor' before the rename; migrate.mjs

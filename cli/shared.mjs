@@ -4,15 +4,17 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkS
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { effectiveContextLimit } from '../sidecars/context_monitor/parser/models.mjs';
 import {
-  BETA_FLAGS,
   applyManualTtl,
-  clampCompactionPlan,
-  effectiveContextLimit,
-  estimateTurnsToTarget,
-  findAppDataDirs,
   predictCacheWarmProbability,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/prompt-cache.mjs';
+import { findAppDataDirs } from '../sidecars/context_monitor/parser/platform.mjs';
+import {
+  clampCompactionPlan,
+  estimateTurnsToTarget,
+} from '../sidecars/context_monitor/parser/compaction.mjs';
+import { BETA_FLAGS } from '../sidecars/context_monitor/parser/beta.mjs';
 
 export { applyManualTtl };
 

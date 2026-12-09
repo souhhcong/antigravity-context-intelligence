@@ -3,17 +3,21 @@
 import { readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { ID_RE } from '../sidecars/context_monitor/parser/transcript.mjs';
 import {
-  ID_RE,
   appDataDirFromTranscriptPath,
   findTranscriptFile,
+} from '../sidecars/context_monitor/parser/platform.mjs';
+import { listRecentConversations } from '../sidecars/context_monitor/parser/sessions.mjs';
+import {
   getCachedAccountUsage,
-  listRecentConversations,
   quotaBalanceForModel,
   quotaGroupForModel,
+} from '../sidecars/context_monitor/parser/quota.mjs';
+import {
   readContextSnapshot,
   readDirectTranscriptSnapshot,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/snapshot.mjs';
 import {
   ANSI,
   CATEGORIES,

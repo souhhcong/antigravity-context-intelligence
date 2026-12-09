@@ -9,35 +9,34 @@ import { appendFileSync, closeSync, constants, fstatSync, openSync, readFileSync
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ID_RE, readTranscriptSteps } from '../sidecars/context_monitor/parser/transcript.mjs';
 import {
-  BETA_HOOK_FLAGS,
-  ID_RE,
-  analyzeTranscriptSteps,
+  normalizeFilePath,
+  rangeCovers,
+  readLineRange,
+  unquoteArg,
+} from '../sidecars/context_monitor/parser/tools.mjs';
+import { effectiveContextLimit } from '../sidecars/context_monitor/parser/models.mjs';
+import {
   appDataDirFromTranscriptPath,
-  effectiveContextLimit,
   findAppDataDirs,
   findTranscriptFile,
-  loadBetaConfig,
-  normalizeFilePath,
-  quotaBalanceForModel,
-  rangeCovers,
-  readContextSnapshot,
-  readLineRange,
-  readTranscriptSteps,
-  refreshAccountUsage,
-  unquoteArg,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/platform.mjs';
+import { analyzeTranscriptSteps } from '../sidecars/context_monitor/parser/analyze.mjs';
+import { BETA_HOOK_FLAGS, loadBetaConfig } from '../sidecars/context_monitor/parser/beta.mjs';
+import { quotaBalanceForModel, refreshAccountUsage } from '../sidecars/context_monitor/parser/quota.mjs';
+import { readContextSnapshot } from '../sidecars/context_monitor/parser/snapshot.mjs';
 import { atomicWriteJson, fmtPct, fmtTok, isDirectEntrypoint } from '../cli/shared.mjs';
 import { evaluateCompactionStatus } from '../skills/context-intelligence/scripts/inspect.mjs';
 import { launchTui } from '../cli/launch-tui.mjs';
 import { startMigration } from '../sidecars/context_monitor/migrate.mjs';
 
-/** @typedef {import('../sidecars/context_monitor/parser.mjs').TranscriptStep} TranscriptStep */
-/** @typedef {import('../sidecars/context_monitor/parser.mjs').ToolCall} ToolCall */
-/** @typedef {import('../sidecars/context_monitor/parser.mjs').Turn} Turn */
-/** @typedef {import('../sidecars/context_monitor/parser.mjs').LineRange} LineRange */
-/** @typedef {import('../sidecars/context_monitor/parser.mjs').AccountUsage} AccountUsage */
-/** @typedef {import('../sidecars/context_monitor/parser.mjs').ContextSnapshot} ContextSnapshot */
+/** @typedef {import('../sidecars/context_monitor/parser/types.mjs').TranscriptStep} TranscriptStep */
+/** @typedef {import('../sidecars/context_monitor/parser/types.mjs').ToolCall} ToolCall */
+/** @typedef {import('../sidecars/context_monitor/parser/types.mjs').Turn} Turn */
+/** @typedef {import('../sidecars/context_monitor/parser/types.mjs').LineRange} LineRange */
+/** @typedef {import('../sidecars/context_monitor/parser/types.mjs').AccountUsage} AccountUsage */
+/** @typedef {import('../sidecars/context_monitor/parser/types.mjs').ContextSnapshot} ContextSnapshot */
 /** @typedef {import('../skills/context-intelligence/scripts/inspect.mjs').Snapshot} Snapshot */
 /** The saved Beta flags (loadBetaConfig). @typedef {Record<string, boolean>} BetaConfig */
 /**

@@ -2,22 +2,25 @@
 import { readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { ID_RE, readTranscriptSteps } from '../../../sidecars/context_monitor/parser/transcript.mjs';
+import { effectiveContextLimit } from '../../../sidecars/context_monitor/parser/models.mjs';
+import { predictCacheWarmProbability } from '../../../sidecars/context_monitor/parser/prompt-cache.mjs';
 import {
-  ID_RE,
-  analyzeTranscriptSteps,
   appDataDirFromTranscriptPath,
-  clampCompactionPlan,
-  effectiveContextLimit,
-  estimateTurnsToTarget,
   findAppDataDirs,
   findTranscriptFile,
-  iterateRecentConversations,
-  loadBetaConfig,
-  predictCacheWarmProbability,
+} from '../../../sidecars/context_monitor/parser/platform.mjs';
+import { iterateRecentConversations } from '../../../sidecars/context_monitor/parser/sessions.mjs';
+import {
+  clampCompactionPlan,
+  estimateTurnsToTarget,
+} from '../../../sidecars/context_monitor/parser/compaction.mjs';
+import { analyzeTranscriptSteps } from '../../../sidecars/context_monitor/parser/analyze.mjs';
+import { loadBetaConfig } from '../../../sidecars/context_monitor/parser/beta.mjs';
+import {
   readContextSnapshot,
   readDirectTranscriptSnapshot,
-  readTranscriptSteps,
-} from '../../../sidecars/context_monitor/parser.mjs';
+} from '../../../sidecars/context_monitor/parser/snapshot.mjs';
 import {
   fmtDuration,
   fmtPct,
@@ -31,7 +34,7 @@ import {
 
 export { fmtDuration, fmtPct, fmtTok };
 
-/** @typedef {import('../../../sidecars/context_monitor/parser.mjs').ServedSnapshot} ServedSnapshot */
+/** @typedef {import('../../../sidecars/context_monitor/parser/types.mjs').ServedSnapshot} ServedSnapshot */
 /**
  * A snapshot from readContextSnapshot or readDirectTranscriptSnapshot; any
  * field may be missing (a session with no data). Asked without an etag, they

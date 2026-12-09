@@ -26,7 +26,7 @@ import {
   startMigration,
   statePath,
 } from '../sidecars/context_monitor/migrate.mjs';
-import { findAgyBinary } from '../sidecars/context_monitor/parser.mjs';
+import { findAgyBinary } from '../sidecars/context_monitor/parser/platform.mjs';
 import { PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
 import { repoDir } from './helpers/zip.mjs';
 

@@ -33,7 +33,7 @@ import {
   summarizeComparison,
   verifyContextAudit,
 } from './run-bench.mjs';
-import { clearParserCaches } from '../sidecars/context_monitor/parser.mjs';
+import { clearParserCaches } from '../sidecars/context_monitor/parser/state.mjs';
 
 const BENCH_SCRIPT = join(repoDir, 'bench', 'run-bench.mjs');
 

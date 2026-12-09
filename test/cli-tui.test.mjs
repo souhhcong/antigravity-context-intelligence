@@ -23,7 +23,8 @@ import {
 } from '../cli/shared.mjs';
 import { detectLauncher, escapeAppleScript, launchTui, shellQuote } from '../cli/launch-tui.mjs';
 import { parseTuiSlashCommand, runHook } from '../hooks/context-hooks.mjs';
-import { buildSurvivalSummary, loadBetaConfig, saveBetaConfig } from '../sidecars/context_monitor/parser.mjs';
+import { buildSurvivalSummary } from '../sidecars/context_monitor/parser/prompt-cache.mjs';
+import { loadBetaConfig, saveBetaConfig } from '../sidecars/context_monitor/parser/beta.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
 const CONV_A = 'aaaaaaaa-1111-2222-3333-444444444444';

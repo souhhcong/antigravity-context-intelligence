@@ -4,22 +4,27 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { ID_RE } from '../sidecars/context_monitor/parser/transcript.mjs';
+import { CACHE_DROP_EVENTS } from '../sidecars/context_monitor/parser/prompt-cache.mjs';
 import {
-  CACHE_DROP_EVENTS,
-  ID_RE,
   appDataDirFromTranscriptPath,
-  extractConversationTitle,
   findTranscriptFile,
-  getCachedAccountUsage,
+} from '../sidecars/context_monitor/parser/platform.mjs';
+import {
+  extractConversationTitle,
   listRecentConversations,
-  loadBetaConfig,
+} from '../sidecars/context_monitor/parser/sessions.mjs';
+import { loadBetaConfig, saveBetaConfig } from '../sidecars/context_monitor/parser/beta.mjs';
+import {
+  getCachedAccountUsage,
   quotaBalanceForModel,
   quotaGroupForModel,
+  refreshAccountUsage,
+} from '../sidecars/context_monitor/parser/quota.mjs';
+import {
   readContextSnapshot,
   readDirectTranscriptSnapshot,
-  refreshAccountUsage,
-  saveBetaConfig,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/snapshot.mjs';
 import {
   ANSI,
   BETA_ITEMS,

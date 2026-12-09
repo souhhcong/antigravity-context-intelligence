@@ -6,14 +6,9 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  BETA_FLAGS,
-  BETA_HOOK_FLAGS,
-  COMPACTION_ROI_WINDOW,
-  HEAVY_SUBAGENT_START,
-  LONG_SUBAGENT_TURNS,
-  betaConfigPath,
-} from '../sidecars/context_monitor/parser.mjs';
+import { COMPACTION_ROI_WINDOW } from '../sidecars/context_monitor/parser/trackers.mjs';
+import { BETA_FLAGS, BETA_HOOK_FLAGS, betaConfigPath } from '../sidecars/context_monitor/parser/beta.mjs';
+import { HEAVY_SUBAGENT_START, LONG_SUBAGENT_TURNS } from '../sidecars/context_monitor/parser/subagents.mjs';
 import {
   HEAVY_CONTEXT_TOKENS,
   HEAVY_GROWTH_PER_TURN,

@@ -3,15 +3,11 @@ import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  analyzeTranscriptSteps,
-  clearParserCaches,
-  parseTranscript,
-  listRecentConversations,
-  parserCacheStats,
-  readContextSnapshot,
-  readTranscriptSteps,
-} from '../sidecars/context_monitor/parser.mjs';
+import { clearParserCaches } from '../sidecars/context_monitor/parser/state.mjs';
+import { parserCacheStats, readTranscriptSteps } from '../sidecars/context_monitor/parser/transcript.mjs';
+import { listRecentConversations } from '../sidecars/context_monitor/parser/sessions.mjs';
+import { analyzeTranscriptSteps, parseTranscript } from '../sidecars/context_monitor/parser/analyze.mjs';
+import { readContextSnapshot } from '../sidecars/context_monitor/parser/snapshot.mjs';
 
 // Deterministic PRNG so failures reproduce.
 function rng(seed) {

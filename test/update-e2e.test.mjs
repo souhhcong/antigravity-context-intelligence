@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { repoDir } from './helpers/zip.mjs';
-import { findAgyBinary } from '../sidecars/context_monitor/parser.mjs';
+import { findAgyBinary } from '../sidecars/context_monitor/parser/platform.mjs';
 import { LATEST_RELEASE_API, PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
 
 const E2E = process.env.AGY_E2E === '1';

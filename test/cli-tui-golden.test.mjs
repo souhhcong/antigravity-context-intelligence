@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInitialState, renderFrame } from '../cli/tui.mjs';
 import { stripAnsi, visibleLen } from '../cli/shared.mjs';
-import { setCachedAccountUsage } from '../sidecars/context_monitor/parser.mjs';
+import { setCachedAccountUsage } from '../sidecars/context_monitor/parser/quota.mjs';
 import { FIXED_NOW_MS, SAMPLE_CONV_C, sampleSessions, sampleSnapshot } from './helpers/tui-samples.mjs';
 import { repoDir } from './helpers/zip.mjs';
 

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clearParserCaches, normalizeStep, parseTranscript, stepFieldDrops } from '../sidecars/context_monitor/parser.mjs';
+import { clearParserCaches } from '../sidecars/context_monitor/parser/state.mjs';
+import { normalizeStep, stepFieldDrops } from '../sidecars/context_monitor/parser/transcript.mjs';
+import { parseTranscript } from '../sidecars/context_monitor/parser/analyze.mjs';
 import { pendingToolOutputs } from '../hooks/context-hooks.mjs';
 
 test('normalizeStep passes a well-formed step through as the same object', () => {

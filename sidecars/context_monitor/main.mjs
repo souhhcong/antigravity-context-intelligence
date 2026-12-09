@@ -4,7 +4,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // @ts-expect-error -- Antigravity provides sidecar_sdk at runtime and publishes no types for it.
 import { SidecarApp, Response } from 'sidecar_sdk';
-import { ID_RE, listSessionChoices, loadBetaConfig, readContextSnapshot, refreshAccountUsage, saveBetaConfig } from './parser.mjs';
+import { ID_RE } from './parser/transcript.mjs';
+import { listSessionChoices } from './parser/sessions.mjs';
+import { loadBetaConfig, saveBetaConfig } from './parser/beta.mjs';
+import { refreshAccountUsage } from './parser/quota.mjs';
+import { readContextSnapshot } from './parser/snapshot.mjs';
 import { checkForUpdate, runUpdate } from './updates.mjs';
 import { startMigration } from './migrate.mjs';
 

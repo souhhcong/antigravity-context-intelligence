@@ -3,7 +3,14 @@ import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rea
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { analyzeTranscriptSteps, BETA_FLAGS, ID_RE, isMeasuredTurn, normalizeBetaConfig, normalizeFilePath, readTranscriptSteps, unquoteArg } from '../sidecars/context_monitor/parser.mjs';
+import {
+  ID_RE,
+  isMeasuredTurn,
+  readTranscriptSteps,
+} from '../sidecars/context_monitor/parser/transcript.mjs';
+import { normalizeFilePath, unquoteArg } from '../sidecars/context_monitor/parser/tools.mjs';
+import { analyzeTranscriptSteps } from '../sidecars/context_monitor/parser/analyze.mjs';
+import { BETA_FLAGS, normalizeBetaConfig } from '../sidecars/context_monitor/parser/beta.mjs';
 import { buildContextReport, fmtPct, fmtTok, fmtUsd, resolveSnapshot } from '../skills/context-intelligence/scripts/inspect.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));

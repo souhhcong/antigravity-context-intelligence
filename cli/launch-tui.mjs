@@ -3,7 +3,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ID_RE } from '../sidecars/context_monitor/parser.mjs';
+import { ID_RE } from '../sidecars/context_monitor/parser/transcript.mjs';
 import { HELP_FLAG, isDirectEntrypoint, parseCliFlags } from './shared.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));

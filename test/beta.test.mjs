@@ -19,18 +19,18 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
 import { bootApp, flush } from './helpers/dom.mjs';
+import { normalizeFilePath } from '../sidecars/context_monitor/parser/tools.mjs';
+import { describeSystemMessage } from '../sidecars/context_monitor/parser/prompt-cache.mjs';
+import { analyzeTranscriptSteps } from '../sidecars/context_monitor/parser/analyze.mjs';
 import {
   BETA_FLAGS,
   BETA_HOOK_FLAGS,
-  analyzeTranscriptSteps,
   betaConfigPath,
-  describeSystemMessage,
   loadBetaConfig,
   normalizeBetaConfig,
-  normalizeFilePath,
-  quotaBalanceForModel,
   saveBetaConfig,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/beta.mjs';
+import { quotaBalanceForModel } from '../sidecars/context_monitor/parser/quota.mjs';
 import {
   HEAVY_CONTEXT_TOKENS,
   NUDGE_PREFIX,

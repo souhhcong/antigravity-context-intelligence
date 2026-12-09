@@ -3,33 +3,40 @@ import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { clearParserCaches } from '../sidecars/context_monitor/parser/state.mjs';
 import {
-  analyzeTranscriptSteps,
-  buildSurvivalSummary,
   classifyTool,
-  clearParserCaches,
-  computeContextGrowth,
-  estimateTurnsToTarget,
   describeToolCall,
-  estimateTtlProfile,
-  extractConversationTitle,
-  extractModelEffort,
   findSubagentLinks,
+  unquoteArg,
+} from '../sidecars/context_monitor/parser/tools.mjs';
+import {
+  extractModelEffort,
   formatHeaderModelName,
   formatModelName,
   effectiveContextLimit,
   inferAutoCompactLimit,
   inferModelContextLimit,
   parseAutoCompactOverride,
-  selectLearningCandidates,
+  normalizeModelKey,
+} from '../sidecars/context_monitor/parser/models.mjs';
+import {
+  buildSurvivalSummary,
+  estimateTtlProfile,
+  predictCacheWarmProbability,
+} from '../sidecars/context_monitor/parser/prompt-cache.mjs';
+import {
+  extractConversationTitle,
   iterateRecentConversations,
   listRecentConversations,
-  normalizeModelKey,
-  parseTranscript,
-  predictCacheWarmProbability,
-  readContextSnapshot,
-  unquoteArg,
-} from '../sidecars/context_monitor/parser.mjs';
+} from '../sidecars/context_monitor/parser/sessions.mjs';
+import {
+  computeContextGrowth,
+  estimateTurnsToTarget,
+} from '../sidecars/context_monitor/parser/compaction.mjs';
+import { analyzeTranscriptSteps, parseTranscript } from '../sidecars/context_monitor/parser/analyze.mjs';
+import { selectLearningCandidates } from '../sidecars/context_monitor/parser/learning.mjs';
+import { readContextSnapshot } from '../sidecars/context_monitor/parser/snapshot.mjs';
 
 function sumBreakdown(bd) {
   return (
