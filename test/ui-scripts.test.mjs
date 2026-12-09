@@ -2,8 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Linter } from 'eslint';
-import globals from 'globals';
 import { uiScripts } from './helpers/dom.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
@@ -11,6 +9,13 @@ import { repoDir } from './helpers/zip.mjs';
 // index.html loads in order and that share one page scope. These checks keep
 // what one script gave for free: every name declared once and used, and no
 // code that runs while loading reaching a file that hasn't loaded yet.
+
+// ESLint is a dev dependency. The macOS, Windows and WSL jobs run the suite
+// with no install, so the two checks below that use it skip there; they only
+// read source, and the Ubuntu job (which installs it) runs them.
+const eslint = await import('eslint').catch(() => null);
+const globals = (await import('globals').catch(() => null))?.default;
+const needsEslint = { skip: !eslint || !globals ? 'needs ESLint (npm install)' : false };
 
 const sidecarDir = join(repoDir, 'sidecars', 'context_monitor');
 const html = readFileSync(join(sidecarDir, 'index.html'), 'utf8');
@@ -40,8 +45,8 @@ test('index.html loads every ui/ script once, and its map says what each covers'
   }
 });
 
-test('ui/ scripts, joined in load order, declare each name once and use every one', () => {
-  const messages = new Linter().verify(joined, {
+test('ui/ scripts, joined in load order, declare each name once and use every one', needsEslint, () => {
+  const messages = new eslint.Linter().verify(joined, {
     languageOptions: { ecmaVersion: 'latest', sourceType: 'script', globals: { ...globals.browser, acquireVsCodeApi: 'readonly' } },
     rules: {
       'no-undef': 'error',
@@ -56,9 +61,9 @@ test('ui/ scripts, joined in load order, declare each name once and use every on
   assert.deepEqual(messages.map((m) => `${where(m)}: ${m.message}`), []);
 });
 
-test('ui/ scripts run no code while loading that needs a later script', () => {
+test('ui/ scripts run no code while loading that needs a later script', needsEslint, () => {
   const problems = [];
-  const linter = new Linter();
+  const linter = new eslint.Linter();
   linter.verify(joined, {
     languageOptions: { ecmaVersion: 'latest', sourceType: 'script' },
     plugins: {
