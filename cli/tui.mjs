@@ -325,6 +325,37 @@ export function pollSnapshot(
 }
 
 /**
+ * Splits one read from stdin into single keys. A read can hold several keys
+ * when they arrive together (typing ahead while a frame draws, a paste, a slow
+ * link), and decodeKey only understands one at a time.
+ * @param {Buffer | string | null | undefined} buf
+ * @returns {string[]}
+ */
+export function splitKeys(buf) {
+  const s = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf || '');
+  const keys = [];
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === '\x1b') {
+      // CSI (`ESC [ … final`) or SS3 (`ESC O x`); anything else is a lone Escape.
+      // eslint-disable-next-line no-control-regex -- matches terminal escape sequences on purpose
+      const seq = /^\x1b(?:\[[0-9;]*[\x40-\x7e]|O[\x40-\x7e])/.exec(s.slice(i, i + 16));
+      const len = seq ? seq[0].length : 1;
+      keys.push(s.slice(i, i + len));
+      i += len;
+    } else if (s[i] === '\r' && s[i + 1] === '\n') {
+      keys.push('\r');
+      i += 2;
+    } else {
+      const ch = String.fromCodePoint(/** @type {number} */ (s.codePointAt(i)));
+      keys.push(ch);
+      i += ch.length;
+    }
+  }
+  return keys;
+}
+
+/**
  * @param {Buffer | string | null | undefined} buf
  */
 export function decodeKey(buf) {
@@ -1439,20 +1470,23 @@ if (isDirectEntrypoint(import.meta.url)) {
   process.stdin.resume();
 
   process.stdin.on('data', (chunk) => {
-    const key = decodeKey(chunk);
-    const out = handleKey(state, key, {
-      onSaveCliConfig: (cfg) => saveCliConfig(cfg),
-      onSaveBetaConfig: (patch) => saveBetaConfig(patch),
-      onRefreshSessions: () => refreshSessionList(state, { appDataDirs: opts.appDataDirs, app: opts.app }),
-    });
-    if (out.quit) {
-      cleanup();
-      process.exit(0);
+    let render = false;
+    for (const raw of splitKeys(chunk)) {
+      const out = handleKey(state, decodeKey(raw), {
+        onSaveCliConfig: (cfg) => saveCliConfig(cfg),
+        onSaveBetaConfig: (patch) => saveBetaConfig(patch),
+        onRefreshSessions: () => refreshSessionList(state, { appDataDirs: opts.appDataDirs, app: opts.app }),
+      });
+      if (out.quit) {
+        cleanup();
+        process.exit(0);
+      }
+      if (out.needsRefresh) {
+        pollSnapshot(state, { appDataDirs: opts.appDataDirs, app: opts.app, force: true });
+      }
+      render ||= out.needsRender;
     }
-    if (out.needsRefresh) {
-      pollSnapshot(state, { appDataDirs: opts.appDataDirs, app: opts.app, force: true });
-    }
-    if (out.needsRender) draw();
+    if (render) draw();
   });
 
   process.stdout.on('resize', draw);
