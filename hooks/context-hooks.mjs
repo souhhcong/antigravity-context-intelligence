@@ -1,3 +1,4 @@
+// @ts-check
 // Lifecycle hooks for the opt-in Beta features (see hooks.json).
 //
 // Every feature is off until the user checks it under Settings → Beta in the side pane.
@@ -31,6 +32,27 @@ import { evaluateCompactionStatus } from '../skills/context-intelligence/scripts
 import { launchTui } from '../cli/launch-tui.mjs';
 import { startMigration } from '../sidecars/context_monitor/migrate.mjs';
 
+/** @typedef {import('../sidecars/context_monitor/parser.mjs').TranscriptStep} TranscriptStep */
+/** @typedef {import('../sidecars/context_monitor/parser.mjs').ToolCall} ToolCall */
+/** @typedef {import('../sidecars/context_monitor/parser.mjs').Turn} Turn */
+/** @typedef {import('../sidecars/context_monitor/parser.mjs').LineRange} LineRange */
+/** @typedef {import('../sidecars/context_monitor/parser.mjs').AccountUsage} AccountUsage */
+/** @typedef {import('../sidecars/context_monitor/parser.mjs').ContextSnapshot} ContextSnapshot */
+/** @typedef {import('../skills/context-intelligence/scripts/inspect.mjs').Snapshot} Snapshot */
+/** The saved Beta flags (loadBetaConfig). @typedef {Record<string, boolean>} BetaConfig */
+/**
+ * The hook's JSON from the harness on stdin. Its shape is the harness's, not
+ * ours, so every field is checked where it is read.
+ * @typedef {any} HookPayload
+ */
+/**
+ * What a hook remembers per conversation: the compaction cycle and the nudges
+ * fired in it, retry allowances by read signature, and the step the TUI
+ * command last ran at.
+ * @typedef {{ cycle: number, fired: Record<string, number>, retries: Record<string, number>, lastTuiStep?: number }} HookState
+ */
+/** @typedef {{ env?: NodeJS.ProcessEnv }} StateOptions */
+
 /** Every injected message starts with this, so the parser can name it as our own. */
 export const NUDGE_PREFIX = '[Context Intelligence]';
 /** A single tool step adding at least this many tokens triggers the runaway-output alert. */
@@ -60,6 +82,10 @@ const TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const SIBLING_BUDGET_MS = 100;
 const USAGE_CACHE_TTL_MS = 5 * 60_000;
 const USAGE_RETRY_MS = 60_000;
+/**
+ * The account quota cache file: the last reading and when a refresh was last tried.
+ * @typedef {{ data?: AccountUsage | null, attemptMs?: number }} CachedUsage
+ */
 
 // ---------------------------------------------------------------------------
 // Per-conversation state (fired nudges per compaction cycle, a pending block)
@@ -69,14 +95,26 @@ export function hookStateDir({ env = process.env } = {}) {
   return env.PLUGIN_DATA ? join(env.PLUGIN_DATA, 'hooks') : join(tmpdir(), 'agy-context-monitor-hooks');
 }
 
+/**
+ * @param {string} conversationId
+ * @param {StateOptions} [opts]
+ */
 function stateFile(conversationId, opts) {
   return join(hookStateDir(opts), `${conversationId}.json`);
 }
 
+/**
+ * @returns {HookState}
+ */
 function emptyState() {
   return { cycle: 0, fired: {}, retries: {} };
 }
 
+/**
+ * @param {string} conversationId
+ * @param {StateOptions} [opts]
+ * @returns {HookState}
+ */
 export function loadHookState(conversationId, opts = {}) {
   try {
     const s = JSON.parse(readFileSync(stateFile(conversationId, opts), 'utf-8'));
@@ -87,6 +125,11 @@ export function loadHookState(conversationId, opts = {}) {
   return emptyState();
 }
 
+/**
+ * @param {string} conversationId
+ * @param {HookState} state
+ * @param {StateOptions} [opts]
+ */
 export function saveHookState(conversationId, state, opts = {}) {
   try {
     atomicWriteJson(stateFile(conversationId, opts), state, { pretty: false });
@@ -98,7 +141,11 @@ export function saveHookState(conversationId, state, opts = {}) {
 // ---------------------------------------------------------------------------
 // Transcript lookup
 
-/** `{ path, appDataDir }` for the hook payload's conversation, or null. */
+/**
+ * `{ path, appDataDir }` for the hook payload's conversation, or null.
+ * @param {HookPayload} payload
+ * @param {{ env?: NodeJS.ProcessEnv, home?: string }} [options]
+ */
 export function resolveTranscript(payload, { env = process.env, home = homedir() } = {}) {
   const conv = typeof payload?.conversationId === 'string' ? payload.conversationId : '';
   let path = '';
@@ -118,6 +165,7 @@ export function resolveTranscript(payload, { env = process.env, home = homedir()
     }
   }
   if (!path && conv && ID_RE.test(conv)) {
+    /** @type {string[]} */
     let dirs = [];
     try {
       dirs = findAppDataDirs({ env, home });
@@ -133,10 +181,17 @@ export function resolveTranscript(payload, { env = process.env, home = homedir()
 // ---------------------------------------------------------------------------
 // Cached account quota (refreshed in a detached child so the hook never waits)
 
+/**
+ * @param {StateOptions} [opts]
+ */
 function usageCachePath(opts) {
   return join(hookStateDir(opts), 'account-usage.json');
 }
 
+/**
+ * @param {StateOptions} [opts]
+ * @returns {CachedUsage | null}
+ */
 export function loadCachedUsage(opts = {}) {
   try {
     const c = JSON.parse(readFileSync(usageCachePath(opts), 'utf-8'));
@@ -146,6 +201,10 @@ export function loadCachedUsage(opts = {}) {
   }
 }
 
+/**
+ * @param {CachedUsage | null} cached
+ * @param {{ env?: NodeJS.ProcessEnv, nowMs?: number }} [options]
+ */
 function maybeRefreshUsage(cached, { env = process.env, nowMs = Date.now() } = {}) {
   if (env.AGY_CTX_DISABLE_USAGE === '1') return;
   const fresh = cached?.data?.fetchedAtMs && nowMs - cached.data.fetchedAtMs < USAGE_CACHE_TTL_MS;
@@ -166,6 +225,9 @@ function maybeRefreshUsage(cached, { env = process.env, nowMs = Date.now() } = {
   }
 }
 
+/**
+ * @param {string} path
+ */
 async function refreshUsageInto(path) {
   const data = await refreshAccountUsage({ force: true });
   if (!data) return;
@@ -175,7 +237,10 @@ async function refreshUsageInto(path) {
 // ---------------------------------------------------------------------------
 // Nudges
 
-/** Tool results logged since the model's last request, with estimated token sizes. */
+/**
+ * Tool results logged since the model's last request, with estimated token sizes.
+ * @param {TranscriptStep[]} [steps]
+ */
 export function pendingToolOutputs(steps = []) {
   let last = -1;
   for (let i = steps.length - 1; i >= 0; i--) {
@@ -205,6 +270,7 @@ export function pendingToolOutputs(steps = []) {
  * compaction (a `/compact` checkpoint or a context drop the parser inferred)
  * is a `compacted` turn; a checkpoint the model has not answered yet is a
  * trailing `isCheckpoint` entry that becomes that turn, so it counts once.
+ * @param {{ turns?: Turn[] } | null | undefined} snapshot
  */
 export function compactionCycle(snapshot) {
   const turns = snapshot?.turns || [];
@@ -217,6 +283,8 @@ export function compactionCycle(snapshot) {
 /**
  * The model about to be invoked: the hook payload's when it names one,
  * otherwise the transcript's latest. Empty when neither is known.
+ * @param {HookPayload} payload
+ * @param {{ rawModel?: string, [key: string]: unknown } | null | undefined} snapshot
  */
 export function activeModel(payload, snapshot) {
   for (const v of [payload?.model, payload?.modelName, snapshot?.rawModel]) {
@@ -229,6 +297,7 @@ export function activeModel(payload, snapshot) {
  * The advisories due before this model request, given the enabled flags and
  * which already fired this compaction cycle. The quota nudge reads the account
  * balance of the quota group `model` draws from. Returns `{ messages, state }`.
+ * @param {{ cfg: BetaConfig, snapshot: Snapshot | ContextSnapshot | null | undefined, steps?: TranscriptStep[], state: HookState | null | undefined, accountUsage?: AccountUsage | null, model?: string, nowMs?: number }} input
  */
 export function evaluatePreInvocation({ cfg, snapshot, steps = [], state, accountUsage = null, model = '', nowMs = Date.now() }) {
   const next = { ...emptyState(), ...state };
@@ -237,8 +306,9 @@ export function evaluatePreInvocation({ cfg, snapshot, steps = [], state, accoun
     next.cycle = cycle;
     next.fired = {};
   }
+  /** @type {Array<{ flag: string, text: string }>} */
   const messages = [];
-  const fire = (flag, text) => {
+  const fire = (/** @type {string} */ flag, /** @type {string} */ text) => {
     if (!cfg[flag] || next.fired[flag]) return;
     next.fired = { ...next.fired, [flag]: nowMs };
     messages.push({ flag, text });
@@ -307,20 +377,33 @@ export function evaluatePreInvocation({ cfg, snapshot, steps = [], state, accoun
   return { messages, state: next };
 }
 
+/**
+ * @param {ToolCall['args'] | undefined} args
+ */
 function readPathArg(args) {
   return args?.Path || args?.AbsolutePath || args?.File || args?.TargetFile;
 }
 
+/**
+ * @param {string} key
+ * @param {LineRange} range
+ */
 function readSignature(key, range) {
   return `${key}#${range ? `${range.start}-${range.end ?? ''}` : 'all'}`;
 }
 
+/**
+ * @param {LineRange} range
+ */
 function rangeText(range) {
   if (!range) return '';
   return range.end != null ? ` lines ${range.start}-${range.end}` : ` from line ${range.start}`;
 }
 
-/** The file a read call opens: its path argument as given, whitespace and all, or the path a file:// URL names. */
+/**
+ * The file a read call opens: its path argument as given, whitespace and all, or the path a file:// URL names.
+ * @param {unknown} raw
+ */
 function nativeReadPath(raw) {
   const p = unquoteArg(raw);
   if (!/^file:\/\//i.test(p)) return p;
@@ -331,7 +414,10 @@ function nativeReadPath(raw) {
   }
 }
 
-/** The file's text now, or null when `path` is not a regular file the guard can read in full. */
+/**
+ * The file's text now, or null when `path` is not a regular file the guard can read in full.
+ * @param {string} path
+ */
 function currentText(path) {
   let fd;
   try {
@@ -361,6 +447,10 @@ const NO_FINAL_NEWLINE = '\n(no newline at end of file)';
  * same lines while the line count holds (a read is cut at a line limit, so a
  * whole-file copy of a long file shows only its head, and so would this read).
  * Otherwise the copy must show every line `range` asks for.
+ * @param {unknown} copy
+ * @param {string | null} text
+ * @param {LineRange} range
+ * @param {boolean} sameRange
  */
 function copyIsCurrent(copy, text, range, sameRange) {
   const m = typeof copy === 'string' && text ? SHOWN_RE.exec(copy) : null;
@@ -379,7 +469,8 @@ function copyIsCurrent(copy, text, range, sameRange) {
     .map((line, i) => `${start + i}: ${line}`)
     .join('\n');
   if (end === total && !finalNewline) shown += NO_FINAL_NEWLINE;
-  return copy.slice(m[0].length) === shown;
+  // `m` matched, so `copy` is a string.
+  return /** @type {string} */ (copy).slice(m[0].length) === shown;
 }
 
 /**
@@ -389,10 +480,12 @@ function copyIsCurrent(copy, text, range, sameRange) {
  * read's result text in `steps` is exactly what this read would show of the
  * file now: a change after that read, or a path that reached another file for
  * it, lets the read through. Returns `{ output, state }`.
+ * @param {{ cfg: BetaConfig, toolCall: ToolCall | null | undefined, snapshot: { liveReads?: ContextSnapshot['liveReads'] } | null | undefined, steps?: TranscriptStep[], state: HookState | null | undefined, nowMs?: number, checkDisk?: boolean }} input
  */
 export function evaluatePreToolUse({ cfg, toolCall, snapshot, steps = [], state, nowMs = Date.now(), checkDisk = true }) {
   const next = { ...emptyState(), ...state };
   // One retry allowance per file range, so blocking A then B never cancels A's.
+  /** @type {Record<string, number>} */
   const retries = {};
   for (const [k, at] of Object.entries(next.retries || {})) {
     if (nowMs - (Number(at) || 0) < RETRY_WINDOW_MS) retries[k] = at;
@@ -438,14 +531,21 @@ export function evaluatePreToolUse({ cfg, toolCall, snapshot, steps = [], state,
 // ---------------------------------------------------------------------------
 // Entry point
 
+/**
+ * @param {string} event
+ * @returns {readonly string[]}
+ */
 function eventFlags(event) {
-  return BETA_HOOK_FLAGS[event] || [];
+  return /** @type {Record<string, readonly string[]>} */ (BETA_HOOK_FLAGS)[event] || [];
 }
 
 /** What to print when the hook has nothing to say for this event. */
 const TUI_TABS = new Set(['overview', 'history', 'cache', 'settings']);
 
-/** Parse `/context-intelligence:tui`, the old `/context-monitor:tui`, or `/tui` (with optional `--split` / `--tab <name>`). */
+/**
+ * Parse `/context-intelligence:tui`, the old `/context-monitor:tui`, or `/tui` (with optional `--split` / `--tab <name>`).
+ * @param {unknown} lastUserInput
+ */
 export function parseTuiSlashCommand(lastUserInput) {
   const raw = String(lastUserInput || '').trim();
   const envelopeMatch =
@@ -474,17 +574,28 @@ export function parseTuiSlashCommand(lastUserInput) {
   return { matched: true, split, tab };
 }
 
+/**
+ * @param {string} [event]
+ */
 export function noOpinion(event) {
   return event === 'PreToolUse' ? PASS_THROUGH : {};
 }
 
-/** The hook's stdout object for one payload. */
+/**
+ * The hook's stdout object for one payload.
+ * @param {HookPayload} payload
+ * @param {{ event?: string, env?: NodeJS.ProcessEnv, home?: string, nowMs?: number, launchTuiImpl?: typeof launchTui }} [opts]
+ */
 export function runHook(payload, opts = {}) {
   const name = opts.event || payload?.hookEventName || '';
   const out = runHookInner(payload, { ...opts, event: name });
   return out && Object.keys(out).length ? out : noOpinion(name);
 }
 
+/**
+ * @param {HookPayload} payload
+ * @param {{ event?: string, env?: NodeJS.ProcessEnv, home?: string, nowMs?: number, launchTuiImpl?: typeof launchTui }} [options]
+ */
 function runHookInner(
   payload,
   { event: name, env = process.env, home = homedir(), nowMs = Date.now(), launchTuiImpl = launchTui } = {},

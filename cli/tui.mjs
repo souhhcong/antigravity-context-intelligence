@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// @ts-check
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
@@ -56,15 +57,22 @@ import {
   visibleLen,
 } from './shared.mjs';
 
+/** @typedef {import('./shared.mjs').CliConfig} CliConfig */
+/** @typedef {import('./shared.mjs').LooseSnapshot} LooseSnapshot */
+/** A session as the picker overlay lists it. @typedef {{ id: string, title: string, appName: string, appLabel: string, mtimeMs: number, size: number, isSubagent: boolean }} TuiSession */
+/** @typedef {ReturnType<typeof createInitialState>} TuiState */
+/** @typedef {{ appDataDirs?: string[], app?: string, env?: NodeJS.ProcessEnv, home?: string }} DirOptions */
+
 const TABS = ['overview', 'history', 'cache', 'settings'];
 const VALID_TABS = new Set(TABS);
 const SIBLING_BUDGET_MS = 25;
 const MODEL_COLORS = [69, 208, 135, 77, 38];
 
+/** @param {string[]} [argv] */
 export function parseArgs(argv = [], { env = process.env } = {}) {
   const opts = {
     conversation: '',
-    appDataDirs: [],
+    appDataDirs: /** @type {string[]} */ ([]),
     app: 'all',
     tab: 'overview',
     interval: 1000,
@@ -134,6 +142,10 @@ export function usageText() {
   ].join('\n');
 }
 
+/**
+ * @param {Partial<ReturnType<typeof parseArgs>>} [opts]
+ * @param {{ cliConfig?: CliConfig | null, betaConfig?: Record<string, boolean> | null }} [configs]
+ */
 export function createInitialState(opts = {}, { cliConfig = null, betaConfig = null } = {}) {
   return {
     tab: VALID_TABS.has(opts.tab) ? opts.tab : 'overview',
@@ -142,28 +154,32 @@ export function createInitialState(opts = {}, { cliConfig = null, betaConfig = n
     resolvedConvId: '',
     sessionTitle: '',
     etag: '',
-    rawSnapshot: null,
-    snapshot: null,
-    sessions: [],
+    rawSnapshot: /** @type {LooseSnapshot | null} */ (null),
+    snapshot: /** @type {LooseSnapshot | null} */ (null),
+    sessions: /** @type {TuiSession[]} */ ([]),
     wasteExpanded: false,
     subagentsExpanded: false,
     overviewScroll: 0,
     historyScroll: 0,
     cacheScroll: 0,
-    selectedTurnIdx: null,
-    historyModelFilter: null,
+    selectedTurnIdx: /** @type {number | null} */ (null),
+    historyModelFilter: /** @type {string | null} */ (null),
     selectedBinIdx: 0,
     cacheModelIdx: 0,
     settingsCursor: 0,
-    overlay: null,
+    overlay: /** @type {'help' | 'sessions' | null} */ (null),
     sessionCursor: 0,
     cliConfig: cliConfig || { limit: 'auto', compactAt: 'auto', ttl: 'auto' },
-    betaConfig: betaConfig || {},
+    betaConfig: betaConfig || /** @type {Record<string, boolean>} */ ({}),
     color: opts.color !== false,
     statusFlash: '',
   };
 }
 
+/**
+ * @param {TuiState} state
+ * @param {DirOptions} [options]
+ */
 export function refreshSessionList(state, { appDataDirs = [], app = 'all', env = process.env, home = homedir() } = {}) {
   const dirs = resolveAppDataDirs({ appDataDirs, app, env, home });
   state.sessions = listRecentConversations({ appDataDirs: dirs, limit: 20, excludeSubagents: false, budgetMs: 80 }).map(
@@ -180,6 +196,10 @@ export function refreshSessionList(state, { appDataDirs = [], app = 'all', env =
   return state.sessions;
 }
 
+/**
+ * @param {TuiState} state
+ * @param {DirOptions & { cwd?: string, nowMs?: number, force?: boolean }} [options]
+ */
 export function pollSnapshot(
   state,
   { appDataDirs = [], app = 'all', cwd = process.cwd(), env = process.env, home = homedir(), nowMs = Date.now(), force = false } = {},
@@ -304,6 +324,9 @@ export function pollSnapshot(
   return true;
 }
 
+/**
+ * @param {Buffer | string | null | undefined} buf
+ */
 export function decodeKey(buf) {
   const s = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf || '');
   if (!s) return '';
@@ -323,14 +346,23 @@ export function decodeKey(buf) {
   return s[0];
 }
 
+/**
+ * @param {string[]} list
+ * @param {unknown} current
+ * @param {number} [delta]
+ */
 function cyclePreset(list, current, delta = 1) {
   const idx = list.indexOf(String(current));
   const nextIdx = ((idx < 0 ? 0 : idx) + delta + list.length) % list.length;
   return list[nextIdx];
 }
 
+/**
+ * @param {TuiState} state
+ * @returns {LooseSnapshot[]}
+ */
 function visibleHistoryTurns(state) {
-  const all = (state.snapshot?.turns || []).filter((t) => !t.isCheckpoint || (t.compacted && t.compaction));
+  const all = /** @type {LooseSnapshot[]} */ (state.snapshot?.turns || []).filter((t) => !t.isCheckpoint || (t.compacted && t.compaction));
   if (!state.historyModelFilter) return all;
   return all.filter((t) => {
     const model = t.modelName || t.model;
@@ -339,6 +371,10 @@ function visibleHistoryTurns(state) {
   });
 }
 
+/**
+ * @param {TuiState} state
+ * @returns {string[]}
+ */
 function historyModels(state) {
   const set = new Set();
   for (const t of state.snapshot?.turns || []) {
@@ -347,6 +383,10 @@ function historyModels(state) {
   return [...set];
 }
 
+/**
+ * @param {TuiState} state
+ * @returns {LooseSnapshot[]}
+ */
 function cacheModelList(state) {
   const models = state.snapshot?.cache?.models || [];
   if (models.length > 0) return models;
@@ -356,6 +396,15 @@ function cacheModelList(state) {
   return [];
 }
 
+/**
+ * @param {TuiState} state
+ * @param {string} key
+ * @param {{
+ *   onSaveCliConfig?: (patch: { [key: string]: unknown }) => object | void,
+ *   onSaveBetaConfig?: (patch: { [key: string]: unknown }) => object | void,
+ *   onRefreshSessions?: () => void,
+ * }} [handlers] Each save returns the stored config, or nothing to keep the patch as is.
+ */
 export function handleKey(
   state,
   key,
@@ -642,6 +691,12 @@ export function handleKey(
 
 // ---- Rendering helpers -----------------------------------------------------
 
+/**
+ * @param {string} title
+ * @param {string} meta
+ * @param {number} width
+ * @param {boolean} color
+ */
 function sectionTitle(title, meta, width, color) {
   const left = paint(title, `${ANSI.bold}`, color);
   if (!meta) return padVisible(left, width);
@@ -650,6 +705,13 @@ function sectionTitle(title, meta, width, color) {
   return truncateVisible(`${left}${' '.repeat(gap)}${right}`, width);
 }
 
+/**
+ * @param {string} label
+ * @param {unknown} value
+ * @param {number} width
+ * @param {boolean} color
+ * @param {string} [valColor]
+ */
 function kvRow(label, value, width, color, valColor = '') {
   const left = paint(label, ANSI.dim, color);
   const right = valColor ? paint(value, valColor, color) : String(value);
@@ -657,6 +719,12 @@ function kvRow(label, value, width, color, valColor = '') {
   return truncateVisible(`${left}${' '.repeat(gap)}${right}`, width);
 }
 
+/**
+ * @param {TuiState} state
+ * @param {number} width
+ * @param {number} nowMs
+ * @returns {string[]}
+ */
 function renderOverviewLeft(state, width, nowMs) {
   const c = state.color;
   const snap = state.snapshot;
@@ -732,6 +800,12 @@ function renderOverviewLeft(state, width, nowMs) {
   return lines;
 }
 
+/**
+ * @param {TuiState} state
+ * @param {number} width
+ * @param {number} nowMs
+ * @returns {string[]}
+ */
 function renderOverviewRight(state, width, nowMs) {
   const c = state.color;
   const snap = state.snapshot;
@@ -775,7 +849,7 @@ function renderOverviewRight(state, width, nowMs) {
     }
   }
   if (q) {
-    const unexpired = (win) => {
+    const unexpired = (/** @type {{ remainingFraction?: unknown, resetTimeMs?: number } | null | undefined} */ win) => {
       if (!win || typeof win.remainingFraction !== 'number' || !Number.isFinite(win.remainingFraction)) return null;
       if (Number.isFinite(win.resetTimeMs) && win.resetTimeMs <= nowMs) return null;
       return win.remainingFraction;
@@ -808,6 +882,14 @@ function renderOverviewRight(state, width, nowMs) {
   return lines;
 }
 
+/**
+ * @param {string[]} rows
+ * @param {'overviewScroll' | 'historyScroll' | 'cacheScroll'} scrollKey
+ * @param {TuiState} state
+ * @param {number} width
+ * @param {number} height
+ * @returns {string[]}
+ */
 function sliceScrollableRows(rows, scrollKey, state, width, height) {
   if (rows.length <= height) {
     state[scrollKey] = 0;
@@ -827,6 +909,13 @@ function sliceScrollableRows(rows, scrollKey, state, width, height) {
   return slice;
 }
 
+/**
+ * @param {TuiState} state
+ * @param {number} width
+ * @param {number} height
+ * @param {number} nowMs
+ * @returns {string[]}
+ */
 function renderOverviewTab(state, width, height, nowMs) {
   let allRows;
   if (width >= 96) {
@@ -850,6 +939,12 @@ function renderOverviewTab(state, width, height, nowMs) {
   return sliceScrollableRows(allRows, 'overviewScroll', state, width, height);
 }
 
+/**
+ * @param {TuiState} state
+ * @param {number} width
+ * @param {number} height
+ * @returns {string[]}
+ */
 function renderHistoryTab(state, width, height) {
   const c = state.color;
   const snap = state.snapshot;
@@ -972,6 +1067,12 @@ function renderHistoryTab(state, width, height) {
   return sliceScrollableRows(lines, 'historyScroll', state, width, height);
 }
 
+/**
+ * @param {TuiState} state
+ * @param {number} width
+ * @param {number} height
+ * @returns {string[]}
+ */
 function renderCacheTab(state, width, height) {
   const c = state.color;
   const models = cacheModelList(state);
@@ -1052,6 +1153,12 @@ function renderCacheTab(state, width, height) {
   return sliceScrollableRows(lines, 'cacheScroll', state, width, height);
 }
 
+/**
+ * @param {TuiState} state
+ * @param {number} width
+ * @param {number} height
+ * @returns {string[]}
+ */
 function renderSettingsTab(state, width, height) {
   const c = state.color;
   const showDesc = width >= 52 && height >= 19;
@@ -1102,6 +1209,14 @@ function renderSettingsTab(state, width, height) {
   return rows.slice(start, start + height).map((r) => r.line);
 }
 
+/**
+ * @param {string} title
+ * @param {string[]} bodyLines
+ * @param {number} cols
+ * @param {number} bodyHeight
+ * @param {boolean} color
+ * @param {number} [activeIdx]
+ */
 function renderOverlayBox(title, bodyLines, cols, bodyHeight, color, activeIdx = 0) {
   const boxW = Math.min(cols - 2, Math.max(36, Math.min(68, cols - 4)));
   const innerW = boxW - 2;
@@ -1121,6 +1236,13 @@ function renderOverlayBox(title, bodyLines, cols, bodyHeight, color, activeIdx =
   return out;
 }
 
+/**
+ * @param {TuiState} state
+ * @param {number} [cols]
+ * @param {number} [rows]
+ * @param {{ nowMs?: number }} [options]
+ * @returns {string[]}
+ */
 export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } = {}) {
   const rawW = Math.max(1, Math.floor(Number(cols) || 80));
   const rawH = Math.max(1, Math.floor(Number(rows) || 28));
@@ -1282,6 +1404,7 @@ if (isDirectEntrypoint(import.meta.url)) {
   }
 
   let closed = false;
+  /** @type {NodeJS.Timeout | null} */
   let timer = null;
 
   const draw = () => {

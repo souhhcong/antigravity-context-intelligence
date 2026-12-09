@@ -1,3 +1,4 @@
+// @ts-check
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -52,6 +53,7 @@ export const CATEGORIES = [
 
 export const CATEGORY_BY_KEY = Object.fromEntries(CATEGORIES.map((c) => [c.key, c]));
 
+/** @type {Record<string, { label: string, hook: string, desc: string }>} */
 const BETA_META = {
   compactionNudge: {
     label: 'Compaction nudge',
@@ -90,6 +92,7 @@ export const BETA_ITEMS = BETA_FLAGS.map((flag) => ({
   ...(BETA_META[flag] || { label: flag, hook: '-', desc: '' }),
 }));
 
+/** @type {Record<string, string>} */
 const APP_ALIASES = {
   cli: 'antigravity-cli',
   app: 'antigravity',
@@ -101,6 +104,9 @@ const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 // eslint-disable-next-line no-control-regex -- strips control characters on purpose
 const CTRL_RE = /[\x00-\x1f\x7f-\x9f]/g;
 
+/**
+ * @param {unknown} str
+ */
 export function sanitizeTerminalText(str) {
   return String(str ?? '')
     .replace(ANSI_RE, '')
@@ -109,6 +115,9 @@ export function sanitizeTerminalText(str) {
     .trim();
 }
 
+/**
+ * @param {number} cp
+ */
 function isWideCodePoint(cp) {
   if (cp < 0x1100) return false;
   return (
@@ -128,6 +137,9 @@ function isWideCodePoint(cp) {
   );
 }
 
+/**
+ * @param {number} cp
+ */
 function isZeroWidthCodePoint(cp) {
   return (
     cp === 0x200d ||
@@ -140,6 +152,9 @@ function isZeroWidthCodePoint(cp) {
   );
 }
 
+/**
+ * @param {string} seg
+ */
 function segmentDisplayWidth(seg) {
   let w = 0;
   for (const ch of seg) {
@@ -152,6 +167,10 @@ function segmentDisplayWidth(seg) {
 
 const GRAPHEME_SEGMENTER = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
 
+/**
+ * @param {string} text
+ * @returns {string[]}
+ */
 function splitGraphemes(text) {
   if (!GRAPHEME_SEGMENTER) return [...text];
   return [...GRAPHEME_SEGMENTER.segment(text)].map((s) => s.segment);
@@ -169,19 +188,30 @@ export const ANSI = {
   magenta: '\x1b[35m',
   cyan: '\x1b[36m',
   gray: '\x1b[90m',
-  fg256: (n) => `\x1b[38;5;${n}m`,
+  fg256: (/** @type {number} */ n) => `\x1b[38;5;${n}m`,
 };
 
+/**
+ * @param {unknown} text
+ * @param {string | null | undefined} code
+ * @param {boolean} [useColor]
+ */
 export function paint(text, code, useColor = true) {
   const s = String(text ?? '');
   if (!useColor || !code || !s) return s;
   return `${code}${s}${ANSI.reset}`;
 }
 
+/**
+ * @param {unknown} str
+ */
 export function stripAnsi(str) {
   return String(str ?? '').replace(ANSI_RE, '');
 }
 
+/**
+ * @param {unknown} str
+ */
 export function visibleLen(str) {
   const plain = stripAnsi(str);
   let width = 0;
@@ -191,6 +221,10 @@ export function visibleLen(str) {
   return width;
 }
 
+/**
+ * @param {unknown} str
+ * @param {number} maxWidth
+ */
 export function truncateVisible(str, maxWidth) {
   const limit = Math.max(0, Math.floor(Number(maxWidth) || 0));
   if (limit === 0) return '';
@@ -235,6 +269,11 @@ export function truncateVisible(str, maxWidth) {
   return out;
 }
 
+/**
+ * @param {unknown} str
+ * @param {number} width
+ * @param {'left' | 'right' | 'center'} [align]
+ */
 export function padVisible(str, width, align = 'left') {
   const target = Math.max(0, Math.floor(Number(width) || 0));
   const clipped = truncateVisible(str, target);
@@ -249,6 +288,9 @@ export function padVisible(str, width, align = 'left') {
   return clipped + spaces;
 }
 
+/**
+ * @param {unknown} n
+ */
 export function fmtTok(n) {
   const v = Math.max(0, Math.round(Number(n) || 0));
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(v >= 10_000_000 ? 1 : 2).replace(/\.?0+$/, '')}M`;
@@ -256,6 +298,9 @@ export function fmtTok(n) {
   return String(v);
 }
 
+/**
+ * @param {unknown} n
+ */
 export function fmtLimit(n) {
   const v = Number(n) || 200_000;
   if (v >= 1_000_000) {
@@ -265,6 +310,9 @@ export function fmtLimit(n) {
   return `${Math.round(v / 1_000)}K`;
 }
 
+/**
+ * @param {unknown} frac
+ */
 export function fmtPct(frac) {
   const n = Number(frac);
   if (!Number.isFinite(n)) return '0%';
@@ -272,6 +320,11 @@ export function fmtPct(frac) {
   return `${pct >= 10 || pct === 0 ? pct.toFixed(0) : pct.toFixed(1)}%`;
 }
 
+/**
+ * @param {unknown} n
+ * @param {boolean} [estimated]
+ * @param {string} [approx]
+ */
 export function fmtUsd(n, estimated = false, approx = '~') {
   const val = Number(n);
   if (!Number.isFinite(val)) return '$0.00';
@@ -280,6 +333,9 @@ export function fmtUsd(n, estimated = false, approx = '~') {
   return `${prefix}${val.toFixed(2)}`;
 }
 
+/**
+ * @param {unknown} ms
+ */
 export function fmtDuration(ms) {
   const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
   if (sec < 60) return `${sec}s`;
@@ -291,6 +347,9 @@ export function fmtDuration(ms) {
   return remMin > 0 ? `${hrs}h${remMin}m` : `${hrs}h`;
 }
 
+/**
+ * @param {unknown} ms
+ */
 export function fmtClock(ms) {
   const totalSec = Math.max(0, Math.ceil((Number(ms) || 0) / 1000));
   if (totalSec >= 3600) {
@@ -301,6 +360,10 @@ export function fmtClock(ms) {
   return `${Math.floor(totalSec / 60)}:${String(totalSec % 60).padStart(2, '0')}`;
 }
 
+/**
+ * @param {unknown} mtimeMs
+ * @param {number} [nowMs]
+ */
 export function fmtRelTime(mtimeMs, nowMs = Date.now()) {
   const sec = Math.max(0, Math.floor((nowMs - Number(mtimeMs || 0)) / 1000));
   if (sec < 60) return `${sec}s ago`;
@@ -311,6 +374,9 @@ export function fmtRelTime(mtimeMs, nowMs = Date.now()) {
   return `${Math.floor(hr / 24)}d ago`;
 }
 
+/**
+ * @param {unknown} bytes
+ */
 export function fmtBytes(bytes) {
   const n = Number(bytes) || 0;
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
@@ -318,6 +384,9 @@ export function fmtBytes(bytes) {
   return `${n} B`;
 }
 
+/**
+ * @param {unknown} appName
+ */
 export function friendlyAppLabel(appName) {
   const key = String(appName || '').toLowerCase();
   if (key === 'antigravity-cli') return 'CLI';
@@ -326,6 +395,10 @@ export function friendlyAppLabel(appName) {
   return String(appName || '');
 }
 
+/**
+ * @param {string | null | undefined} dirPath
+ * @param {string} [app]
+ */
 export function matchesAppFilter(dirPath, app = 'all') {
   const filter = String(app || 'all').trim().toLowerCase();
   if (!filter || filter === 'all') return true;
@@ -334,7 +407,12 @@ export function matchesAppFilter(dirPath, app = 'all') {
   return basename(resolve(dirPath)).toLowerCase() === targetName;
 }
 
+/**
+ * @param {{ appDataDirs?: string[], app?: string, env?: NodeJS.ProcessEnv, home?: string }} [options]
+ * @returns {string[]}
+ */
 export function resolveAppDataDirs({ appDataDirs = [], app = 'all', env = process.env, home = homedir() } = {}) {
+  /** @type {string[]} */
   const dirs = [];
   if (appDataDirs.length > 0) {
     for (const d of appDataDirs) {
@@ -352,12 +430,21 @@ export function resolveAppDataDirs({ appDataDirs = [], app = 'all', env = proces
   return dirs.filter((d) => basename(d).toLowerCase() === targetName);
 }
 
+/**
+ * @param {LooseSnapshot | null | undefined} snap
+ * @param {string} [limitSetting]
+ */
 export function resolveLimit(snap, limitSetting = 'auto') {
   const n = Number(limitSetting);
   if (limitSetting && limitSetting !== 'auto' && Number.isFinite(n) && n > 0) return n;
   return effectiveContextLimit(snap);
 }
 
+/**
+ * @param {string} [compactSetting]
+ * @param {number} [limit]
+ * @param {LooseSnapshot | null} [snap]
+ */
 export function resolveCompactTarget(compactSetting = 'auto', limit = 0, snap = null) {
   const s = String(compactSetting || 'auto');
   if (s === 'off') return null;
@@ -370,6 +457,10 @@ export function resolveCompactTarget(compactSetting = 'auto', limit = 0, snap = 
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+/**
+ * @param {LooseSnapshot | null | undefined} snap
+ * @param {number} [nowMs]
+ */
 export function evaluateCacheWarmth(snap, nowMs = Date.now()) {
   const cache = snap?.cache || {};
   const ttl = cache.ttl || null;
@@ -417,6 +508,12 @@ export function evaluateCacheWarmth(snap, nowMs = Date.now()) {
   return { state: 'cold', short: 'cold', label: `Cold (${fmtDuration(pastMs)} past TTL)`, ttlMs, regime };
 }
 
+/**
+ * @param {LooseSnapshot | null | undefined} snap
+ * @param {number} limit
+ * @param {string} [compactSetting]
+ * @param {number} [nowMs]
+ */
 export function evaluateCompaction(snap, limit, compactSetting = 'auto', nowMs = Date.now()) {
   if (!snap || !snap.hasData) {
     return {
@@ -487,6 +584,9 @@ export function evaluateCompaction(snap, limit, compactSetting = 'auto', nowMs =
   return { status, label, target, countdownKind, plan, turnsLeft, reasons, urgent };
 }
 
+/**
+ * @param {LooseSnapshot | null | undefined} ttl A TTL profile (the parser's estimateTtlProfile).
+ */
 export function describeTtl(ttl) {
   const n = Number(ttl?.sampleCount) || 0;
   const gaps = `${n} gap${n === 1 ? '' : 's'}`;
@@ -496,9 +596,13 @@ export function describeTtl(ttl) {
   return `~${fmtDuration(ttl.ttlMs)} learned (${gaps})`;
 }
 
+/**
+ * @param {LooseSnapshot | null | undefined} turn
+ */
 export function describeCacheEvent(turn) {
   if (!turn?.cacheEvent) return '';
   if (turn.cacheBreak?.label) return sanitizeTerminalText(turn.cacheBreak.label);
+  /** @type {Record<string, string>} */
   const map = {
     ttl_expired: 'TTL expired',
     likely_ttl_expired: 'likely TTL expired',
@@ -511,6 +615,10 @@ export function describeCacheEvent(turn) {
   return map[turn.cacheEvent] || sanitizeTerminalText(turn.cacheEvent);
 }
 
+/**
+ * @param {string} kind
+ * @param {unknown} value
+ */
 export function formatPresetLabel(kind, value) {
   const v = String(value || 'auto');
   if (v === 'auto') return 'Auto';
@@ -524,6 +632,13 @@ export function formatPresetLabel(kind, value) {
   return Number.isFinite(n) && n > 0 ? fmtLimit(n) : 'Auto';
 }
 
+/**
+ * @param {Record<string, unknown>} [breakdown]
+ * @param {number} [usedTokens]
+ * @param {number} [limit]
+ * @param {number} [width]
+ * @param {{ color?: boolean, compactTarget?: number | null }} [options]
+ */
 export function renderSegmentedBar(breakdown = {}, usedTokens = 0, limit = 1, width = 20, { color = true, compactTarget = null } = {}) {
   const w = Math.max(1, Math.floor(width));
   const denom = Math.max(1, Number(limit) || 1);
@@ -578,8 +693,20 @@ export function cliConfigPath({ env = process.env, home = homedir() } = {}) {
   return env.AGY_CTX_CLI_CONFIG || join(home, '.gemini', 'context-monitor-cli.json');
 }
 
+/** @typedef {ReturnType<typeof normalizeCliConfig>} CliConfig */
+/**
+ * A context snapshot as the CLI receives it: readContextSnapshot's or
+ * readDirectTranscriptSnapshot's result, plus fields the CLI adds (quota,
+ * manual TTL). The CLI reads it field by field with fallbacks, so it stays
+ * loosely typed here; the parser's ContextSnapshot is the precise shape.
+ * @typedef {{ [key: string]: any }} LooseSnapshot
+ */
+
+/**
+ * @param {unknown} raw
+ */
 export function normalizeCliConfig(raw) {
-  const obj = raw && typeof raw === 'object' ? raw : {};
+  const obj = /** @type {{ limit?: unknown, compactAt?: unknown, ttl?: unknown }} */ (raw && typeof raw === 'object' ? raw : {});
   const limit = LIMIT_SET.has(String(obj.limit)) ? String(obj.limit) : 'auto';
   const compactAt = COMPACT_SET.has(String(obj.compactAt)) ? String(obj.compactAt) : 'auto';
   const ttl = TTL_SET.has(String(obj.ttl)) ? String(obj.ttl) : 'auto';
@@ -595,6 +722,11 @@ export function loadCliConfig({ env = process.env, home = homedir() } = {}) {
   }
 }
 
+/**
+ * @param {string} filePath
+ * @param {unknown} data
+ * @param {{ pretty?: boolean }} [options]
+ */
 export function atomicWriteJson(filePath, data, { pretty = true } = {}) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
@@ -604,6 +736,10 @@ export function atomicWriteJson(filePath, data, { pretty = true } = {}) {
   renameSync(tmp, filePath);
 }
 
+/**
+ * @param {string} metaUrl
+ * @param {string | undefined} [argv1]
+ */
 export function isDirectEntrypoint(metaUrl, argv1 = process.argv[1]) {
   if (!argv1) return false;
   try {
@@ -613,6 +749,12 @@ export function isDirectEntrypoint(metaUrl, argv1 = process.argv[1]) {
   }
 }
 
+/**
+ * Calls `handler` once per argument; `takeValue` consumes the flag's value
+ * (`--flag=value` or the next argument) and throws when there is none.
+ * @param {string[]} argv
+ * @param {(flag: string, takeValue: () => string, arg: string) => void} handler
+ */
 export function forEachCliFlag(argv = [], handler) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -640,6 +782,11 @@ export function saveCliConfig(patch = {}, { env = process.env, home = homedir() 
 
 const MAX_BEACON_CWDS = 16;
 
+/**
+ * Which conversation a terminal pane or working directory last showed.
+ * @typedef {{ conversationId: string, transcriptPath: string, cwd: string, terminalKey: string, updatedAtMs: number }} BeaconEntry
+ */
+
 export function detectTerminalKey(env = process.env) {
   const keys = [
     ['TMUX_PANE', 'tmux'],
@@ -661,20 +808,34 @@ export function beaconPath({ env = process.env, home = homedir() } = {}) {
   return env.AGY_CTX_CLI_BEACON || join(home, '.gemini', 'context-monitor-cli-beacon.json');
 }
 
+/**
+ * @param {unknown} cwd
+ */
 function normalizeCwdKey(cwd) {
   const s = String(cwd || '').trim();
   if (!s) return '';
   return resolve(s).replace(/[/\\]+$/, '');
 }
 
+/**
+ * @param {string} file
+ */
 function beaconEntriesDir(file) {
   return `${file}.d`;
 }
 
+/**
+ * @param {string} key
+ */
 function hashBeaconKey(key) {
   return createHash('sha256').update(String(key)).digest('hex').slice(0, 24);
 }
 
+/**
+ * A JSON object from disk, else null. Its fields are read with fallbacks.
+ * @param {string} filePath
+ * @returns {{ [key: string]: any } | null}
+ */
 function readJsonFile(filePath) {
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
@@ -684,6 +845,11 @@ function readJsonFile(filePath) {
   }
 }
 
+/**
+ * @param {string} dir
+ * @param {string} prefix
+ * @param {number} [maxEntries]
+ */
 function pruneBeaconEntries(dir, prefix, maxEntries = MAX_BEACON_CWDS) {
   try {
     const names = readdirSync(dir).filter((n) => n.startsWith(prefix) && n.endsWith('.json'));
@@ -708,6 +874,10 @@ function pruneBeaconEntries(dir, prefix, maxEntries = MAX_BEACON_CWDS) {
   }
 }
 
+/**
+ * @param {{ conversationId?: string, transcriptPath?: string, cwd?: string, terminalKey?: string, nowMs?: number }} [session]
+ * @param {{ env?: NodeJS.ProcessEnv, home?: string }} [options]
+ */
 export function writeSessionBeacon(
   { conversationId = '', transcriptPath = '', cwd = '', terminalKey, nowMs = Date.now() } = {},
   { env = process.env, home = homedir() } = {},
@@ -761,10 +931,17 @@ export function writeSessionBeacon(
       if (cwdWriteOk) delete byCwd[normCwd];
       else byCwd[normCwd] = entry;
     }
+    /**
+     * @param {Record<string, BeaconEntry>} map
+     * @param {string} prefix
+     * @param {'terminalKey' | 'cwd'} keyField
+     * @returns {Record<string, BeaconEntry>}
+     */
     const pruneFallbackMap = (map, prefix, keyField) => {
       const entries = Object.entries(map);
       if (entries.length === 0) return {};
       const fileByKey = new Map();
+      /** @type {Array<{ source: 'file' | 'fallback', key: string, ts: number, entry?: BeaconEntry }>} */
       const combined = [];
       try {
         for (const name of readdirSync(entriesDir)) {
@@ -786,12 +963,14 @@ export function writeSessionBeacon(
         combined.push({ source: 'fallback', key: k, ts, entry: v });
       }
       combined.sort((a, b) => b.ts - a.ts);
+      /** @type {Record<string, BeaconEntry>} */
       const kept = {};
       for (const item of combined.slice(0, MAX_BEACON_CWDS)) {
         if (item.source === 'fallback') kept[item.key] = item.entry;
       }
       return kept;
     };
+    /** @type {{ latest: BeaconEntry, byTerminal?: Record<string, BeaconEntry>, byCwd?: Record<string, BeaconEntry> }} */
     const next = { latest: entry };
     const keptTerm = pruneFallbackMap(byTerminal, 't-', 'terminalKey');
     const keptCwd = pruneFallbackMap(byCwd, 'c-', 'cwd');
@@ -804,12 +983,22 @@ export function writeSessionBeacon(
   return entry;
 }
 
+/**
+ * @template {{ updatedAtMs?: unknown }} T
+ * @param {T | null | undefined} a
+ * @param {T | null | undefined} b
+ * @returns {T | null}
+ */
 function pickFresher(a, b) {
   if (!a) return b || null;
   if (!b) return a;
   return (Number(b.updatedAtMs) || 0) > (Number(a.updatedAtMs) || 0) ? b : a;
 }
 
+/**
+ * @param {{ cwd?: string, terminalKey?: string, nowMs?: number, maxCwdAgeMs?: number, maxGlobalAgeMs?: number }} [query]
+ * @param {{ env?: NodeJS.ProcessEnv, home?: string }} [options]
+ */
 export function readSessionBeacon(
   { cwd = process.cwd(), terminalKey, nowMs = Date.now(), maxCwdAgeMs = 30 * 60_000, maxGlobalAgeMs = 10 * 60_000 } = {},
   { env = process.env, home = homedir() } = {},

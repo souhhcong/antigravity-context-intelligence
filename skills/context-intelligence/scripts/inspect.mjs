@@ -1,3 +1,4 @@
+// @ts-check
 import { readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -28,9 +29,21 @@ import {
 
 export { fmtDuration, fmtPct, fmtTok };
 
+/** @typedef {import('../../../sidecars/context_monitor/parser.mjs').ServedSnapshot} ServedSnapshot */
+/**
+ * A snapshot from readContextSnapshot or readDirectTranscriptSnapshot; any
+ * field may be missing (a session with no data). Asked without an etag, they
+ * never reply `unchanged`.
+ * @typedef {Partial<Omit<ServedSnapshot, 'unchanged'>> & { unchanged?: boolean }} Snapshot
+ */
+/** @typedef {NonNullable<ServedSnapshot['cache']>['busts']} CacheBusts */
+/** @typedef {NonNullable<ServedSnapshot['deadWeight']>} DeadWeight */
+/** @typedef {ReturnType<typeof buildContextReport>} ContextReport */
+
 const DEFAULT_TTL_MS = 300_000;
 const SECTIONS = new Set(['summary', 'hogs', 'waste', 'cache', 'compaction', 'subagents', 'cost', 'all']);
 
+/** @type {Record<string, string>} */
 const CATEGORY_LABELS = {
   files: 'Files',
   skills: 'Skills',
@@ -44,10 +57,17 @@ const CATEGORY_LABELS = {
   userMessages: 'User messages',
 };
 
+/**
+ * @param {number | null | undefined} n
+ * @param {boolean} [estimated]
+ */
 export function fmtUsd(n, estimated = false) {
   return sharedFmtUsd(n, estimated, '≈');
 }
 
+/**
+ * @param {unknown} raw
+ */
 function parseTokenCount(raw) {
   const s = String(raw || '').trim().toLowerCase().replace(/_/g, '');
   const m = /^(\d+(?:\.\d+)?)(k|m)?$/.exec(s);
@@ -56,13 +76,16 @@ function parseTokenCount(raw) {
   return Math.round(Number(m[1]) * mult);
 }
 
+/**
+ * @param {string[]} [argv]
+ */
 export function parseArgs(argv = []) {
   const opts = {
     conversation: '',
-    appDataDirs: [],
+    appDataDirs: /** @type {string[]} */ ([]),
     transcript: '',
     section: 'summary',
-    limit: null,
+    limit: /** @type {number | null} */ (null),
     json: false,
     turns: 0,
     noSiblings: false,
@@ -131,6 +154,9 @@ function defaultCandidateAppDataDirs(home = homedir()) {
   ];
 }
 
+/**
+ * @param {string} appDataDir
+ */
 function canListBrainDir(appDataDir) {
   if (!appDataDir) return false;
   try {
@@ -141,9 +167,14 @@ function canListBrainDir(appDataDir) {
   }
 }
 
+/**
+ * @param {Partial<ReturnType<typeof parseArgs>>} [opts]
+ * @param {{ env?: NodeJS.ProcessEnv, home?: string, nowMs?: number }} [options]
+ */
 export function resolveSnapshot(opts = {}, { env = process.env, home = homedir(), nowMs = Date.now() } = {}) {
+  /** @type {string[]} */
   const candidateDirs = [];
-  const pushDir = (d) => {
+  const pushDir = (/** @type {string} */ d) => {
     if (d && !candidateDirs.includes(d)) candidateDirs.push(d);
   };
 
@@ -182,7 +213,7 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
     };
   }
 
-  const read = (conversationId, transcriptPath = '') =>
+  const read = (/** @type {string} */ conversationId, transcriptPath = '') =>
     readSession(conversationId, candidateDirs, { transcriptPath, noSiblings: opts.noSiblings, nowMs });
 
   const conversationId = opts.conversation || '';
@@ -238,6 +269,9 @@ export function resolveSnapshot(opts = {}, { env = process.env, home = homedir()
  * of `candidateDirs`. The snapshot may have no model turns yet (`hasData`).
  * `transcriptPath` reads that copy of the conversation; without it the first
  * of `candidateDirs` that holds the conversation is used.
+ * @param {string} conversationId
+ * @param {string[]} candidateDirs
+ * @param {{ transcriptPath?: string, noSiblings?: boolean, nowMs?: number }} [options]
  */
 function readSession(conversationId, candidateDirs, { transcriptPath = '', noSiblings = false, nowMs = Date.now() } = {}) {
   const found = transcriptPath ? { path: transcriptPath } : findTranscriptFile(conversationId, candidateDirs);
@@ -260,6 +294,11 @@ function readSession(conversationId, candidateDirs, { transcriptPath = '', noSib
   return { snapshot, appDataDir: resolvedAppDataDir, transcriptPath: found.path };
 }
 
+/**
+ * @param {Snapshot['cache'] | null | undefined} cache
+ * @param {number} [turnCount]
+ * @param {number} [nowMs]
+ */
 export function evaluateCacheState(cache, turnCount = 0, nowMs = Date.now()) {
   const ttlProfile = cache?.ttl || null;
   const regime = ttlProfile?.regime === 'variable' ? 'variable' : 'fixed';
@@ -271,7 +310,7 @@ export function evaluateCacheState(cache, turnCount = 0, nowMs = Date.now()) {
   // A first turn that read nothing from cache has just written it: "Warming"
   // while the TTL says it is still warm, then the usual expiring/cold states.
   const firstWrite = (turnCount || 0) <= 1 && (cache?.cachedPrefix || 0) === 0;
-  const warming = (warmProbability) => ({ state: 'warming', label: 'Warming', warmProbability, ttlMs, regime });
+  const warming = (/** @type {number} */ warmProbability) => ({ state: 'warming', label: 'Warming', warmProbability, ttlMs, regime });
   const ts = Number(cache?.lastTurnMs || 0);
   if (!ts) {
     return firstWrite ? warming(1) : { state: 'unknown', label: 'Unknown', warmProbability: null, ttlMs, regime };
@@ -308,6 +347,11 @@ export function evaluateCacheState(cache, turnCount = 0, nowMs = Date.now()) {
   return { state: 'cold', label: `Cold (${agoMin}m past TTL)`, warmProbability: 0, ttlMs, regime };
 }
 
+/**
+ * @param {Snapshot | null | undefined} snapshot
+ * @param {number} limit
+ * @param {number} [nowMs]
+ */
 export function evaluateCompactionStatus(snapshot, limit, nowMs = Date.now()) {
   const plan = clampCompactionPlan(snapshot?.compactionPlan, limit);
   if (!plan) {
@@ -338,6 +382,10 @@ export function evaluateCompactionStatus(snapshot, limit, nowMs = Date.now()) {
   return { status, reasons, plan };
 }
 
+/**
+ * @param {Snapshot | null | undefined} snapshot
+ * @param {{ conversationId?: string, nowMs?: number, limitOverride?: number | null, section?: string, recentTurns?: number }} [options]
+ */
 export function buildContextReport(
   snapshot,
   { conversationId = '', nowMs = Date.now(), limitOverride = null, section = 'summary', recentTurns = 0 } = {},
@@ -366,7 +414,7 @@ export function buildContextReport(
     }))
     .sort((a, b) => b.tokens - a.tokens);
 
-  const busts = snapshot?.cache?.busts || {};
+  const busts = snapshot?.cache?.busts || /** @type {Partial<CacheBusts>} */ ({});
   const bustsTotal =
     (busts.ttlExpired || 0) +
     (busts.likelyTtlExpired || 0) +
@@ -378,7 +426,7 @@ export function buildContextReport(
     .slice(0, 4)
     .map(([cause, count]) => ({ cause, count }));
 
-  const dw = snapshot?.deadWeight || {};
+  const dw = snapshot?.deadWeight || /** @type {Partial<DeadWeight>} */ ({});
   const deadTotal = Number(dw.totalTokens) || 0;
 
   const hogLimit = section === 'hogs' || section === 'all' ? 8 : 5;
@@ -503,26 +551,32 @@ export function buildContextReport(
       quota,
     },
     subagents,
+    // Only when asked for (--turns): the latest turns, oldest first.
+    ...(recentTurns > 0
+      ? {
+          turns: (snapshot?.turns || [])
+            .filter((t) => !t.isCheckpoint)
+            .slice(-recentTurns)
+            .map((t) => ({
+              turn: t.turn,
+              model: t.modelName || t.model,
+              contextTokens: t.contextTokens,
+              newInputTokens: t.newInputTokens,
+              cacheReadTokens: t.cacheReadTokens,
+              outputTokens: t.outputTokens,
+              cacheEvent: t.cacheEvent || null,
+            })),
+        }
+      : {}),
   };
-
-  if (recentTurns > 0) {
-    report.turns = (snapshot?.turns || [])
-      .filter((t) => !t.isCheckpoint)
-      .slice(-recentTurns)
-      .map((t) => ({
-        turn: t.turn,
-        model: t.modelName || t.model,
-        contextTokens: t.contextTokens,
-        newInputTokens: t.newInputTokens,
-        cacheReadTokens: t.cacheReadTokens,
-        outputTokens: t.outputTokens,
-        cacheEvent: t.cacheEvent || null,
-      }));
-  }
 
   return report;
 }
 
+/**
+ * @param {ContextReport} r
+ * @returns {string[]}
+ */
 function formatSummaryLines(r) {
   const lines = [];
   const s = r.session;
@@ -603,6 +657,10 @@ function formatSummaryLines(r) {
   return lines;
 }
 
+/**
+ * @param {ContextReport} report
+ * @param {{ section?: string }} [options]
+ */
 export function formatReportText(report, { section = 'summary' } = {}) {
   if (section === 'summary') return formatSummaryLines(report).join('\n');
 

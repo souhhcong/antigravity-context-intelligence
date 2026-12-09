@@ -1,3 +1,4 @@
+// @ts-check
 // Opt-in update check and one-click update for the Antigravity plugin.
 //
 // This is the only module that touches the network, and only when the pane
@@ -14,6 +15,7 @@ import { findAgyBinary } from './parser.mjs';
 // The plugin id from plugin.json: agy installs to plugins/<id> and namespaces
 // skills as /<id>:<skill>. It was 'context-monitor' before the rename; migrate.mjs
 // moves installs made under that id.
+/** @type {string} Widened so checks against LEGACY_PLUGIN_NAME still type-check. */
 export const PLUGIN_NAME = 'context-intelligence';
 export const REPO_URL = 'https://github.com/souhhcong/antigravity-context-intelligence';
 export const LATEST_RELEASE_API = 'https://api.github.com/repos/souhhcong/antigravity-context-intelligence/releases/latest';
@@ -24,7 +26,11 @@ const INSTALL_TIMEOUT_MS = 180_000;
 
 const DEFAULT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-/** `[major, minor, patch, prerelease]` from `v1.2.3` / `1.2.3-rc.1`, or null. */
+/**
+ * `[major, minor, patch, prerelease]` from `v1.2.3` / `1.2.3-rc.1`, or null.
+ * @param {unknown} v
+ * @returns {[number, number, number, string] | null}
+ */
 export function parseVersion(v) {
   const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(v || '').trim());
   return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] || ''] : null;
@@ -33,19 +39,26 @@ export function parseVersion(v) {
 /**
  * <0, 0 or >0 like a sort comparator, with SemVer precedence for
  * prereleases (1.4.0-rc.1 < 1.4.0); unparseable versions compare equal.
+ * @param {unknown} a
+ * @param {unknown} b
+ * @returns {number}
  */
 export function compareVersions(a, b) {
   const pa = parseVersion(a);
   const pb = parseVersion(b);
   if (!pa || !pb) return 0;
-  for (let i = 0; i < 3; i += 1) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  for (const i of /** @type {const} */ ([0, 1, 2])) if (pa[i] !== pb[i]) return pa[i] - pb[i];
   if (pa[3] === pb[3]) return 0;
   if (!pa[3]) return 1;
   if (!pb[3]) return -1;
   return pa[3].localeCompare(pb[3], 'en', { numeric: true });
 }
 
-/** The same release, prerelease included: `v1.4.0` is `1.4.0`, `1.4.0-rc.1` isn't. */
+/**
+ * The same release, prerelease included: `v1.4.0` is `1.4.0`, `1.4.0-rc.1` isn't.
+ * @param {unknown} a
+ * @param {unknown} b
+ */
 export function sameVersion(a, b) {
   return Boolean(a && b) && String(a).trim().replace(/^v/, '') === String(b).trim().replace(/^v/, '');
 }
@@ -90,16 +103,26 @@ export function installKind({ root = DEFAULT_ROOT, home = homedir() } = {}) {
   }
 }
 
+/** @type {Record<string, string>} Why each install kind can't update itself; managed ones can. */
 const NOT_UPDATABLE = {
   linked: 'This plugin is a symlinked checkout. Update it with git pull.',
   unmanaged: 'This copy was not installed by agy plugin install, so it can’t update itself.',
 };
 
+/**
+ * @type {{
+ *   latest: string | null, tag: string, releaseUrl: string, checkedAtMs: number,
+ *   lastAttemptMs: number, error: string, inFlight: Promise<unknown> | null,
+ * }}
+ */
 const state = { latest: null, tag: '', releaseUrl: '', checkedAtMs: 0, lastAttemptMs: 0, error: '', inFlight: null };
+/** @type {Promise<unknown> | null} */
 let updateInFlight = null;
+/** @type {string | null} */
 let updateTarget = null; // the release updateInFlight is installing
 // How the last Update in this sidecar process ended: { ok, error, current }.
 // A restarted sidecar starts with none, which the pane reads as "restarted".
+/** @type {{ ok: boolean, error?: string, current?: string | null } | null} */
 let lastUpdate = null;
 
 /** Test seam: forget the cached release and any update attempt. */
@@ -110,6 +133,7 @@ export function resetUpdateState() {
   lastUpdate = null;
 }
 
+/** @param {{ root: string, home: string }} where */
 function statusFrom({ root, home }) {
   const current = installedVersion(root);
   const kind = installKind({ root, home });
@@ -174,7 +198,10 @@ export async function checkForUpdate({
   return statusFrom({ root, home });
 }
 
-/** A one-line, user-facing reason the release check failed. */
+/**
+ * A one-line, user-facing reason the release check failed.
+ * @param {any} err Whatever was thrown: an Error, a fetch failure with `status`, or anything else.
+ */
 export function checkErrorText(err) {
   const msg = String(err?.message || err || '');
   if (err?.name === 'TimeoutError' || err?.name === 'AbortError') return 'GitHub didn’t answer in time. Will retry later.';
@@ -185,7 +212,11 @@ export function checkErrorText(err) {
   return `Couldn’t check for updates: ${msg}`;
 }
 
-/** A one-line, user-facing reason `agy plugin install` failed. */
+/**
+ * A one-line, user-facing reason `agy plugin install` failed.
+ * @param {any} err The execFile error (`code`, `killed`, `signal`) or whatever was thrown.
+ * @param {string} [output]
+ */
 export function installErrorText(err, output = '') {
   if (err?.code === 'ENOENT') return `Couldn’t find the agy command. Run agy plugin install ${REPO_URL} in a terminal.`;
   if (err?.killed || err?.signal === 'SIGTERM') return 'agy plugin install took too long and was stopped. Try again.';
@@ -197,7 +228,10 @@ export function installErrorText(err, output = '') {
   return `Update failed: ${detail}`;
 }
 
-/** The `agy plugin install` target for one release tag: agy clones that tag. */
+/**
+ * The `agy plugin install` target for one release tag: agy clones that tag.
+ * @param {string} tag
+ */
 export function releaseInstallUrl(tag) {
   return `${REPO_URL}/tree/${tag}`;
 }
@@ -207,6 +241,10 @@ export function releaseInstallUrl(tag) {
  * which replaces the installed copy. Refuses unless this copy is agy-managed,
  * a newer release has been seen and `requested` names it, and only reports
  * success once the installed plugin.json is exactly that release.
+ * @param {{
+ *   root?: string, env?: NodeJS.ProcessEnv, home?: string, agyBin?: string,
+ *   execFileImpl?: typeof execFile, requested?: string,
+ * }} [options]
  */
 export function runUpdate({
   root = DEFAULT_ROOT,

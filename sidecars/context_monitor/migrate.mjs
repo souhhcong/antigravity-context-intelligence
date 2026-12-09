@@ -1,3 +1,4 @@
+// @ts-check
 // One-time move from the plugin's old id (context-monitor) to its current one.
 //
 // agy installs a plugin to ~/.gemini/config/plugins/<plugin.json name>, so
@@ -49,6 +50,13 @@ const DEFAULT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 // (Windows paths are case-insensitive): .gemini/config/plugins/context-monitor
 // where the name ends there (a separator, quote, space, ; ) or the end), so a
 // sibling such as context-monitor-bench or context-monitor.old never matches.
+/** @typedef {ReturnType<typeof homeMatchers>} HomeInfo */
+/** Where a path match sits in shell-quoted text (scanContextBefore). @typedef {{ prefix: string, pathQuote: string | null, outerShellQuote: string | null }} ShellContext */
+/** @typedef {{ bin: string, env: NodeJS.ProcessEnv, home: string, execFileImpl: typeof execFile }} AgyOptions */
+/** @typedef {{ ok: boolean, output: string, error: string }} AgyResult */
+/** @typedef {'done' | 'waiting' | 'failed' | 'skipped'} MigrationStatus */
+/** One step of a run, as recorded in the state file. @typedef {{ step: string, [key: string]: unknown }} MigrationStep */
+
 const LEGACY_PATH_RE = new RegExp(`(\\.gemini[\\\\/]+config[\\\\/]+plugins[\\\\/]+)${LEGACY_PLUGIN_NAME}(?![\\w.-])`, 'gi');
 
 export function legacyPath({ home = homedir() } = {}) {
@@ -57,6 +65,9 @@ export function legacyPath({ home = homedir() } = {}) {
 export function statePath({ home = homedir() } = {}) {
   return join(home, '.gemini', 'context-intelligence-migration.json');
 }
+/**
+ * @param {{ home: string }} options
+ */
 function lockPath({ home }) {
   return join(home, '.gemini', '.context-intelligence-migration.lock');
 }
@@ -65,8 +76,13 @@ export function settingsPaths({ home = homedir() } = {}) {
   return [join(home, '.gemini', 'antigravity-cli', 'settings.json')];
 }
 
-const normRepo = (url) => String(url || '').trim().replace(/\.git$/, '').replace(/\/+$/, '');
+const normRepo = (/** @type {unknown} */ url) => String(url || '').trim().replace(/\.git$/, '').replace(/\/+$/, '');
 
+/**
+ * Parsed JSON, else null. Its shape is another program's, so callers check fields.
+ * @param {string} path
+ * @returns {any}
+ */
 function readJson(path) {
   try {
     return JSON.parse(readFileSync(path, 'utf-8'));
@@ -75,11 +91,20 @@ function readJson(path) {
   }
 }
 
-/** Sets a file's permission bits exactly (the umask can narrow a mode given at creation). */
+/**
+ * Sets a file's permission bits exactly (the umask can narrow a mode given at creation).
+ * @param {string} path
+ * @param {number | undefined} mode
+ */
 function keepMode(path, mode) {
   if (mode !== undefined && process.platform !== 'win32') chmodSync(path, mode);
 }
 
+/**
+ * @param {string} path
+ * @param {string} text
+ * @param {{ mode?: number }} [options]
+ */
 function writeAtomic(path, text, { mode } = {}) {
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, text, mode === undefined ? undefined : { mode });
@@ -87,7 +112,10 @@ function writeAtomic(path, text, { mode } = {}) {
   renameSync(tmp, path);
 }
 
-/** Only "no such file" proves a path is gone; any other error (say, EACCES) does not. */
+/**
+ * Only "no such file" proves a path is gone; any other error (say, EACCES) does not.
+ * @param {string} path
+ */
 function isGone(path) {
   try {
     lstatSync(path);
@@ -97,6 +125,9 @@ function isGone(path) {
   }
 }
 
+/**
+ * @param {string} gitDir
+ */
 function gitOriginUrl(gitDir) {
   try {
     const text = readFileSync(join(gitDir, 'config'), 'utf-8');
@@ -108,9 +139,12 @@ function gitOriginUrl(gitDir) {
   }
 }
 
+/**
+ * @param {{ home: string }} options
+ */
 function isImportedByAgy({ home }) {
   const manifest = readJson(join(home, '.gemini', 'config', 'import_manifest.json'));
-  return Array.isArray(manifest?.imports) && manifest.imports.some((entry) => entry?.name === LEGACY_PLUGIN_NAME);
+  return Array.isArray(manifest?.imports) && manifest.imports.some((/** @type {{ name?: unknown } | null} */ entry) => entry?.name === LEGACY_PLUGIN_NAME);
 }
 
 /**
@@ -118,6 +152,9 @@ function isImportedByAgy({ home }) {
  * URL install (shallow clone of OUR_REPOS recorded in import_manifest.json),
  * rather than a developer's in-place git clone or worktree. Returns null when
  * no `.git` entry exists.
+ * @param {string} pluginDir
+ * @param {string} home
+ * @returns {boolean | null}
  */
 function isAgyManagedClone(pluginDir, home) {
   const gitDir = join(pluginDir, '.git');
@@ -172,6 +209,7 @@ export function legacyKind({ root = DEFAULT_ROOT, home = homedir() } = {}) {
  * True when the old copy is gone (moved by this or an earlier version) but
  * the legacy view isn't installed and enabled yet. A view the user later
  * uninstalled or disabled stays that way.
+ * @param {any} state The recorded migration state (readJson), if any.
  */
 function wantsLegacyView(state) {
   return (
@@ -204,11 +242,17 @@ export function needsMigration({ root = DEFAULT_ROOT, home = homedir(), nowMs = 
   return !(last && nowMs - last < RETRY_MS);
 }
 
-/** `text` with every path into the old install pointed at the same file in the new one. */
+/**
+ * `text` with every path into the old install pointed at the same file in the new one.
+ * @param {string} text
+ */
 export function rewriteLegacyPaths(text) {
   return String(text).replace(LEGACY_PATH_RE, `$1${PLUGIN_NAME}`);
 }
 
+/**
+ * @param {unknown} text
+ */
 export function referencesLegacy(text) {
   LEGACY_PATH_RE.lastIndex = 0;
   const hit = LEGACY_PATH_RE.test(String(text));
@@ -220,6 +264,8 @@ export function referencesLegacy(text) {
  * Whether a settings file's text points into the active home's old install.
  * JSON is checked after decoding (JSON may write "/" as "\/"); anything else
  * by its raw text.
+ * @param {string} text
+ * @param {HomeInfo} homeInfo
  */
 function settingsReferenceLegacy(text, homeInfo) {
   try {
@@ -229,6 +275,10 @@ function settingsReferenceLegacy(text, homeInfo) {
   }
 }
 
+/**
+ * @param {string} childPath
+ * @param {string} dirPath
+ */
 function isInsideDir(childPath, dirPath) {
   try {
     const child = realpathSync(childPath);
@@ -256,6 +306,10 @@ export function settingsStillReferenceLegacy({ home = homedir(), readFile = read
 
 const PATH_ROOT_RE = /^(?:[\\/]|~[\\/]|[a-z]:[\\/]|\\\\|\$(?:HOME|\{HOME\}|env:USERPROFILE)[\\/]|%USERPROFILE%[\\/]|file:\/\/)/i;
 
+/**
+ * @param {unknown} p
+ * @param {boolean} [caseInsensitive]
+ */
 function normFsPath(p, caseInsensitive = false) {
   const str = String(p || '');
   const unc = str.startsWith('\\\\') || str.startsWith('//');
@@ -266,6 +320,9 @@ function normFsPath(p, caseInsensitive = false) {
   return out;
 }
 
+/**
+ * @param {string} home
+ */
 function homeMatchers(home) {
   const homeResolved = resolve(home);
   let homeReal = homeResolved;
@@ -293,6 +350,10 @@ function homeMatchers(home) {
   };
 }
 
+/**
+ * @param {string} word
+ * @param {boolean} windowsPath
+ */
 function dequoteShellWord(word, windowsPath) {
   const isWin = windowsPath || /^[a-z]:[\\/]|^\\\\/i.test(word.replace(/^["']+/, ''));
   let out = '';
@@ -321,6 +382,12 @@ function dequoteShellWord(word, windowsPath) {
   return out;
 }
 
+/**
+ * @param {string} str
+ * @param {number} index
+ * @param {boolean} windowsPath
+ * @returns {ShellContext}
+ */
 function scanContextBefore(str, index, windowsPath) {
   let quote = null;
   let quoteStart = -1;
@@ -370,6 +437,10 @@ function scanContextBefore(str, index, windowsPath) {
   return { prefix: dequoteShellWord(str.slice(wordStart, index), windowsPath), pathQuote: null, outerShellQuote: null };
 }
 
+/**
+ * @param {string} rawPrefix
+ * @param {HomeInfo} homeInfo
+ */
 function isActiveHomePrefix(rawPrefix, homeInfo) {
   const cleaned = String(rawPrefix || '').replace(/^[^\\/]+=/, '');
   const base = cleaned.replace(/[\\/]+$/, '');
@@ -404,6 +475,11 @@ function isActiveHomePrefix(rawPrefix, homeInfo) {
   return false;
 }
 
+/**
+ * @param {string} str
+ * @param {HomeInfo} homeInfo
+ * @returns {Array<{ m: RegExpExecArray, ctx: ShellContext }>}
+ */
 function activeMatches(str, homeInfo) {
   const hits = [];
   for (const m of String(str).matchAll(LEGACY_PATH_RE)) {
@@ -413,6 +489,9 @@ function activeMatches(str, homeInfo) {
   return hits;
 }
 
+/**
+ * @param {string} str
+ */
 function splitShellWords(str) {
   const words = [];
   let cur = '';
@@ -455,6 +534,10 @@ function splitShellWords(str) {
   return words;
 }
 
+/**
+ * @param {string} word
+ * @param {string} home
+ */
 function resolveStaticWordPath(word, home) {
   const cleaned = String(word || '').replace(/^[^\\/]+=/, '');
   if (!cleaned) return '';
@@ -482,6 +565,10 @@ function resolveStaticWordPath(word, home) {
 
 const RELATIVE_LEGACY_RE = new RegExp(`(?:^|/)(?:\\.gemini/config/plugins|config/plugins|plugins)/${LEGACY_PLUGIN_NAME}(?:$|/)`, 'i');
 
+/**
+ * @param {string} word
+ * @param {HomeInfo} homeInfo
+ */
 function wordPointsIntoLegacy(word, homeInfo) {
   const resolved = resolveStaticWordPath(word, homeInfo.home);
   if (!resolved) {
@@ -499,6 +586,12 @@ function wordPointsIntoLegacy(word, homeInfo) {
   return isInsideDir(resolved, homeInfo.oldDir);
 }
 
+/**
+ * @param {string} str
+ * @param {HomeInfo} homeInfo
+ * @param {number} [depth]
+ * @returns {number}
+ */
 function countDequotedActiveMatches(str, homeInfo, depth = 0) {
   let total = 0;
   for (const { text, quoted } of splitShellWords(String(str))) {
@@ -512,10 +605,19 @@ function countDequotedActiveMatches(str, homeInfo, depth = 0) {
   return total;
 }
 
+/**
+ * @param {string} str
+ * @param {HomeInfo} homeInfo
+ */
 function hasActiveLegacyInString(str, homeInfo) {
   return activeMatches(str, homeInfo).length > 0 || countDequotedActiveMatches(str, homeInfo) > 0;
 }
 
+/**
+ * @param {unknown} value
+ * @param {HomeInfo} homeInfo
+ * @returns {boolean}
+ */
 function hasActiveLegacyInValue(value, homeInfo) {
   if (typeof value === 'string') return hasActiveLegacyInString(value, homeInfo);
   if (Array.isArray(value)) return value.some((item) => hasActiveLegacyInValue(item, homeInfo));
@@ -529,6 +631,10 @@ function hasActiveLegacyInValue(value, homeInfo) {
  * Relative path inside the plugin folder after a LEGACY_PATH_RE match, or ''
  * when the match ends at the plugin folder itself. Returns { ok: false } when
  * the shell argument cannot be statically verified (e.g. unclosed quote or $var).
+ * @param {string} str
+ * @param {number} matchEnd
+ * @param {ShellContext} ctx
+ * @param {string} matchedPrefix
  */
 function extractLegacySubpath(str, matchEnd, ctx, matchedPrefix) {
   const lead = str[matchEnd];
@@ -569,6 +675,11 @@ function extractLegacySubpath(str, matchEnd, ctx, matchedPrefix) {
   return { ok: true, subpath: raw };
 }
 
+/**
+ * @param {string} targetRoot
+ * @param {string} subpath
+ * @param {string} oldDir
+ */
 function targetExists(targetRoot, subpath, oldDir) {
   if (!subpath || /[\\/]$/.test(subpath)) return false;
   const base = resolve(targetRoot);
@@ -584,6 +695,10 @@ function targetExists(targetRoot, subpath, oldDir) {
   }
 }
 
+/**
+ * @param {string} targetRoot
+ * @param {string} subpath
+ */
 function isTargetDirectory(targetRoot, subpath) {
   const clean = subpath.replace(/[\\/]+$/, '');
   if (!clean) return true;
@@ -598,6 +713,12 @@ function isTargetDirectory(targetRoot, subpath) {
   }
 }
 
+/**
+ * @param {string} str
+ * @param {string} targetRoot
+ * @param {HomeInfo} homeInfo
+ * @param {Set<string>} unresolved
+ */
 function rewriteVerifiedString(str, targetRoot, homeInfo, unresolved) {
   const hits = activeMatches(str, homeInfo);
   const shellHits = countDequotedActiveMatches(str, homeInfo);
@@ -635,6 +756,13 @@ function rewriteVerifiedString(str, targetRoot, homeInfo, unresolved) {
   return { value: out, changed: out !== str };
 }
 
+/**
+ * @param {unknown} value
+ * @param {string} targetRoot
+ * @param {HomeInfo} homeInfo
+ * @param {{ changed: boolean, unresolved: Set<string> }} state
+ * @returns {unknown}
+ */
 function rewriteStrings(value, targetRoot, homeInfo, state) {
   if (typeof value === 'string') {
     const res = rewriteVerifiedString(value, targetRoot, homeInfo, state.unresolved);
@@ -724,6 +852,9 @@ export function migrateSettings({ home = homedir(), readFile = readFileSync, tar
  * The top folder may be a link (relocated storage); links inside it and
  * other special files are skipped (plugin_data holds plain files). New
  * folders keep the source's mode, as copyFileSync does for files.
+ * @param {string} from
+ * @param {string} to
+ * @param {{ top?: boolean }} [options]
  */
 function copyMissing(from, to, { top = true } = {}) {
   const st = top ? statSync(from) : lstatSync(from);
@@ -754,7 +885,9 @@ function copyMissing(from, to, { top = true } = {}) {
  * copy keeps the old install so the next attempt can finish it.
  */
 export function copyPluginData({ home = homedir() } = {}) {
+  /** @type {string[]} */
   const copied = [];
+  /** @type {string[]} */
   const failed = [];
   const gemini = join(home, '.gemini');
   let apps = [];
@@ -792,6 +925,11 @@ export function copyPluginData({ home = homedir() } = {}) {
   return { copied, failed };
 }
 
+/**
+ * @param {string[]} args
+ * @param {AgyOptions} options
+ * @returns {Promise<AgyResult>}
+ */
 function agy(args, { bin, env, home, execFileImpl }) {
   const agyEnv = process.platform === 'win32' ? { ...env, HOME: home, USERPROFILE: home } : { ...env, HOME: home };
   return new Promise((resolve) => {
@@ -804,6 +942,8 @@ function agy(args, { bin, env, home, execFileImpl }) {
 /**
  * Takes the migration lock: a file holding a token, so a run only ever
  * releases its own lock. Returns the token, or '' when another run holds it.
+ * @param {{ home: string, nowMs: number }} options
+ * @returns {string}
  */
 function takeLock({ home, nowMs }) {
   const lock = lockPath({ home });
@@ -837,6 +977,9 @@ function takeLock({ home, nowMs }) {
   }
 }
 
+/**
+ * @param {{ home: string, token: string }} options
+ */
 function releaseLock({ home, token }) {
   const lock = lockPath({ home });
   try {
@@ -846,6 +989,11 @@ function releaseLock({ home, token }) {
   }
 }
 
+/**
+ * @param {string} dir
+ * @param {string[]} args
+ * @returns {Promise<{ ok: boolean, stdout: string }>}
+ */
 function runGit(dir, args) {
   return new Promise((resolvePromise) => {
     execFile('git', ['-C', dir, ...args], { timeout: AGY_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (err, stdout) => {
@@ -854,6 +1002,9 @@ function runGit(dir, args) {
   });
 }
 
+/**
+ * @param {string} dir
+ */
 async function isCleanSingleCommitClone(dir) {
   const status = await runGit(dir, ['status', '--porcelain']);
   if (!status.ok || status.stdout.trim() !== '') return false;
@@ -864,6 +1015,10 @@ async function isCleanSingleCommitClone(dir) {
 /**
  * Runs the migration once. Resolves to the recorded state:
  * { status: 'done' | 'waiting' | 'failed' | 'skipped', detail, steps, lastAttemptMs }.
+ * @param {{
+ *   root?: string, home?: string, env?: NodeJS.ProcessEnv, agyBin?: string, execFileImpl?: typeof execFile,
+ *   gitCheckImpl?: (dir: string) => Promise<boolean>, nowMs?: number,
+ * }} [options]
  */
 export async function runMigration({
   root = DEFAULT_ROOT,
@@ -877,11 +1032,17 @@ export async function runMigration({
   const kind = legacyKind({ root, home });
   const movable = kind === 'ours' || ((kind === 'absent' || kind === 'view') && wantsLegacyView(readJson(statePath({ home }))));
   if (!movable || !isCurrentInstall({ root, home })) {
-    return { status: 'skipped', detail: movable ? 'not running from the current install' : `old copy is ${kind}`, steps: [] };
+    return { status: 'skipped', detail: movable ? 'not running from the current install' : `old copy is ${kind}`, steps: /** @type {MigrationStep[]} */ ([]) };
   }
   const token = takeLock({ home, nowMs });
   if (!token) return { status: 'skipped', detail: 'another migration is running', steps: [] };
+  /** @type {MigrationStep[]} */
   const steps = [];
+  /**
+   * @param {MigrationStatus} status
+   * @param {string} detail
+   * @param {{ moved?: boolean, legacyView?: boolean }} [extra]
+   */
   const record = (status, detail, extra = {}) => {
     const state = { status, detail, steps, lastAttemptMs: nowMs, from: LEGACY_PLUGIN_NAME, to: PLUGIN_NAME, ...extra };
     try {
@@ -891,6 +1052,7 @@ export async function runMigration({
     }
     return state;
   };
+  /** @type {AgyOptions} */
   let opts;
   let oldCopyGone = false;
   const moved = `moved from ${LEGACY_PLUGIN_NAME} to ${PLUGIN_NAME}`;

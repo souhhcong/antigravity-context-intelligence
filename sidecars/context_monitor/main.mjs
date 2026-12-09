@@ -1,6 +1,8 @@
+// @ts-check
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+// @ts-expect-error -- Antigravity provides sidecar_sdk at runtime and publishes no types for it.
 import { SidecarApp, Response } from 'sidecar_sdk';
 import * as initialParserMod from './parser.mjs';
 import { checkForUpdate, runUpdate } from './updates.mjs';
@@ -14,6 +16,9 @@ const LEGACY_VIEW = process.env.AGY_CTX_LEGACY_VIEW === '1';
 const PARSER_PATH = join(__dirname, 'parser.mjs');
 const PARSER_URL = pathToFileURL(PARSER_PATH).href;
 
+/** @typedef {typeof import('./parser.mjs')} ParserModule */
+
+/** @type {ParserModule} */
 let parserMod = initialParserMod;
 let parserMtimeMs = 0;
 try {
@@ -21,6 +26,7 @@ try {
 } catch {
   // Keep initial static import if stat fails.
 }
+/** @type {Promise<ParserModule> | null} */
 let reloadPromise = null;
 
 function maybeReloadParser() {
@@ -46,6 +52,11 @@ function maybeReloadParser() {
   return reloadPromise;
 }
 
+/**
+ * @template T
+ * @param {(parser: ParserModule) => T} fn
+ * @returns {T | Promise<T>}
+ */
 function withParser(fn) {
   const pending = maybeReloadParser();
   return pending ? pending.then(fn) : fn(parserMod);
@@ -56,6 +67,16 @@ const STATIC = {
   '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
 };
 
+/**
+ * The part of the SDK's app this sidecar uses. Request data is whatever the
+ * pane sent (query or JSON body), so handlers check each field they read.
+ * @type {{
+ *   page: (path: string, render: () => string) => void,
+ *   api: (path: string, handler: (data: { [key: string]: any } | undefined) => unknown, method?: string) => void,
+ *   run: () => void,
+ *   config?: { conversationId?: string },
+ * }}
+ */
 const app = new SidecarApp();
 
 app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
