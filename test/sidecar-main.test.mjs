@@ -149,13 +149,18 @@ test('/api/sessions lists recent sessions newest first with the host session as 
   const old = new Date(Date.now() - 3_600_000);
   utimesSync(join(appData, 'brain', OLDER, '.system_generated', 'logs', 'transcript.jsonl'), old, old);
 
-  assert.deepEqual(await api({}), {
-    current: '',
-    sessions: [
-      { id: ID, title: 'Newer task', mtimeMs: (await api({})).sessions[0].mtimeMs, isSubagent: false },
-      { id: OLDER, title: 'Older task', mtimeMs: old.getTime(), isSubagent: false },
+  const list = await api({});
+  assert.equal(list.current, '');
+  assert.deepEqual(
+    list.sessions.map(({ mtimeMs, ...rest }) => rest),
+    [
+      { id: ID, title: 'Newer task', isSubagent: false },
+      { id: OLDER, title: 'Older task', isSubagent: false },
     ],
-  });
+  );
+  assert.deepEqual(Object.keys(list.sessions[0]).sort(), ['id', 'isSubagent', 'mtimeMs', 'title'], 'no file paths reach the page');
+  // Some filesystems (NTFS under WSL) report sub-millisecond mtimes.
+  assert.ok(Math.abs(list.sessions[1].mtimeMs - old.getTime()) < 1, 'last activity is the transcript mtime');
   app.config = { conversationId: OLDER };
   assert.equal((await api({})).current, OLDER);
   app.config = { conversationId: '../../etc' };
