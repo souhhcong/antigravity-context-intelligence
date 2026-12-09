@@ -3,11 +3,10 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { uiScripts } from './helpers/dom.mjs';
-import { paneScript, UI_SCRIPTS } from '../sidecars/context_monitor/pane-script.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
-// The pane's code is plain scripts (sidecars/context_monitor/ui/) that run in
-// order in one scope, joined into the one /app.js index.html loads. These checks keep
+// The pane's code is plain scripts (sidecars/context_monitor/ui/) that
+// index.html loads in order and that share one page scope. These checks keep
 // what one script gave for free: every name declared once and used, and no
 // code that runs while loading reaching a file that hasn't loaded yet.
 
@@ -22,7 +21,7 @@ const sidecarDir = join(repoDir, 'sidecars', 'context_monitor');
 const html = readFileSync(join(sidecarDir, 'index.html'), 'utf8');
 const scripts = uiScripts();
 
-// All of ui/ as one function, as app.js has it, with where each file starts.
+// All of ui/ as the one function it would be, with where each file starts.
 const PREFIX = '(() => {\n';
 const starts = [];
 let joined = PREFIX;
@@ -33,10 +32,10 @@ for (const { code } of scripts) {
 joined += '})();\n';
 const fileAt = (offset) => scripts[starts.findLastIndex((s) => s <= offset)].file;
 
-test('the load order lists every ui/ script once, and index.html\'s map says what each covers', () => {
+test('index.html loads every ui/ script once, and its map says what each covers', () => {
   const onDisk = readdirSync(join(sidecarDir, 'ui')).filter((f) => f.endsWith('.js')).sort();
-  assert.deepEqual([...UI_SCRIPTS].sort(), onDisk, 'UI_SCRIPTS matches ui/');
-  // The comment above the script tag: "<name>.js  <what it covers>", in load order.
+  assert.deepEqual(scripts.map(({ file }) => file.slice(3)).sort(), onDisk, 'script tags match ui/');
+  // The comment above the tags: "<name>.js  <what it covers>", in load order.
   const map = [...html.matchAll(/^ {9}([\w-]+\.js) +(\S.*)$/gm)].map(([, file, what]) => [`ui/${file}`, what]);
   assert.deepEqual(map.map(([file]) => file), scripts.map(({ file }) => file), 'the map lists the scripts in load order');
   for (const [i, { file, code }] of scripts.entries()) {
@@ -44,20 +43,6 @@ test('the load order lists every ui/ script once, and index.html\'s map says wha
     assert.match(header, /^\/\/ \S/, `${file} starts with a line saying what it covers`);
     assert.equal(map[i][1], header.slice(3).replace(/ Loads last\.$/, ''), `index.html's map and ${file}'s first line agree`);
   }
-});
-
-// A process an update didn't restart keeps the routes of the release it
-// started from, but reads index.html and app.js from disk. Every release has
-// routed /app.js, and none before this one /ui/.
-test('index.html loads only /app.js, as every earlier release did', () => {
-  const srcs = [...html.matchAll(/<script\b[^>]*\bsrc="([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(srcs, ['/preload.js', '/app.js'], 'Antigravity\'s preload, then the pane');
-});
-
-test('the committed app.js is ui/ as built now (run npm run build:app after editing ui/)', () => {
-  // agy installs the release's files as committed: an older process serves this copy.
-  const lf = (t) => t.replace(/\r\n/g, '\n');
-  assert.ok(lf(readFileSync(join(sidecarDir, 'app.js'), 'utf8')) === lf(paneScript(sidecarDir)), 'app.js is stale: run npm run build:app');
 });
 
 test('ui/ scripts, joined in load order, declare each name once and use every one', needsEslint, () => {

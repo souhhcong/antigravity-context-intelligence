@@ -486,9 +486,9 @@ function buildWebviewHtml(context, webview) {
     .replace('<head>', `<head>\n  ${csp}\n  ${themeVars}`)
     .replace('<script src="/preload.js"></script>', `<script nonce="${nonce}">${buildBridgeScript()}</script>`)
     .replace('<link rel="stylesheet" href="/styles.css">', `<link rel="stylesheet" href="${stylesUri}">`)
-    // The pane's code (media/app.js, built from ui/).
-    .replace('<script src="/app.js" defer></script>', () => {
-      const uri = webview.asWebviewUri(mediaFileUri(context, mediaDir, 'app.js'));
+    // The pane's scripts (media/ui/), in the order index.html lists them.
+    .replace(/<script src="\/ui\/([\w-]+\.js)" defer><\/script>/g, (_, file) => {
+      const uri = webview.asWebviewUri(mediaFileUri(context, mediaDir, `ui/${file}`));
       return `<script nonce="${nonce}" src="${uri}" defer></script>`;
     });
 }

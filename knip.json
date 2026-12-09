@@ -3,7 +3,6 @@
   "entry": [
     "cli/*.mjs!",
     "sidecars/context_monitor/ui/*.js!",
-    "sidecars/context_monitor/app.js!",
     "hooks/*.mjs!",
     "skills/*/scripts/*.mjs!",
     "vscode-extension/scripts/*.mjs",

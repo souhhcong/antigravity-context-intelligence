@@ -1,7 +1,6 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { paneScript } from '../../sidecars/context_monitor/pane-script.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const extDir = dirname(__dirname);
@@ -41,11 +40,10 @@ syncDir(join(sidecarDir, 'parser'), join(sharedDir, 'parser'));
 for (const file of ['index.html', 'styles.css']) {
   copyFileSync(join(sidecarDir, file), join(mediaDir, file));
 }
-// The pane's code, built from ui/ (not the committed app.js, which may lag an edit).
-const app = paneScript(sidecarDir);
-if (!existsSync(join(mediaDir, 'app.js')) || readFileSync(join(mediaDir, 'app.js'), 'utf8') !== app) writeFileSync(join(mediaDir, 'app.js'), app);
-// Older builds copied ui/ here.
-rmSync(join(mediaDir, 'ui'), { recursive: true, force: true });
+// The pane's scripts, which index.html loads in order.
+syncDir(join(sidecarDir, 'ui'), join(mediaDir, 'ui'));
+// Before the pane's code moved to ui/, it was one app.js.
+rmSync(join(mediaDir, 'app.js'), { force: true });
 copyFileSync(join(repoDir, 'assets', 'logo.svg'), join(mediaDir, 'logo.svg'));
 
 console.log('Synced shared parser and UI assets into vscode-extension/');

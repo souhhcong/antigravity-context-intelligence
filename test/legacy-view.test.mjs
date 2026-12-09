@@ -12,8 +12,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LEGACY_PLUGIN_NAME, LEGACY_VIEW_DIR, OUR_REPOS } from '../sidecars/context_monitor/migrate.mjs';
 import { PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
 import { repoDir } from './helpers/zip.mjs';
-import { bootApp } from './helpers/dom.mjs';
-import { paneScript } from '../sidecars/context_monitor/pane-script.mjs';
 
 const VIEW = join(repoDir, LEGACY_VIEW_DIR);
 const json = (...p) => JSON.parse(readFileSync(join(...p), 'utf8'));
@@ -75,17 +73,6 @@ export class Response { constructor(body) { this.body = body; } }
 `;
 
 /**
- * The current plugin's sidecar folder, as `agy plugin install` leaves it, in
- * `dir`. Its migrate.mjs only counts startMigration() calls.
- * @param {string} dir
- */
-function installCurrent(dir) {
-  const src = join(repoDir, 'sidecars', 'context_monitor');
-  cpSync(src, dir, { recursive: true });
-  writeFileSync(join(dir, 'migrate.mjs'), 'export function startMigration() { globalThis.__migrationStarts = (globalThis.__migrationStarts || 0) + 1; }\n');
-}
-
-/**
  * A plugins folder as agy leaves it after the move: the current install,
  * the view under the old id, and a stub SDK. The current install's
  * migrate.mjs only counts startMigration() calls.
@@ -106,7 +93,11 @@ function installBoth(t) {
   const plugins = join(home, 'plugins');
   const current = join(plugins, PLUGIN_NAME, 'sidecars', 'context_monitor');
   mkdirSync(current, { recursive: true });
-  installCurrent(current);
+  for (const f of ['main.mjs', 'parser.mjs', 'updates.mjs', 'index.html', 'styles.css', 'package.json']) {
+    copyFileSync(join(repoDir, 'sidecars', 'context_monitor', f), join(current, f));
+  }
+  for (const d of ['parser', 'ui']) cpSync(join(repoDir, 'sidecars', 'context_monitor', d), join(current, d), { recursive: true });
+  writeFileSync(join(current, 'migrate.mjs'), 'export function startMigration() { globalThis.__migrationStarts = (globalThis.__migrationStarts || 0) + 1; }\n');
   const view = join(plugins, LEGACY_PLUGIN_NAME, 'sidecars', 'context_monitor');
   mkdirSync(view, { recursive: true });
   for (const f of readdirSync(join(VIEW, 'sidecars', 'context_monitor'))) {
@@ -119,7 +110,7 @@ function installBoth(t) {
   const appData = join(home, 'appdata');
   mkdirSync(join(appData, 'brain'), { recursive: true });
   process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(appData, 'sidecar_data', 'context_monitor');
-  return { current, view, appData };
+  return { current, view };
 }
 
 async function load(file) {
@@ -141,7 +132,7 @@ test('an old tab gets the current pane, without a second migration or update che
   assert.ok(app, 'the view started a sidecar app');
   assert.equal(app.running, true);
   assert.equal(app.pages.get('/')(), readFileSync(join(current, 'index.html'), 'utf8'), 'the same pane as new tabs');
-  assert.equal(app.apis.get('GET /app.js')().body, paneScript(current));
+  assert.equal(app.apis.get('GET /ui/core.js')().body, readFileSync(join(current, 'ui', 'core.js'), 'utf8'));
   assert.deepEqual(app.apis.get('GET /api/context')({}), { conversationId: null, hasData: false, etag: 'none' });
 
   const status = await app.apis.get('GET /api/update-status')({ force: '1' });
@@ -170,63 +161,4 @@ test('with Context Intelligence uninstalled, an old tab says so instead of faili
   const page = app.pages.get('/')();
   assert.match(page, /no longer installed/);
   assert.match(page, /agy plugin install https:\/\/github\.com\/souhhcong\/antigravity-context-intelligence/);
-});
-
-// Tabs saved before the rename are served by a separate process that loaded
-// the plugin's main.mjs when it started, and nothing restarts it on update.
-// One started from v1.5.2 keeps that release's routes (/, /styles.css,
-// /app.js), but reads index.html and app.js from disk on each request.
-test('an old tab served by a process from v1.5.2 loads the whole pane as soon as the update lands', async (t) => {
-  const { current, view, appData } = installBoth(t);
-  const ID = 'dddddddd-1111-2222-3333-444444444444';
-  const logs = join(appData, 'brain', ID, '.system_generated', 'logs');
-  mkdirSync(logs, { recursive: true });
-  writeFileSync(
-    join(logs, 'transcript.jsonl'),
-    [
-      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' },
-      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-03T15:04:10Z', model: 'gemini-4-hydrogen-high', input_tokens: 9000, cache_read_tokens: 1000, output_tokens: 20 },
-    ]
-      .map((l) => JSON.stringify(l))
-      .join('\n') + '\n',
-  );
-
-  // 1. v1.5.2 is installed and the old tab's process starts from it.
-  const plugin = join(current, '..', '..');
-  rmSync(plugin, { recursive: true, force: true });
-  installCurrent(current);
-  rmSync(join(current, 'ui'), { recursive: true });
-  copyFileSync(join(repoDir, 'test', 'fixtures', 'main-1.5.2.mjs.txt'), join(current, 'main.mjs'));
-  const old = await load(join(view, 'legacy-view.mjs'));
-  assert.ok(old?.running, 'the old process started');
-  const assets = [...old.apis.keys()].filter((k) => !k.includes(' /api/'));
-  assert.deepEqual(assets.sort(), ['GET /app.js', 'GET /styles.css'], 'v1.5.2\'s asset routes');
-
-  // 2. The update replaces the plugin's files. The old process keeps running,
-  //    and nothing else has started yet: no new sidecar has run.
-  rmSync(plugin, { recursive: true, force: true });
-  installCurrent(current);
-
-  // 3. The old tab reloads: everything index.html asks for, as the old process answers it.
-  const html = old.pages.get('/')();
-  assert.equal(html, readFileSync(join(current, 'index.html'), 'utf8'), 'the old process serves the new index.html');
-  const scripts = [];
-  for (const [, src] of html.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)="([^"]+)"/g)) {
-    if (src === '/preload.js') continue; // Antigravity's own
-    const route = old.apis.get(`GET ${src}`);
-    assert.ok(route, `the old process serves ${src}`);
-    if (src.endsWith('.js')) scripts.push({ file: src.slice(1), code: route().body });
-  }
-  assert.deepEqual(
-    scripts.map((s) => s.file),
-    ['app.js'],
-  );
-  assert.equal(scripts[0].code, paneScript(current), 'app.js is ui/ as built now');
-
-  const snapshot = await old.apis.get('GET /api/context')({ conversationId: ID });
-  assert.equal(snapshot.hasData, true);
-  const pane = await bootApp({ snapshot, search: `?conversationId=${ID}`, scripts });
-  assert.equal(pane.$('content').classList.contains('hidden'), false, 'the pane shows the session');
-  assert.equal(pane.$('used-tokens').textContent, '10.0K');
-  assert.equal(pane.requests.length, 1, 'it polled once');
 });

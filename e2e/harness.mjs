@@ -10,10 +10,9 @@ import { writeAllSessions } from './fixtures.mjs';
 
 const SERVER = fileURLToPath(new URL('./server.mjs', import.meta.url));
 
-function startSidecar(root, env = {}) {
+function startSidecar(root) {
   const child = spawn(process.execPath, [SERVER, root], {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, ...env },
   });
   let log = '';
   const port = new Promise((resolve, reject) => {
@@ -31,14 +30,12 @@ function startSidecar(root, env = {}) {
 }
 
 export const test = base.extend({
-  // test.use({ oldSidecar: true }): served by v1.5.2's sidecar, started before
-  // the update replaced its files (see e2e/server.mjs).
-  oldSidecar: [false, { option: true }],
-
-  sidecar: async ({ oldSidecar }, use, testInfo) => {
+  // Playwright requires a destructuring pattern here, even with no dependencies.
+  // eslint-disable-next-line no-empty-pattern
+  sidecar: async ({}, use, testInfo) => {
     const root = testInfo.outputPath('sidecar');
     const appData = writeAllSessions(root);
-    const server = startSidecar(root, oldSidecar ? { E2E_OLD_SIDECAR: '1' } : {});
+    const server = startSidecar(root);
     const port = await server.port;
     await use({
       url: `http://127.0.0.1:${port}`,

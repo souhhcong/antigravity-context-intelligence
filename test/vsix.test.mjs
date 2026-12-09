@@ -63,7 +63,7 @@ test('packaged .vsix meets Open VSX and VS Code Marketplace requirements', () =>
     ...readdirSync(join(repoDir, 'sidecars', 'context_monitor', 'parser')).map((f) => [`sidecars/context_monitor/parser/${f}`, `extension/shared/parser/${f}`]),
     ['sidecars/context_monitor/index.html', 'extension/media/index.html'],
     ['sidecars/context_monitor/styles.css', 'extension/media/styles.css'],
-    ['sidecars/context_monitor/app.js', 'extension/media/app.js'],
+    ...readdirSync(join(repoDir, 'sidecars', 'context_monitor', 'ui')).map((f) => [`sidecars/context_monitor/ui/${f}`, `extension/media/ui/${f}`]),
     ['assets/logo.svg', 'extension/media/logo.svg'],
   ]) {
     const entry = byName.get(entryName);

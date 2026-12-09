@@ -1,5 +1,5 @@
 // @ts-check
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // @ts-expect-error -- Antigravity provides sidecar_sdk at runtime and publishes no types for it.
@@ -11,7 +11,6 @@ import { refreshAccountUsage } from './parser/quota.mjs';
 import { readContextSnapshot } from './parser/snapshot.mjs';
 import { checkForUpdate, runUpdate } from './updates.mjs';
 import { startMigration } from './migrate.mjs';
-import { paneScript } from './pane-script.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // Set by legacy-view/ when this runs as the pane for tabs saved under the
@@ -19,6 +18,12 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // with this plugin's own sidecar, so neither runs twice.
 const LEGACY_VIEW = process.env.AGY_CTX_LEGACY_VIEW === '1';
 
+/** @type {Record<string, [string, string]>} Route -> [file in this folder, content type]. */
+const STATIC = { '/styles.css': ['styles.css', 'text/css; charset=utf-8'] };
+// The pane's scripts (index.html loads them in order), whatever ui/ holds.
+for (const file of readdirSync(join(__dirname, 'ui'))) {
+  if (file.endsWith('.js')) STATIC[`/ui/${file}`] = [join('ui', file), 'application/javascript; charset=utf-8'];
+}
 
 /**
  * The part of the SDK's app this sidecar uses. Request data is whatever the
@@ -34,17 +39,16 @@ const app = new SidecarApp();
 
 app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
 
-// The same routes as every release before: a process an update didn't restart
-// keeps its routes but reads these files from disk, so it serves the new pane.
-// /app.js is built from ui/ on each request, so ui/ edits need no build here;
-// older processes read the committed app.js (see pane-script.mjs).
-/** @type {Record<string, [() => string, string]>} Route -> [body, content type]. */
-const STATIC = {
-  '/styles.css': [() => readFileSync(join(__dirname, 'styles.css'), 'utf-8'), 'text/css; charset=utf-8'],
-  '/app.js': [() => paneScript(__dirname), 'application/javascript; charset=utf-8'],
-};
-for (const [route, [body, contentType]] of Object.entries(STATIC)) {
-  app.api(route, () => new Response(body(), { contentType, headers: { 'Cache-Control': 'no-store' } }), 'GET');
+for (const [route, [file, contentType]] of Object.entries(STATIC)) {
+  app.api(
+    route,
+    () =>
+      new Response(readFileSync(join(__dirname, file), 'utf-8'), {
+        contentType,
+        headers: { 'Cache-Control': 'no-store' },
+      }),
+    'GET',
+  );
 }
 
 app.api(

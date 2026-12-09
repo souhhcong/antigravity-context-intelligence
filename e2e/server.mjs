@@ -11,7 +11,7 @@
 // (see e2e/fixtures.mjs). Prints `listening <port>` once it accepts requests.
 // Port 0 (the default) picks a free one.
 import { createServer } from 'node:http';
-import { copyFileSync, cpSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -90,22 +90,7 @@ class SidecarApp {
 /** @type {SidecarApp | null} */
 let app = null;
 globalThis.__e2eSidecarSdk = { SidecarApp, Response: SdkResponse };
-if (process.env.E2E_OLD_SIDECAR === '1') {
-  // A process an update didn't restart (the legacy view serving tabs saved
-  // before the rename): v1.5.2's main.mjs starts, then the plugin's files are
-  // replaced with this checkout's while it keeps running with its old routes.
-  const installed = join(root, 'installed', 'sidecars', 'context_monitor');
-  cpSync(sidecarDir, installed, { recursive: true });
-  rmSync(join(installed, 'ui'), { recursive: true });
-  copyFileSync(join(repoDir, 'test', 'fixtures', 'main-1.5.2.mjs.txt'), join(installed, 'main.mjs'));
-  process.env.AGY_CTX_LEGACY_VIEW = '1';
-  await import(pathToFileURL(join(installed, 'main.mjs')).href);
-  rmSync(installed, { recursive: true });
-  cpSync(sidecarDir, installed, { recursive: true });
-  console.error(`old sidecar, then replaced: ${readdirSync(installed).join(' ')}`);
-} else {
-  await import(pathToFileURL(join(sidecarDir, 'main.mjs')).href);
-}
+await import(pathToFileURL(join(sidecarDir, 'main.mjs')).href);
 if (!app) throw new Error('main.mjs did not construct a SidecarApp');
 
 async function readJson(req) {

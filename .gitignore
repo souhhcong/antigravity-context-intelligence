@@ -8,7 +8,7 @@ node_modules/
 vscode-extension/shared/
 vscode-extension/media/index.html
 vscode-extension/media/styles.css
-vscode-extension/media/app.js
+vscode-extension/media/ui/
 vscode-extension/media/logo.svg
 e2e/.results/
 e2e/.report/
