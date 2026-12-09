@@ -2544,6 +2544,47 @@ test('tabbing out of the open session picker closes it and leaves focus where it
   assert.equal(app.doc.activeElement, last);
 });
 
+test('focus leaving the pane (to the VS Code workbench around the webview) closes the session picker without moving focus', async () => {
+  const handlers = [];
+  const app = await bootApp({
+    host: 'vscode',
+    snapshot: snap(),
+    sessions: sessionList({ pinned: '' }),
+    extraWindow: { addEventListener: (type, fn, capture) => handlers.push({ type, fn, capture: Boolean(capture) }) },
+  });
+  // Every window blur listener sees it (as capture ones would an element's).
+  const blur = (target) => {
+    for (const h of handlers) if (h.type === 'blur') h.fn({ type: 'blur', target });
+  };
+  const btn = app.$('session-btn');
+  const menu = app.$('session-menu');
+  btn.click();
+  await flush();
+  // Shift+Tab from the search box reaches the button: still open.
+  btn.focus();
+  blur(btn);
+  assert.equal(menu.classList.contains('hidden'), false, 'an element blur inside the pane keeps it open');
+  // Shift+Tab again leaves the webview: the page only sees its window blur.
+  blur(app.win);
+  assert.ok(menu.classList.contains('hidden'));
+  assert.equal(btn.getAttribute('aria-expanded'), 'false');
+  assert.equal(app.doc.activeElement, btn, 'focus is left alone (the workbench control has it)');
+  // A refresh landing afterwards does not reopen the menu or take focus.
+  await app.hooks.requestSessions();
+  assert.ok(menu.classList.contains('hidden'));
+  assert.equal(app.doc.activeElement, btn);
+
+  // Reopened, a refresh mid-navigation still keeps focus on its row.
+  btn.click();
+  await flush();
+  key(app.$('session-search'), 'ArrowDown');
+  key(app.doc.activeElement, 'ArrowDown');
+  const row = app.doc.activeElement.dataset.session;
+  await app.hooks.requestSessions();
+  assert.equal(menu.classList.contains('hidden'), false);
+  assert.equal(app.doc.activeElement.dataset.session, row);
+});
+
 test('a session that becomes active mid-browse is not lost from the pages', async () => {
   const all = manySessions(501);
   const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });

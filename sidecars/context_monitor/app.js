@@ -4047,10 +4047,17 @@
   });
   // Focus reaching anything outside the open picker closes it, leaving focus
   // there (its Escape key would be out of reach): Tab or Shift+Tab out of it,
-  // including focus wrapping around through the browser. Focus moving within
-  // it, or dropped to the page by a re-render, keeps it open.
+  // including focus wrapping around through the browser, and focus leaving
+  // the pane altogether (in VS Code, to the workbench around the webview,
+  // which only the pane's window sees as a blur). Focus moving within it, or
+  // dropped to the page by a re-render, keeps it open.
   document.addEventListener('focusin', (e) => {
     if (sessionMenu.classList.contains('hidden') || sessionBtn.parentElement.contains(e.target)) return;
+    closeMenus();
+  });
+  window.addEventListener?.('blur', (e) => {
+    // The window's own blur only (an element's does not bubble up to here).
+    if (e?.target?.nodeType || sessionMenu.classList.contains('hidden')) return;
     closeMenus();
   });
   // Keys work from the button, the search box and inside the open menu.
