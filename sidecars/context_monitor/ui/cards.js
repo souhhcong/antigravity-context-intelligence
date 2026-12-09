@@ -1,6 +1,5 @@
 // Shareable chart cards: building the SVG, rasterizing it and exporting it.
 
-// Collapsible sections
 // ---- Shareable chart cards ------------------------------------------------
 // Standalone SVGs built only from chart numbers and model names: never the
 // session title, conversation id, paths or file/tool labels. Every colour is

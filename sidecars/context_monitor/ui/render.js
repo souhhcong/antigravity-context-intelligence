@@ -147,26 +147,10 @@ function applySnapshot(data) {
   render(data);
 }
 
-window.sidecar?.onRefresh?.(() => {
-  state.etag = '';
-  poll();
-  requestSessions();
-});
-
 // Hosts that poll on their own (the VS Code extension, at its
 // pollIntervalMs setting) push each changed snapshot instead; the page then
 // runs no timer of its own and only fetches on load, refresh and re-show.
 const hostPushes = typeof window.sidecar?.onSnapshot === 'function';
-if (hostPushes) {
-  window.sidecar.onSnapshot((data) => {
-    state.contextSeq += 1;
-    try {
-      applySnapshot(data);
-    } catch {
-      // Keep last good render if a pushed snapshot fails to render.
-    }
-  });
-}
 
 function schedulePoll() {
   if (state.pollTimer) clearTimeout(state.pollTimer);

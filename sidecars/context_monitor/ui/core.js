@@ -421,6 +421,15 @@ function apiFetch() {
   return window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
 }
 
+/** Rejects with a TypeError ("timed out", read as unreachable) after `ms`. */
+function withTimeout(promise, ms) {
+  let timer = 0;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new TypeError('timed out')), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function fetchContext(convId, etag) {
   const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
   const q = new URLSearchParams();

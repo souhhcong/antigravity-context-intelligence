@@ -1,4 +1,4 @@
-// Hover tooltips, the test hooks, and the first poll. Loads last.
+// Hover tooltips, the test hooks, the host's push and refresh events, and the first poll. Loads last.
 
 // Hover tooltips for the selectable controls. Webview hosts (Antigravity's
 // side pane, the browser preview) don't reliably draw native `title`
@@ -119,6 +119,26 @@ if (window.__agyCtxTestHooks && typeof window.__agyCtxTestHooks === 'object') {
     resolveAutoLimit,
     showTip,
     hideTip,
+  });
+}
+
+// Host events are subscribed here, after every file has loaded: a push that
+// arrived while later files were still loading would reach functions not yet
+// defined. One that arrives before this is not lost: the poll below fetches.
+window.sidecar?.onRefresh?.(() => {
+  state.etag = '';
+  poll();
+  requestSessions();
+});
+
+if (hostPushes) {
+  window.sidecar.onSnapshot((data) => {
+    state.contextSeq += 1;
+    try {
+      applySnapshot(data);
+    } catch {
+      // Keep last good render if a pushed snapshot fails to render.
+    }
   });
 }
 
