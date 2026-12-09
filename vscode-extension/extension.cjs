@@ -559,19 +559,20 @@ function activate(context) {
   }
 
   /**
-   * What the pane's session picker shows: a page of recent sessions
-   * (`query.offset`, `query.limit`, or those matching `query.q`), the Auto
-   * one, and the pin.
+   * What the pane's session picker shows: a page of recent sessions (or of
+   * those matching `query.q`; `limit`, `cursor` and `since` as in
+   * listSessionChoices), the Auto one, and the pin.
    */
   function sessionList(parser, query) {
     const auto = parser.listRecentConversations({ limit: 1, excludeSubagents: true, budgetMs: SIBLING_BUDGET_MS })[0];
     const q = query && typeof query === 'object' ? query : {};
-    const { sessions, hasMore } = parser.listSessionChoices({
+    const page = parser.listSessionChoices({
       limit: q.limit,
-      offset: q.offset,
       query: typeof q.q === 'string' ? q.q : '',
+      cursor: q.cursor,
+      since: q.since,
     });
-    return { current: auto ? auto.id : '', pinned: pinnedConvId || '', sessions, hasMore };
+    return { current: auto ? auto.id : '', pinned: pinnedConvId || '', ...page };
   }
 
   function applyStatusBar(snap, sessionTitle = '') {

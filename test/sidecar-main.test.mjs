@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -198,36 +198,82 @@ test('/api/sessions pages past the first 20 sessions and searches all of them', 
   const paged = await api({ q: 'task number', limit: '5' });
   assert.deepEqual(paged.sessions.map((s) => s.id), ids.slice(0, 5));
   assert.equal(paged.hasMore, true);
-  const next = await api({ q: 'task number', limit: '5', offset: '5' });
+  const next = await api({ q: 'task number', limit: '5', cursor: `${paged.sessions[4].mtimeMs}:${ids[4]}`, since: paged.asOf });
   assert.deepEqual(next.sessions.map((s) => s.id), ids.slice(5, 10));
+  // Sessions written within the clock slack of the first page come back as
+  // `moved`; the picker already lists them.
+  assert.ok(next.moved.every((s) => ids.slice(0, 5).includes(s.id)));
 });
 
-test('/api/sessions pages through 501 sessions by offset, past the largest reply', async (t) => {
+/** Page through /api/sessions as the picker does: a cursor and `since` after the first page. */
+async function browseAll(api, { q = '', limit = '200', between = () => {} } = {}) {
+  const seen = [];
+  const pages = [];
+  let page = await api({ q, limit });
+  const since = page.asOf;
+  for (;;) {
+    pages.push(page);
+    const listed = new Set(seen);
+    // `moved` goes back at the top, as the picker puts it.
+    seen.unshift(...(page.moved || []).map((s) => s.id).filter((id) => !listed.has(id)));
+    seen.push(...page.sessions.map((s) => s.id).filter((id) => !listed.has(id)));
+    if (!page.hasMore) return { seen, pages };
+    await between(pages.length);
+    const last = page.sessions.at(-1);
+    page = await api({ q, limit, cursor: `${last.mtimeMs}:${last.id}`, since });
+  }
+}
+
+test('/api/sessions pages through 501 sessions with a cursor, past the largest reply', async (t) => {
   const { app, appData } = await loadSidecar(t);
   const api = app.apis.get('/api/sessions').fn;
   const ids = Array.from({ length: 501 }, (_, i) => `${String(i).padStart(8, '0')}-1111-2222-3333-444444444444`);
   const now = Date.now();
   ids.forEach((id, i) => {
     writeTranscript(appData, id, [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `Matching task ${i}` }]);
-    const at = new Date(now - i * 1000);
+    // Pairs share an mtime: ties go by id, the same on every call.
+    const at = new Date(now - 10_000 - Math.floor(i / 2) * 1000);
     utimesSync(join(appData, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'), at, at);
   });
 
-  // One reply holds at most 200; offsets reach the rest.
+  // One reply holds at most 200; the cursor reaches the rest.
   assert.equal((await api({ limit: '1000' })).sessions.length, 200);
-  for (const q of ['', 'matching']) {
-    const seen = [];
-    let page;
-    do {
-      page = await api({ q, limit: '200', offset: String(seen.length) });
-      seen.push(...page.sessions.map((s) => s.id));
-    } while (page.hasMore);
-    assert.deepEqual(seen, ids, `all 501 in order${q ? ' (search)' : ''}`);
-    assert.equal(page.sessions.length, 101);
+  for (const [q, limit] of [['', '200'], ['matching', '200'], ['', '7']]) {
+    const { seen, pages } = await browseAll(api, { q, limit });
+    assert.deepEqual(seen, ids, `all 501 in order (q=${q}, limit=${limit})`);
+    assert.equal(pages.at(-1).hasMore, false);
   }
-  const past = await api({ offset: '501' });
-  assert.deepEqual([past.sessions, past.hasMore], [[], false]);
-  assert.deepEqual((await api({ offset: 'junk', limit: '1' })).sessions.map((s) => s.id), [ids[0]], 'a bad offset starts at the top');
+  const bad = await api({ cursor: 'junk', limit: '1' });
+  assert.deepEqual(bad.sessions.map((s) => s.id), [ids[0]], 'a bad cursor starts at the top');
+});
+
+test('/api/sessions paging keeps a session that becomes active ahead of the cursor mid-browse', async (t) => {
+  const { app, appData } = await loadSidecar(t);
+  const api = app.apis.get('/api/sessions').fn;
+  const ids = Array.from({ length: 501 }, (_, i) => `${String(i).padStart(8, '0')}-1111-2222-3333-444444444444`);
+  const file = (id) => join(appData, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  const now = Date.now();
+  ids.forEach((id, i) => {
+    writeTranscript(appData, id, [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `Task ${i}` }]);
+    const at = new Date(now - 60_000 - i * 1000);
+    utimesSync(file(id), at, at);
+  });
+
+  // After the first page of 20, session 35 (not listed yet) is written to and
+  // sorts first; after the second, session 5 (listed) is too.
+  const touch = (id) => appendFileSync(file(id), JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'more' }) + '\n');
+  const { seen, pages } = await browseAll(api, {
+    limit: '20',
+    between: (n) => {
+      if (n === 1) touch(ids[35]);
+      if (n === 2) touch(ids[5]);
+    },
+  });
+  assert.equal(pages[1].moved.map((s) => s.id).includes(ids[35]), true, 'the next page reports it');
+  assert.equal(seen.length, 501, 'none skipped');
+  assert.equal(new Set(seen).size, 501, 'none twice');
+  assert.equal(seen[0], ids[35]);
+  assert.deepEqual(seen.slice(1), ids.filter((id) => id !== ids[35]));
 });
 
 test('/api/sessions finds an uppercase id from any case, and lists and searches the title of a replaced transcript', async (t) => {
@@ -251,9 +297,25 @@ test('/api/sessions finds an uppercase id from any case, and lists and searches 
   assert.deepEqual((await api({ q: 'replacement' })).sessions.map((s) => s.id), [UPPER]);
   assert.deepEqual((await api({ q: 'original' })).sessions, []);
 
-  // Rewritten in place (same inode, shorter): read again too.
-  writeFileSync(file, JSON.stringify(prompt('Short')) + '\n');
-  assert.deepEqual((await api({ q: 'short' })).sessions.map((s) => s.title), ['Short']);
+  // Rewritten in place (same inode), shorter, the same size, and longer,
+  // each read again; also after the file has sat untouched long enough for
+  // its title to be cached as settled, and with its mtime set back.
+  const rewrite = async (text) => {
+    const { mtime } = statSync(file);
+    writeFileSync(file, JSON.stringify(prompt(text)) + '\n');
+    utimesSync(file, mtime, mtime);
+    const listed = (await api({})).sessions.find((s) => s.id === UPPER);
+    assert.equal(listed.title, text, `listed as ${text}`);
+    assert.deepEqual((await api({ q: text.toLowerCase() })).sessions.map((s) => s.id), [UPPER], `found as ${text}`);
+  };
+  await rewrite('Short');
+  await rewrite('Shirt');
+  await rewrite('A much longer opening prompt than before');
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.equal((await api({ q: 'longer opening' })).sessions.length, 1, 'cached once settled');
+  await rewrite('B much longer opening prompt than before');
+  await rewrite('B much longer opening prompt than before, and then some');
+  assert.deepEqual((await api({ q: 'a much longer' })).sessions, [], 'no stale title');
 });
 
 // The last parser version before delegation counted only delegated execution

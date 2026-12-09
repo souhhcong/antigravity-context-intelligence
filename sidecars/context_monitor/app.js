@@ -76,18 +76,27 @@
     // Session picker: the id the user chose ('' = follow the current session),
     // the listed sessions, the host's current one, and whether the host keeps
     // the choice (the VS Code extension pins it, so its status bar agrees).
-    // The list holds the pages loaded so far, `sessionsLimit` sessions (or
-    // matches for `sessionsQuery`), fetched a page at a time by offset;
-    // `sessionsQuery`); `sessionsHasMore` says the host has more to show.
+    // The list holds the pages loaded so far (`sessionsLimit` sessions) for
+    // `sessionsListQuery`, the search they match; `sessionsQuery` is the one
+    // typed, which differs while its first page loads. `sessionsSince` is the
+    // host's `asOf` for the list, sent back with each later page, and
+    // `sessionsHasMore` says the host has more to show.
     pickedConv: '',
     sessions: [],
     sessionTitles: new Map(),
     sessionsLimit: SESSION_PAGE,
     sessionsQuery: '',
+    sessionsListQuery: '',
+    sessionsSince: null,
     sessionsHasMore: false,
     hostConvId: '',
     hostPinsSession: false,
+    // Refreshes and "Show more" pages are sequenced apart, so a page never
+    // overtakes a refresh. `sessionsGen` counts applied refreshes: a page
+    // asked for before one is dropped.
     sessionsSeq: 0,
+    sessionsMoreSeq: 0,
+    sessionsGen: 0,
     sessionsLoaded: false,
     etag: '',
     snapshot: null,
@@ -3686,8 +3695,8 @@
   // choice here and asks /api/context for that id; a host that answers with
   // `pinned` (the VS Code extension) keeps it itself and is told via POST.
   // The list starts at the newest SESSION_PAGE sessions; "Show more" asks for
-  // the next page (by offset, so any number of sessions can be reached) and
-  // the search box searches every session by title or id.
+  // the next page (after the last one listed, so any number of sessions can
+  // be reached) and the search box searches every session by title or id.
   // Hosts without the route never show the picker.
 
   const SESSION_NAV = '.session-opt, .session-more';
@@ -3766,18 +3775,21 @@
       const meta = [fmtAgo(s.mtimeMs), s.isSubagent ? 'subagent' : '', s.id === current ? 'current' : ''].filter(Boolean).join(' · ');
       sessionList.append(sessionOption(s.id, s.title || s.id.slice(0, 8), meta, s.id === state.pickedConv));
     }
-    if (!state.sessions.length && state.sessionsQuery) {
+    // While a new search's first page loads, the rows are still the last
+    // search's: say so, and offer no paging for them.
+    const searching = state.sessionsListQuery !== state.sessionsQuery;
+    if (searching || (!state.sessions.length && state.sessionsListQuery)) {
       const none = document.createElement('div');
       none.className = 'session-none';
-      none.textContent = 'No sessions match';
+      none.textContent = searching ? 'Searching…' : 'No sessions match';
       sessionList.append(none);
     }
-    if (state.sessionsHasMore) {
+    if (state.sessionsHasMore && !searching) {
       const more = document.createElement('button');
       more.type = 'button';
       more.className = 'session-more';
       more.setAttribute('role', 'menuitem');
-      more.textContent = state.sessionsQuery ? 'Show more matches' : 'Show older sessions';
+      more.textContent = state.sessionsListQuery ? 'Show more matches' : 'Show older sessions';
       sessionList.append(more);
     }
     if (focusedKey === null) return;
@@ -3795,25 +3807,36 @@
 
   /**
    * Apply a reply from /api/sessions. A refresh (`refreshed` sessions from the
-   * top) replaces the list, keeping pages loaded past what it covered; a
-   * "Show more" page (`append`) is added to the end, without sessions already
-   * listed (one may have moved down a place since the last page).
+   * top, for `query`) replaces the list, keeping pages loaded past what it
+   * covered when the search is the same. A "Show more" page (`append`) goes
+   * at the end, and the sessions written since the list was loaded (`moved`)
+   * that it lacks go at the top, where they now belong: paging never loses
+   * one that became active mid-browse. Returns the page's new sessions.
    */
-  function applySessions(data, { refreshed = Infinity, append = false } = {}) {
+  function applySessions(data, { refreshed = Infinity, query = state.sessionsQuery, append = false } = {}) {
     if (!data || typeof data !== 'object' || !Array.isArray(data.sessions)) return [];
     const fresh = sessionEntries(data);
     let added = fresh;
     if (append) {
       const listed = new Set(state.sessions.map((s) => s.id));
       added = fresh.filter((s) => !listed.has(s.id));
-      state.sessions = state.sessions.concat(added);
+      for (const s of added) listed.add(s.id);
+      const moved = Array.isArray(data.moved) ? sessionEntries({ sessions: data.moved }) : [];
+      const movedIn = moved.filter((s) => !listed.has(s.id));
+      state.sessions = movedIn.concat(state.sessions, added);
       state.sessionsHasMore = data.hasMore === true;
-    } else if (data.hasMore === true && state.sessionsLimit > refreshed) {
-      const ids = new Set(fresh.map((s) => s.id));
-      state.sessions = fresh.concat(state.sessions.slice(fresh.length).filter((s) => !ids.has(s.id)));
     } else {
-      state.sessions = fresh;
-      state.sessionsHasMore = data.hasMore === true;
+      state.sessionsGen += 1;
+      if (data.hasMore === true && query === state.sessionsListQuery && state.sessionsLimit > refreshed) {
+        // Pages past this refresh stay, with the paging state they came with.
+        const ids = new Set(fresh.map((s) => s.id));
+        state.sessions = fresh.concat(state.sessions.slice(fresh.length).filter((s) => !ids.has(s.id)));
+      } else {
+        state.sessions = fresh;
+        state.sessionsHasMore = data.hasMore === true;
+        state.sessionsSince = Number.isFinite(data.asOf) ? data.asOf : null;
+      }
+      state.sessionsListQuery = query;
     }
     state.hostConvId = typeof data.current === 'string' ? data.current : '';
     if (typeof data.pinned === 'string') {
@@ -3832,24 +3855,23 @@
     return added;
   }
 
-  /** One page of the list: `limit` sessions after `offset`, or matches for the search. */
-  function sessionsUrl(offset, limit) {
+  /** One request's URL: `limit` sessions matching `query`, after `cursor` and untouched since `since` when given. */
+  function sessionsUrl({ limit, query, cursor = '', since = null }) {
     const q = new URLSearchParams();
-    if (offset > 0) q.set('offset', String(offset));
     q.set('limit', String(limit));
-    if (state.sessionsQuery) q.set('q', state.sessionsQuery);
+    if (query) q.set('q', query);
+    if (cursor) q.set('cursor', cursor);
+    if (since !== null) q.set('since', String(since));
     return `/api/sessions?${q.toString()}`;
   }
 
-  /** Fetch /api/sessions; null for a host without the route, or a reply overtaken by a newer request. */
+  /** Fetch /api/sessions; null for a host without the route or a failed request. */
   async function fetchSessions(url, init) {
-    const seq = ++state.sessionsSeq;
     try {
       // No deadline: nothing waits on this, and a newer request supersedes it.
       const res = await apiFetch()(url, init);
       if (!res.ok) return null;
-      const data = await res.json();
-      return seq === state.sessionsSeq ? data : null;
+      return await res.json();
     } catch {
       // Keep the last list; a host without the route keeps the picker hidden.
       return null;
@@ -3857,17 +3879,20 @@
   }
 
   /**
-   * Refresh the list from the top (GET, or POST a new pin): the sessions
-   * loaded so far, up to one reply's worth.
+   * Refresh the list from the top (GET, or POST a new pin) for the search
+   * typed: the sessions loaded so far, up to one reply's worth. A reply
+   * overtaken by a newer refresh is dropped.
    */
   async function requestSessions(pinned) {
+    const seq = ++state.sessionsSeq;
+    const query = state.sessionsQuery;
     const init =
       pinned === undefined
         ? { method: 'GET' }
         : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pinned }) };
     const limit = Math.min(SESSION_REPLY_MAX, Math.max(SESSION_PAGE, state.sessionsLimit));
-    const data = await fetchSessions(sessionsUrl(0, limit), init);
-    if (data) applySessions(data, { refreshed: limit });
+    const data = await fetchSessions(sessionsUrl({ limit, query }), init);
+    if (data && seq === state.sessionsSeq) applySessions(data, { refreshed: limit, query });
   }
 
   /** Back to the first page of all sessions (the menu opens and closes on it). */
@@ -3890,15 +3915,28 @@
   }
 
   /**
-   * Load the next page after the sessions listed. Keyboard focus in the list
-   * (on the "Show more" row) moves to the first session it adds, so the new
-   * entries are next rather than back above the row.
+   * Load the page after the last session listed, for the search the rows
+   * match (none while another search's first page loads). Keyboard focus in
+   * the list (on the "Show more" row) moves to the first session it adds, so
+   * the new entries are next rather than back above the row.
    */
   async function showMoreSessions() {
-    const query = state.sessionsQuery;
-    const data = await fetchSessions(sessionsUrl(state.sessions.length, SESSION_PAGE), { method: 'GET' });
-    // Dropped if the search changed or the menu closed meanwhile.
-    if (!data || query !== state.sessionsQuery || sessionMenu.classList.contains('hidden')) return;
+    const query = state.sessionsListQuery;
+    if (query !== state.sessionsQuery || !state.sessionsHasMore) return;
+    const last = state.sessions.at(-1);
+    const seq = ++state.sessionsMoreSeq;
+    const gen = state.sessionsGen;
+    const url = sessionsUrl({
+      limit: SESSION_PAGE,
+      query,
+      cursor: last ? `${last.mtimeMs}:${last.id}` : '',
+      since: state.sessionsSince,
+    });
+    const data = await fetchSessions(url, { method: 'GET' });
+    // Dropped if overtaken by another page or a refresh, if the search
+    // changed, or if the menu closed meanwhile.
+    const stale = seq !== state.sessionsMoreSeq || gen !== state.sessionsGen || query !== state.sessionsQuery;
+    if (!data || stale || sessionMenu.classList.contains('hidden')) return;
     const hadFocus = sessionList.contains(document.activeElement);
     state.sessionsLimit += SESSION_PAGE;
     const added = applySessions(data, { append: true });
@@ -3934,6 +3972,7 @@
       if (q === state.sessionsQuery) return;
       state.sessionsQuery = q;
       state.sessionsLimit = SESSION_PAGE;
+      renderSessionMenu();
       requestSessions();
     }, SESSION_SEARCH_DEBOUNCE_MS);
   });
@@ -4703,6 +4742,7 @@
       checkUpdates,
       requestSessions,
       selectSession,
+      showMoreSessions,
       runPluginUpdate,
       resolveAutoLimit,
       showTip,
