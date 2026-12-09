@@ -18,10 +18,14 @@ test('normalizeStep passes a well-formed step through as the same object', () =>
   assert.equal(normalizeStep(step), step);
 });
 
-test('normalizeStep rejects anything but a JSON object', () => {
-  for (const v of [null, undefined, 'PLANNER_RESPONSE', 42, true, [], [{ type: 'PLANNER_RESPONSE' }]]) {
-    assert.equal(normalizeStep(v), null, JSON.stringify(v));
+test('a line that is JSON but not an object becomes an empty step and is counted', () => {
+  clearParserCaches();
+  const values = [null, 'PLANNER_RESPONSE', 42, true, [], [{ type: 'PLANNER_RESPONSE' }]];
+  for (const v of values) {
+    assert.deepEqual(normalizeStep(v), {}, JSON.stringify(v));
   }
+  assert.deepEqual(stepFieldDrops(), { step: values.length });
+  clearParserCaches();
 });
 
 test('normalizeStep drops known fields of the wrong type, keeps the rest, and counts each drop', () => {
@@ -103,7 +107,7 @@ test('a model that is not a string reads as absent: the turn keeps the session m
     ].join('\n'),
     1024,
   );
-  assert.equal(res.turnCount, 2, 'the JSON array line is not a step');
+  assert.equal(res.turnCount, 2, 'the JSON array line is not a turn');
   assert.deepEqual(
     res.turns.map((t) => t.model),
     ['gemini-4-neon-high', 'gemini-4-neon-high'],
@@ -112,4 +116,47 @@ test('a model that is not a string reads as absent: the turn keeps the session m
   assert.equal(res.turns[1].cacheEvent, null);
   assert.equal(res.modelName, 'Gemini 4 Neon');
   assert.equal(res.currentContext, 10_500);
+});
+
+test('a JSON array line keeps its result slot, so later results pair with the right calls', () => {
+  const child = 'dddddddd-1111-2222-3333-444444444444';
+  const lines = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      input_tokens: 10_000,
+      cache_read_tokens: 0,
+      output_tokens: 50,
+      tool_calls: [{ name: 'view_file', args: { AbsolutePath: '/a.mjs' } }, { name: 'invoke_subagent', args: { Role: 'Checker' } }],
+    }),
+    JSON.stringify([{ type: 'VIEW_FILE', content: 'the first result, logged as an array' }]),
+    JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{ "conversationId": "${child}" }` }),
+  ];
+  const res = parseTranscript(lines.join('\n'), 4096);
+  assert.deepEqual(
+    res.subagentLinks.map((l) => l.id),
+    [child],
+  );
+});
+
+test('a turn with no usable model runs its own phase\'s model, not the other phase\'s', () => {
+  const turn = (i, model, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: 10_000 + i, cache_read_tokens: 0, output_tokens: 10, ...extra });
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' }),
+      turn(1, 'gemini-4-neon-high', { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      JSON.stringify({ step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'plan approved' }),
+      // The executor hands back to the planner...
+      turn(3, 'gemini-4-hydrogen-high', { tool_calls: [{ name: 'enter_plan_mode' }] }),
+      // ...whose next turn has a model that is not a string.
+      turn(4, { id: 'gemini-4-neon-high' }),
+    ].join('\n'),
+  );
+  assert.deepEqual(
+    res.turns.map((t) => t.model),
+    ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-4-neon-high'],
+  );
 });

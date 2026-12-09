@@ -34,7 +34,7 @@ import { basename, dirname, join, resolve } from 'node:path';
  * @property {number} [output_tokens]
  * @property {unknown} [content]
  * @property {unknown} [thinking] The model's reasoning text, when recorded.
- * @property {unknown[]} [media] Attached images and files.
+ * @property {unknown} [media] Attached images and files (an array when well-formed; not validated).
  * @property {ToolCall[]} [tool_calls]
  */
 
@@ -3526,8 +3526,10 @@ function isValidToolCall(tc) {
 }
 
 /**
- * A parsed transcript line as a TranscriptStep, or null when it is not a JSON
- * object. A known field holding the wrong type (a string token count, a model
+ * A parsed transcript line as a TranscriptStep. A line that is valid JSON but
+ * not an object (an array, a number) becomes an empty step `{}`: every line
+ * is one logged step, and results pair with calls by position, so it keeps its
+ * place. A known field holding the wrong type (a string token count, a model
  * that is not a string) is removed, so every reader sees it as absent
  * instead of each guessing on its own. A tool call that is not an object
  * becomes `{}`, and one with a non-string name loses the name: results pair
@@ -3536,10 +3538,13 @@ function isValidToolCall(tc) {
  * is removed. Removals are counted (stepFieldDrops()), so a
  * change in Antigravity's format shows up there instead of as odd numbers.
  * @param {unknown} obj
- * @returns {TranscriptStep | null}
+ * @returns {TranscriptStep}
  */
 export function normalizeStep(obj) {
-  if (!isPlainObject(obj)) return null;
+  if (!isPlainObject(obj)) {
+    droppedStepFields.step = (droppedStepFields.step || 0) + 1;
+    return {};
+  }
   const raw = /** @type {{ [key: string]: unknown }} */ (obj);
   /** @type {{ [key: string]: unknown }} */
   let step = raw;
@@ -3939,6 +3944,9 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
         plannerModel = step.model;
       }
     }
+    // A turn with no usable model ran its phase's model: in plan/execute
+    // sessions the last model overall may be the other phase's.
+    const turnModel = (inExecutionPhase ? executorModel : plannerModel) || rawModel;
 
     const prevStep = !pendingCheckpoint && prevTurnIdx >= 0 ? steps[prevTurnIdx] : null;
     const prevToolCalls = Array.isArray(prevStep?.tool_calls) ? prevStep.tool_calls : [];
@@ -4144,12 +4152,12 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
         }
       }
     } else {
-      const sameModel = !prevModel || (step.model || rawModel) === prevModel;
+      const sameModel = !prevModel || turnModel === prevModel;
       // Without a checkpoint only a large shrink of the model's own context
       // means compaction. A small drop is the same conversation (a cold cache
       // on it is an ordinary cache miss, attributed below), and a drop on a
       // hand-off to another model is just that model's smaller context.
-      const before = sameModel ? prevCtx : lastCtxByModel.get(normalizeModelKey(step.model || rawModel));
+      const before = sameModel ? prevCtx : lastCtxByModel.get(normalizeModelKey(turnModel));
       compacted = before != null && ctx < before * COMPACTION_SHRINK;
       if (compacted) compactBefore = before;
       buckets.systemPrompt = Math.min(buckets.systemPrompt, ctx);
@@ -4206,7 +4214,6 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
     }
     roi.endTurn(turnNumber);
 
-    const turnModel = step.model || rawModel;
     const turnModelName = formatModelName(turnModel);
     const turnModelKey = normalizeModelKey(turnModel);
     const turnEffort = extractModelEffort(turnModel);
