@@ -3947,6 +3947,8 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
     // A turn with no usable model ran its phase's model: in plan/execute
     // sessions the last model overall may be the other phase's.
     const turnModel = (inExecutionPhase ? executorModel : plannerModel) || rawModel;
+    // The latest turn's model is the session's active one (cache profile, header).
+    rawModel = turnModel;
 
     const prevStep = !pendingCheckpoint && prevTurnIdx >= 0 ? steps[prevTurnIdx] : null;
     const prevToolCalls = Array.isArray(prevStep?.tool_calls) ? prevStep.tool_calls : [];

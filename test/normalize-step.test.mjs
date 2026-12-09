@@ -159,4 +159,6 @@ test('a turn with no usable model runs its own phase\'s model, not the other pha
     res.turns.map((t) => t.model),
     ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-4-neon-high'],
   );
+  // The session's active model follows: the pane picks the cache profile by it.
+  assert.equal(res.rawModel, 'gemini-4-neon-high');
 });
