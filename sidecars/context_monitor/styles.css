@@ -1531,6 +1531,22 @@ button.waste-row:focus-visible {
   padding-top: 6px;
 }
 
+/* Narrow sidebars (up to ~340px): the four tabs need less space between them
+   to fit, more so with wider fallback fonts (Linux, no Google Sans). */
+@media (max-width: 340px) {
+  .tabs {
+    gap: 8px;
+  }
+
+  .tab {
+    font-size: 12px;
+  }
+
+  .tab-badge {
+    padding: 1px 5px;
+  }
+}
+
 /* Slim sidebars (~220–280px): tighter gutters so tabs, rows and menus fit. */
 @media (max-width: 280px) {
   /* The check icon carries the feedback; keep the words for screen readers only. */
@@ -1553,18 +1569,6 @@ button.waste-row:focus-visible {
 
   .panel {
     padding: 12px 10px 16px;
-  }
-
-  .tabs {
-    gap: 8px;
-  }
-
-  .tab {
-    font-size: 12px;
-  }
-
-  .tab-badge {
-    padding: 1px 5px;
   }
 
   .compact-row,

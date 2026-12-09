@@ -1,17 +1,20 @@
 {
   "name": "antigravity-context-monitor-dev",
   "private": true,
-  "description": "Dev tooling only (lint, typecheck). The plugin, CLI and extension have no runtime dependencies.",
+  "description": "Dev tooling only (lint, typecheck, browser tests). The plugin, CLI and extension have no runtime dependencies.",
   "scripts": {
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "typecheck": "tsc -p .",
     "test": "node --test",
     "test:bench": "node --test bench/bench.suite.mjs",
-    "test:all": "npm test && npm run test:bench"
+    "test:all": "npm test && npm run test:bench",
+    "test:e2e": "playwright test"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.65.2",
     "@types/node": "^22.20.7",
     "eslint": "^10.16.0",
     "globals": "^17.15.0",

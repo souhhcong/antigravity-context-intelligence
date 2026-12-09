@@ -41,6 +41,13 @@ export default [
     },
   },
   {
+    // Playwright tests run in Node but pass callbacks that run in the page.
+    files: ['e2e/**/*.mjs', 'playwright.config.mjs'],
+    languageOptions: {
+      globals: { ...globals.nodeBuiltin, ...globals.browser },
+    },
+  },
+  {
     rules: {
       'comma-spacing': 'error',
       // The code deliberately writes `let x = fallback; try { x = … } catch { x = fallback }`
