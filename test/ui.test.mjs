@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { buildSurvivalSummary, parseTranscript } from '../sidecars/context_monitor/parser.mjs';
+import { buildSurvivalSummary, pageSessionChoices, parseTranscript } from '../sidecars/context_monitor/parser.mjs';
 import { bootApp, flush, key, pointer, texts } from './helpers/dom.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
@@ -1803,6 +1803,7 @@ test('a host that pushes snapshots replaces the page poll loop', async () => {
         host: 'vscode',
         fetch: async (url) => {
           if (url.startsWith('/api/beta-config')) return { ok: true, status: 200, json: async () => ({}) };
+          if (url.startsWith('/api/sessions')) return { ok: false, status: 404, json: async () => ({}) };
           requests.push(url);
           return { ok: true, status: 200, json: async () => structuredClone(first) };
         },
@@ -2064,4 +2065,769 @@ test('hovering a selectable control shows its title in the in-page tooltip, then
   assert.equal(row.title, rowTitle);
   assert.equal(app.timeouts.length, before);
   assert.equal(tip.hidden, true);
+});
+
+const OTHER = 'bbbbbbbb-1111-2222-3333-444444444444';
+const CHILD = 'cccccccc-1111-2222-3333-444444444444';
+
+function sessionList(extra = {}) {
+  const now = Date.now();
+  return {
+    current: CONV,
+    sessions: [
+      { id: CHILD, title: 'Check the build', mtimeMs: now - 30_000, isSubagent: true },
+      { id: CONV, title: 'Refactor the parser', mtimeMs: now - 5 * 60_000, isSubagent: false },
+      { id: OTHER, title: 'Write release notes', mtimeMs: now - 3 * 3_600_000, isSubagent: false },
+    ],
+    ...extra,
+  };
+}
+
+function sessionOpts(app) {
+  return app.$('session-menu').querySelectorAll('.session-opt').map((o) => ({
+    id: o.dataset.session,
+    title: o.querySelector('.session-opt-title').textContent,
+    meta: o.querySelector('.session-opt-meta').textContent,
+    active: o.classList.contains('active'),
+  }));
+}
+
+test('the session picker stays hidden on a host without /api/sessions', async () => {
+  const app = await bootApp({ snapshot: snap() });
+  assert.equal(app.sessionRequests.length, 1);
+  assert.ok(app.$('session-bar').classList.contains('hidden'));
+});
+
+test('the session picker lists recent sessions and tracks the chosen one until reset to the current session', async () => {
+  const app = await bootApp({
+    sessions: sessionList(),
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  assert.equal(app.$('session-bar').classList.contains('hidden'), false);
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+
+  app.$('session-btn').click();
+  await flush();
+  assert.equal(app.$('session-menu').classList.contains('hidden'), false);
+  assert.equal(app.$('session-btn').getAttribute('aria-expanded'), 'true');
+  assert.equal(app.sessionRequests.length, 2, 'opening the menu refreshes the list');
+  assert.deepEqual(sessionOpts(app), [
+    { id: '', title: 'Follow current session', meta: 'Refactor the parser', active: true },
+    { id: CHILD, title: 'Check the build', meta: 'just now · subagent', active: false },
+    { id: CONV, title: 'Refactor the parser', meta: '5m ago · current', active: false },
+    { id: OTHER, title: 'Write release notes', meta: '3h ago', active: false },
+  ]);
+
+  const opt = app.$('session-menu').querySelectorAll('.session-opt').find((o) => o.dataset.session === OTHER);
+  opt.click();
+  await flush();
+  assert.ok(app.$('session-menu').classList.contains('hidden'));
+  assert.equal(app.requests.at(-1).conversationId, OTHER, 'the pane asks for the chosen session');
+  assert.equal(app.hooks.state.resolvedConvId, OTHER);
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.ok(app.$('session-kind').classList.contains('pinned'));
+  assert.equal(app.$('session-label').textContent, 'Write release notes');
+  await app.pollNow();
+  assert.equal(app.requests.at(-1).conversationId, OTHER, 'later polls keep the choice');
+  assert.equal(app.sessionRequests.every((r) => r.method === 'GET'), true, 'the sidecar keeps the choice in the pane');
+
+  app.$('session-btn').click();
+  await flush();
+  assert.deepEqual(
+    sessionOpts(app).filter((o) => o.active).map((o) => o.id),
+    [OTHER],
+  );
+  app.$('session-menu').querySelectorAll('.session-opt')[0].click();
+  await flush();
+  assert.equal(app.requests.at(-1).conversationId, CONV, 'reset follows the current session again');
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+});
+
+test('the session menu works from the keyboard, and Escape or a click elsewhere closes it', async () => {
+  const app = await bootApp({ snapshot: snap(), sessions: sessionList() });
+  const btn = app.$('session-btn');
+  btn.click();
+  // Escape right after opening, with focus still on the button.
+  key(btn, 'Escape');
+  assert.ok(app.$('session-menu').classList.contains('hidden'));
+  assert.equal(btn.getAttribute('aria-expanded'), 'false');
+
+  btn.click();
+  key(btn, 'ArrowDown');
+  const opts = app.$('session-menu').querySelectorAll('.session-opt');
+  assert.equal(app.doc.activeElement, opts[0]);
+  key(opts[0], 'ArrowDown');
+  assert.equal(app.doc.activeElement, opts[1]);
+  key(opts[1], 'ArrowUp');
+  key(opts[0], 'ArrowUp');
+  assert.equal(app.doc.activeElement, opts.at(-1), 'wraps around');
+  key(opts.at(-1), 'Escape');
+  assert.ok(app.$('session-menu').classList.contains('hidden'));
+  assert.equal(app.doc.activeElement, btn, 'focus goes back to the button');
+
+  app.$('session-btn').click();
+  assert.equal(app.$('session-menu').classList.contains('hidden'), false);
+  app.$('tabbtn-history').click();
+  assert.ok(app.$('session-menu').classList.contains('hidden'));
+});
+
+test('on a host that keeps the pin (VS Code), the picker shows it and sends changes to the host', async () => {
+  let pinned = OTHER;
+  const app = await bootApp({
+    host: 'vscode',
+    sessions: (req) => {
+      if (req.method === 'POST') pinned = req.body.pinned;
+      return sessionList({ pinned });
+    },
+    respond: () => snap({ conversationId: pinned || CONV }),
+  });
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.equal(app.$('session-label').textContent, 'Write release notes');
+
+  app.$('session-btn').click();
+  await flush();
+  app.$('session-menu').querySelectorAll('.session-opt')[0].click();
+  await flush();
+  assert.deepEqual(app.sessionRequests.filter((r) => r.method === 'POST').map((r) => r.body), [{ pinned: '' }]);
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.hooks.state.resolvedConvId, CONV);
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+
+  // The host's own Select Session command moves the pin: the next snapshot
+  // for another session refreshes the list and the picker follows.
+  pinned = CHILD;
+  app.hooks.applySnapshot(snap({ conversationId: CHILD }));
+  await flush();
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.equal(app.$('session-label').textContent, 'Check the build');
+});
+
+test('a session list refresh landing mid-navigation keeps keyboard focus in the menu', async () => {
+  let hold = null;
+  const app = await bootApp({
+    snapshot: snap(),
+    sessions: () => {
+      if (!hold) return sessionList();
+      return new Promise((resolve) => {
+        hold.resolve = resolve;
+      });
+    },
+  });
+  const btn = app.$('session-btn');
+  const focusedId = () => app.doc.activeElement?.dataset?.session;
+  const opts = () => app.$('session-menu').querySelectorAll('.session-opt');
+
+  // Opening asks for a fresh list; it is held back while the user navigates.
+  hold = {};
+  btn.click();
+  await flush();
+  key(btn, 'ArrowDown');
+  key(opts()[0], 'ArrowDown');
+  assert.equal(focusedId(), CHILD);
+  const before = opts()[1];
+
+  hold.resolve(sessionList());
+  await flush();
+  assert.notEqual(opts()[1], before, 'the menu was rebuilt');
+  assert.equal(focusedId(), CHILD, 'focus stays on the same session');
+  key(app.doc.activeElement, 'ArrowDown');
+  assert.equal(focusedId(), CONV, 'navigation carries on');
+
+  // The focused session drops out of the list: focus moves to a remaining option.
+  hold = {};
+  btn.click();
+  btn.click();
+  await flush();
+  key(btn, 'ArrowUp');
+  assert.equal(focusedId(), OTHER);
+  const shorter = sessionList();
+  shorter.sessions = shorter.sessions.filter((s) => s.id !== OTHER);
+  hold.resolve(shorter);
+  await flush();
+  assert.equal(app.doc.activeElement, opts().at(-1));
+  assert.equal(focusedId(), CONV);
+  assert.equal(app.$('session-menu').classList.contains('hidden'), false);
+});
+
+test('a host refresh shows a pin change that keeps the same session (VS Code toolbar)', async () => {
+  let pinned = '';
+  const app = await bootApp({
+    host: 'vscode',
+    sessions: () => sessionList({ pinned }),
+    respond: () => snap({ conversationId: CONV }),
+  });
+  assert.equal(app.$('session-kind').textContent, 'Current');
+
+  // The toolbar pins the session Auto is already on: same snapshot, new mode.
+  pinned = CONV;
+  await app.hostRefresh();
+  assert.equal(app.hooks.state.resolvedConvId, CONV);
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+
+  // ...and back to Auto while that session is still the latest.
+  pinned = '';
+  await app.hostRefresh();
+  assert.equal(app.$('session-kind').textContent, 'Current');
+});
+
+test('a sidecar with the current session only in its config loads it on boot and on reset', async () => {
+  // Antigravity hands the id to the server (app.config) but not to the page.
+  const app = await bootApp({
+    search: '',
+    sessions: sessionList(),
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  await flush();
+  assert.equal(app.requests.at(-1)?.conversationId, CONV, 'the pane asks for the reported current session');
+  assert.equal(app.hooks.state.resolvedConvId, CONV);
+  assert.equal(app.hooks.state.snapshot?.currentContext, 40_000, 'the overview shows its data');
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+
+  app.$('session-btn').click();
+  await flush();
+  app.$('session-menu').querySelectorAll('.session-opt').find((o) => o.dataset.session === OTHER).click();
+  await flush();
+  assert.equal(app.hooks.state.resolvedConvId, OTHER);
+  assert.equal(app.$('session-label').textContent, 'Write release notes');
+
+  app.$('session-btn').click();
+  await flush();
+  app.$('session-menu').querySelectorAll('.session-opt')[0].click();
+  await flush();
+  assert.equal(app.requests.at(-1).conversationId, CONV, 'Follow current session goes back to it');
+  assert.equal(app.hooks.state.resolvedConvId, CONV);
+  assert.equal(app.hooks.state.snapshot?.conversationId, CONV);
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.$('session-label').textContent, 'Refactor the parser');
+  await app.pollNow();
+  assert.equal(app.requests.at(-1).conversationId, CONV, 'later polls stay on it');
+});
+
+/**
+ * A host's /api/sessions over `all` (whose mtimes a test may move), paged by
+ * the parser's own pageSessionChoices as both hosts do.
+ */
+function pagedSessions(all, current = all[0].id) {
+  return (req) => {
+    const sorted = [...all].sort((a, b) => b.mtimeMs - a.mtimeMs || (a.id < b.id ? -1 : 1));
+    const { limit, q: query, cursor, since, movedAfter } = req.query;
+    const page = pageSessionChoices(sorted, { limit, query, cursor, since, movedAfter });
+    return { current, ...page, asOf: Date.now() - 2000 };
+  };
+}
+
+/** The cursor a "Show more" sends: the last session listed. */
+const cursorOf = (s) => `${s.mtimeMs}:${s.id}`;
+
+function manySessions(n, title = (i) => `Task ${i}`) {
+  // Ten minutes back, so none counts as just written.
+  const now = Date.now() - 600_000;
+  return Array.from({ length: n }, (_, i) => ({
+    id: `${String(i).padStart(8, '0')}-1111-2222-3333-444444444444`,
+    title: title(i),
+    mtimeMs: now - i * 60_000,
+    isSubagent: false,
+  }));
+}
+
+test('the session picker pages through every session, moving focus to each new page', async () => {
+  // 501 sessions: past the 200 one reply may hold, 26 pages of 20.
+  const all = manySessions(501, (i) => (i === 500 ? 'Archived migration' : `Task ${i}`));
+  const LAST = all[500].id;
+  const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+
+  app.$('session-btn').click();
+  await flush();
+  assert.equal(app.doc.activeElement, app.$('session-search'), 'opening the menu focuses the search box');
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20' });
+  assert.deepEqual(ids(), all.slice(0, 20).map((s) => s.id));
+  assert.equal(more().textContent, 'Show older sessions');
+
+  // Each "Show more" asks for the page after the last session listed;
+  // keyboard focus on the row moves to the first session it added.
+  key(app.$('session-search'), 'ArrowUp');
+  assert.equal(app.doc.activeElement, more());
+  const since = String(app.hooks.state.sessionsSince);
+  for (let page = 1; more() && page < 40; page++) {
+    more().focus();
+    more().click();
+    await flush();
+    assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20', cursor: cursorOf(all[page * 20 - 1]), since });
+    assert.equal(ids().length, Math.min(501, (page + 1) * 20));
+    assert.equal(app.doc.activeElement.dataset.session, all[page * 20].id, `focus on the first session of page ${page + 1}`);
+  }
+  assert.deepEqual(ids(), all.map((s) => s.id), 'all 501, in order, once each');
+  assert.equal(more(), null, 'no Show more after the last page');
+
+  // A routine refresh keeps focus where it is and only asks for what was
+  // written since, keeping where paging stands.
+  key(app.doc.activeElement, 'ArrowUp');
+  const focused = app.doc.activeElement.dataset.session;
+  await app.hooks.requestSessions();
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '0', cursor: cursorOf(all[500]), since });
+  assert.equal(ids().length, 501, 'pages past the refresh stay listed');
+  assert.equal(app.doc.activeElement.dataset.session, focused);
+  assert.equal(more(), null);
+
+  // The last session can be picked.
+  app.$('session-menu').querySelectorAll('.session-opt').find((o) => o.dataset.session === LAST).click();
+  await flush();
+  assert.equal(app.requests.at(-1).conversationId, LAST);
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.equal(app.$('session-label').textContent, 'Archived migration');
+
+  // Reopening starts from the first page again; the pin keeps its title though
+  // it is not listed there.
+  app.$('session-btn').click();
+  await flush();
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20' });
+  assert.equal(ids().length, 20);
+  assert.ok(more());
+  assert.equal(app.$('session-label').textContent, 'Archived migration');
+});
+
+test('Show more leaves focus alone when it is elsewhere, and a page that lands after the menu closed is dropped', async () => {
+  let hold = null;
+  const page = pagedSessions(manySessions(45));
+  const app = await bootApp({
+    sessions: (req) => (hold ? new Promise((resolve) => (hold.resolve = () => resolve(page(req)))) : page(req)),
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  app.$('session-btn').click();
+  await flush();
+  more().click();
+  await flush();
+  assert.equal(app.doc.activeElement, app.$('session-search'), 'focus stays in the search box');
+  assert.equal(sessionOpts(app).length, 41);
+
+  hold = {};
+  more().click();
+  key(app.$('session-search'), 'Escape');
+  hold.resolve();
+  hold = null;
+  await flush();
+  app.$('session-btn').click();
+  await flush();
+  assert.equal(sessionOpts(app).length, 21, 'the late page was not added to the reopened menu');
+});
+
+test('the session search reaches every session by title or id, any case, and pages its matches', async () => {
+  const all = manySessions(260, (i) => (i % 2 ? `Odd task ${i}` : `Even task ${i}`));
+  all[259].id = 'ABCDEF44-1111-2222-3333-444444444444';
+  const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const search = app.$('session-search');
+  const type = async (text) => {
+    search.value = text;
+    search.dispatchEvent({ type: 'input' });
+    app.timeouts.at(-1).fn();
+    await flush();
+  };
+  app.$('session-btn').click();
+  await flush();
+
+  // After a short pause in typing.
+  await type('abcdef44');
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20', q: 'abcdef44' });
+  assert.deepEqual(ids(), [all[259].id]);
+  key(search, 'ArrowDown');
+  assert.equal(app.doc.activeElement, app.$('session-menu').querySelectorAll('.session-opt')[0]);
+
+  // 130 matches: Show more pages through them.
+  await type('odd');
+  assert.equal(app.$('session-menu').querySelector('.session-more').textContent, 'Show more matches');
+  for (let i = 0; app.$('session-menu').querySelector('.session-more') && i < 20; i++) {
+    app.$('session-menu').querySelector('.session-more').click();
+    await flush();
+  }
+  assert.deepEqual(app.sessionRequests.at(-1).query, {
+    limit: '20',
+    q: 'odd',
+    cursor: cursorOf(all[239]),
+    since: String(app.hooks.state.sessionsSince),
+  });
+  assert.deepEqual(ids(), all.filter((_, i) => i % 2).map((s) => s.id));
+
+  await type('nothing like this');
+  assert.deepEqual(ids(), []);
+  assert.equal(app.$('session-menu').querySelector('.session-none').textContent, 'No sessions match');
+
+  // Closing drops the search, so background refreshes list the first page.
+  key(search, 'Escape');
+  assert.equal(search.value, '');
+  assert.equal(app.hooks.state.sessionsQuery, '');
+  await app.hooks.requestSessions();
+  assert.deepEqual(app.sessionRequests.at(-1).query, { limit: '20' });
+});
+
+test('paging and refreshing a search drop rows that were deleted or no longer match, keeping the rest and where paging stands', async () => {
+  const all = manySessions(90, (i) => (i % 2 ? `Odd task ${i}` : `Even task ${i}`));
+  const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  const search = app.$('session-search');
+  app.$('session-btn').click();
+  await flush();
+  search.value = 'odd';
+  search.dispatchEvent({ type: 'input' });
+  app.timeouts.at(-1).fn();
+  await flush();
+  more().click();
+  await flush();
+  const odd = all.filter((_, i) => i % 2);
+  assert.deepEqual(ids(), odd.slice(0, 40).map((s) => s.id), 'two pages of matches');
+
+  // One listed match is deleted; another is renamed (a write) so it no longer matches.
+  const deleted = odd[5].id;
+  const renamed = odd[30];
+  all.splice(all.findIndex((s) => s.id === deleted), 1);
+  renamed.title = 'Even now';
+  renamed.mtimeMs = Date.now();
+  more().click();
+  await flush();
+  const left = odd.filter((s) => s.id !== deleted && s !== renamed);
+  assert.deepEqual(ids(), left.slice(0, 43).map((s) => s.id), 'both stale rows gone, the third page listed after the rest');
+  assert.ok(!more(), 'all 43 remaining matches are listed');
+
+  // A refresh does the same for a session deleted later, keeping the pages.
+  const gone = left[40].id;
+  all.splice(all.findIndex((s) => s.id === gone), 1);
+  await app.hooks.requestSessions();
+  assert.equal(app.sessionRequests.at(-1).query.limit, '0', 'a refresh asks only for what changed');
+  assert.deepEqual(ids(), left.filter((s) => s.id !== gone).map((s) => s.id));
+});
+
+test('tabbing out of the open session picker closes it and leaves focus where it went', async () => {
+  const app = await bootApp({ snapshot: snap(), sessions: sessionList() });
+  const btn = app.$('session-btn');
+  const menu = app.$('session-menu');
+  btn.click();
+  await flush();
+  // Moving within the picker keeps it open.
+  key(app.$('session-search'), 'ArrowDown');
+  const first = menu.querySelectorAll('.session-opt')[0];
+  assert.equal(app.doc.activeElement, first);
+  btn.focus();
+  assert.equal(menu.classList.contains('hidden'), false);
+
+  // Shift+Tab from the button, or Tab past the last row, leaves it: it closes.
+  const overview = app.$('tabbtn-overview');
+  overview.focus();
+  assert.ok(menu.classList.contains('hidden'));
+  assert.equal(btn.getAttribute('aria-expanded'), 'false');
+  assert.equal(app.doc.activeElement, overview, 'focus stays on the control reached');
+
+  btn.click();
+  await flush();
+  menu.querySelectorAll('.session-opt').at(-1).focus();
+  overview.focus();
+  assert.ok(menu.classList.contains('hidden'));
+  assert.equal(app.doc.activeElement, overview);
+
+  // Shift+Tab off the first control leaves the page, then wraps around to the
+  // last one: no focusout names it, but it still closes the picker.
+  btn.click();
+  await flush();
+  btn.focus();
+  btn.blur();
+  assert.equal(menu.classList.contains('hidden'), false, 'focus dropped to the page keeps it open');
+  const last = app.$('empty-settings');
+  last.focus();
+  assert.ok(menu.classList.contains('hidden'));
+  assert.equal(app.doc.activeElement, last);
+});
+
+test('focus leaving the pane (to the VS Code workbench around the webview) closes the session picker without moving focus', async () => {
+  const handlers = [];
+  const app = await bootApp({
+    host: 'vscode',
+    snapshot: snap(),
+    sessions: sessionList({ pinned: '' }),
+    extraWindow: { addEventListener: (type, fn, capture) => handlers.push({ type, fn, capture: Boolean(capture) }) },
+  });
+  // Every window blur listener sees it (as capture ones would an element's).
+  const blur = (target) => {
+    for (const h of handlers) if (h.type === 'blur') h.fn({ type: 'blur', target });
+  };
+  const btn = app.$('session-btn');
+  const menu = app.$('session-menu');
+  btn.click();
+  await flush();
+  // Shift+Tab from the search box reaches the button: still open.
+  btn.focus();
+  blur(btn);
+  assert.equal(menu.classList.contains('hidden'), false, 'an element blur inside the pane keeps it open');
+  // Shift+Tab again leaves the webview: the page only sees its window blur.
+  blur(app.win);
+  assert.ok(menu.classList.contains('hidden'));
+  assert.equal(btn.getAttribute('aria-expanded'), 'false');
+  assert.equal(app.doc.activeElement, btn, 'focus is left alone (the workbench control has it)');
+  // A refresh landing afterwards does not reopen the menu or take focus.
+  await app.hooks.requestSessions();
+  assert.ok(menu.classList.contains('hidden'));
+  assert.equal(app.doc.activeElement, btn);
+
+  // Reopened, a refresh mid-navigation still keeps focus on its row.
+  btn.click();
+  await flush();
+  key(app.$('session-search'), 'ArrowDown');
+  key(app.doc.activeElement, 'ArrowDown');
+  const row = app.doc.activeElement.dataset.session;
+  await app.hooks.requestSessions();
+  assert.equal(menu.classList.contains('hidden'), false);
+  assert.equal(app.doc.activeElement.dataset.session, row);
+});
+
+test('a session that becomes active mid-browse is not lost from the pages', async () => {
+  const all = manySessions(501);
+  const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  app.$('session-btn').click();
+  await flush();
+  assert.equal(ids().length, 20);
+
+  // Session 35, not listed yet, is written to: it now sorts first, ahead of
+  // where the next page starts.
+  all[35].mtimeMs = Date.now();
+  more().click();
+  await flush();
+  assert.equal(ids()[0], all[35].id, 'it joins the list at the top');
+  assert.deepEqual(ids().slice(1), [...all.slice(0, 35), ...all.slice(36, 41)].map((s) => s.id), 'a full page of the rest');
+
+  // Session 3, already listed, is written to as well: it is not listed twice.
+  all[3].mtimeMs = Date.now() + 1;
+  for (let i = 0; more() && i < 40; i++) {
+    more().click();
+    await flush();
+  }
+  assert.equal(more(), null);
+  assert.equal(ids().length, 501, 'all 501 sessions, once each');
+  assert.equal(new Set(ids()).size, 501);
+});
+
+test('a refresh after more than 200 rows keeps every loaded row and where paging stands (VS Code Auto switch)', async () => {
+  const all = manySessions(501);
+  const page = pagedSessions(all);
+  const app = await bootApp({
+    host: 'vscode',
+    sessions: (req) => ({ ...page(req), pinned: '' }),
+    respond: () => snap({ conversationId: all[0].id }),
+  });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  app.$('session-btn').click();
+  await flush();
+  for (let i = 0; i < 10; i++) {
+    more().click();
+    await flush();
+  }
+  assert.equal(ids().length, 220);
+
+  // Session 250, not loaded yet, is written to: Auto switches to it and the
+  // pane refreshes the picker.
+  all[250].mtimeMs = Date.now();
+  app.hooks.applySnapshot(snap({ conversationId: all[250].id }));
+  await flush();
+  const refresh = app.sessionRequests.at(-1).query;
+  assert.equal(refresh.limit, '0', 'only what was written since');
+  assert.equal(refresh.cursor, cursorOf(all[219]), 'paging stands where it was');
+  assert.equal(ids().length, 221);
+  assert.equal(ids()[0], all[250].id, 'the new write is listed first');
+  assert.ok(ids().includes(all[199].id), 'no loaded row is dropped');
+  assert.ok(more());
+
+  for (let i = 0; more() && i < 40; i++) {
+    more().click();
+    await flush();
+  }
+  assert.equal(more(), null);
+  assert.equal(ids().length, 501);
+  assert.equal(new Set(ids()).size, 501, 'all 501, once each');
+});
+
+test('sessions written mid-browse are shown with their new activity, newest first, without moving the paging cursor', async () => {
+  const all = manySessions(100);
+  const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
+  const opts = () => sessionOpts(app).slice(1);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  app.$('session-btn').click();
+  await flush();
+  assert.equal(opts().find((o) => o.id === all[3].id).meta, '13m ago');
+
+  // Session 35 (not listed) is written to, then session 3 (listed).
+  all[35].mtimeMs = Date.now() - 1000;
+  all[3].mtimeMs = Date.now();
+  more().click();
+  await flush();
+  assert.deepEqual(opts().slice(0, 3).map((o) => o.id), [all[3].id, all[35].id, all[0].id], 'newest first');
+  assert.equal(opts()[0].meta, 'just now', 'the listed one shows its new activity');
+  assert.equal(new Set(opts().map((o) => o.id)).size, opts().length);
+  // The next page carries on from the last untouched session reached, not
+  // from the last row shown.
+  more().click();
+  await flush();
+  assert.equal(app.sessionRequests.at(-1).query.cursor, cursorOf(all[40]));
+  for (let i = 0; more() && i < 10; i++) {
+    more().click();
+    await flush();
+  }
+  assert.deepEqual(new Set(opts().map((o) => o.id)).size, 100);
+  assert.equal(opts().length, 100);
+});
+
+test('more than 200 sessions written between pages all come through, each once', async () => {
+  const all = manySessions(501);
+  const app = await bootApp({ sessions: pagedSessions(all), respond: (q) => snap({ conversationId: q.conversationId }) });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  app.$('session-btn').click();
+  await flush();
+
+  // 201 sessions not listed yet (100 to 300) are written to, oldest first.
+  const base = Date.now() - 1000;
+  for (let i = 100; i <= 300; i++) all[i].mtimeMs = base + (i - 100);
+  more().click();
+  await flush();
+  assert.equal(ids().length, 20 + 20 + 200, 'a page plus the first 200 written');
+  assert.ok(!ids().includes(all[300].id));
+  assert.ok(more(), 'the rest is still to come');
+  more().click();
+  await flush();
+  assert.ok(ids().includes(all[300].id), 'the 201st arrives with the next page');
+  assert.equal(ids()[0], all[300].id, 'newest first');
+  for (let i = 0; more() && i < 40; i++) {
+    more().click();
+    await flush();
+  }
+  assert.equal(more(), null);
+  assert.equal(ids().length, 501);
+  assert.equal(new Set(ids()).size, 501);
+});
+
+test('Show more clicked while the menu is still refreshing carries on once the refresh lands', async () => {
+  const all = manySessions(60);
+  const page = pagedSessions(all);
+  let hold = null;
+  const app = await bootApp({
+    sessions: (req) => (hold && !req.query.cursor ? new Promise((resolve) => (hold.resolve = () => resolve(page(req)))) : page(req)),
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  // The list from boot offers Show more; reopening refreshes it, held back.
+  hold = {};
+  app.$('session-btn').click();
+  await flush();
+  more().click();
+  await flush();
+  assert.equal(ids().length, 20, 'nothing yet');
+  hold.resolve();
+  hold = null;
+  await flush();
+  assert.deepEqual(ids(), all.slice(0, 40).map((s) => s.id), 'the page follows the refresh');
+});
+
+test('Show more pages the rows on screen, not a search whose first page is still loading', async () => {
+  const all = manySessions(60, (i) => (i === 50 ? 'Needle in the stack' : `Task ${i}`));
+  const page = pagedSessions(all);
+  let hold = null;
+  const app = await bootApp({
+    sessions: (req) => (hold && req.query.q ? new Promise((resolve) => (hold.resolve = () => resolve(page(req)))) : page(req)),
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  const search = app.$('session-search');
+  app.$('session-btn').click();
+  await flush();
+  const shownMore = more();
+  assert.ok(shownMore);
+
+  // The search's first page is held back: the old rows stay, marked as
+  // searching, with no paging offered for them.
+  hold = {};
+  search.value = 'needle';
+  search.dispatchEvent({ type: 'input' });
+  app.timeouts.at(-1).fn();
+  await flush();
+  assert.equal(more(), null);
+  assert.equal(app.$('session-menu').querySelector('.session-none').textContent, 'Searching…');
+  const before = app.sessionRequests.length;
+  // A click on the row that was there before (still in hand) asks for
+  // nothing, nor does a Show more started meanwhile: it waits for the search.
+  const waiting = app.hooks.showMoreSessions();
+  shownMore.click();
+  await flush();
+  assert.equal(app.sessionRequests.length, before);
+
+  hold.resolve();
+  hold = null;
+  await waiting;
+  await flush();
+  assert.equal(app.sessionRequests.length, before, 'still nothing: the search has one match and no next page');
+  assert.deepEqual(ids(), [all[50].id], 'the search result replaces the old rows');
+  assert.equal(app.$('session-menu').querySelector('.session-none'), null);
+  assert.equal(more(), null);
+});
+
+test('a refresh landing while a page loads drops the page, and the next page continues from the refreshed list', async () => {
+  const all = manySessions(70);
+  const page = pagedSessions(all);
+  let hold = null;
+  const app = await bootApp({
+    sessions: (req) => (hold && req.query.cursor ? new Promise((resolve) => (hold.resolve = () => resolve(page(req)))) : page(req)),
+    respond: (q) => snap({ conversationId: q.conversationId }),
+  });
+  const ids = () => sessionOpts(app).slice(1).map((o) => o.id);
+  const more = () => app.$('session-menu').querySelector('.session-more');
+  app.$('session-btn').click();
+  await flush();
+  hold = {};
+  more().click();
+  await flush();
+  await app.hooks.requestSessions();
+  hold.resolve();
+  hold = null;
+  await flush();
+  assert.equal(ids().length, 20, 'the page asked for before the refresh is dropped');
+  more().click();
+  await flush();
+  assert.deepEqual(ids(), all.slice(0, 40).map((s) => s.id));
+});
+
+test('on VS Code, the picker drops a pin whose session is gone as soon as the empty snapshot arrives', async () => {
+  let pinned = OTHER;
+  let list = sessionList({ pinned });
+  const app = await bootApp({
+    host: 'vscode',
+    sessions: (req) => {
+      if (req.method === 'POST') pinned = req.body.pinned;
+      return { ...list, pinned };
+    },
+    respond: () => snap({ conversationId: OTHER }),
+  });
+  assert.equal(app.$('session-kind').textContent, 'Pinned');
+  assert.equal(app.hooks.state.resolvedConvId, OTHER);
+  assert.equal(app.$('session-label').textContent, 'Write release notes');
+
+  // Every transcript is removed: the host drops its pin and pushes an empty snapshot.
+  pinned = '';
+  list = { current: '', sessions: [] };
+  const before = app.sessionRequests.length;
+  app.hooks.applySnapshot({ conversationId: '', etag: 'empty', hasData: false });
+  await flush();
+  assert.equal(app.sessionRequests.length, before + 1, 'the pane re-reads the host pin');
+  assert.equal(app.hooks.state.resolvedConvId, '');
+  assert.equal(app.$('session-menu').classList.contains('hidden'), true, 'without opening the menu');
+  assert.equal(app.$('session-kind').textContent, 'Current');
+  assert.equal(app.$('session-label').textContent, 'Current session');
+  assert.equal(app.hooks.state.snapshot?.hasData, false, 'the overview clears too');
 });

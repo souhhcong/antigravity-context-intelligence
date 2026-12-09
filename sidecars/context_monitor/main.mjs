@@ -89,6 +89,28 @@ app.api(
   'GET',
 );
 
+// Session picker: recent sessions plus the one the host hands the pane. The
+// pane keeps the choice itself and asks /api/context for that id. The list
+// comes a page at a time (`limit`, then `cursor`, `since` and `movedAfter`
+// from the pages before: see pageSessionChoices), and `q` searches all
+// sessions by title or id.
+app.api(
+  '/api/sessions',
+  (data) =>
+    withParser((parser) => {
+      const host = app.config?.conversationId || '';
+      const page = parser.listSessionChoices({
+        limit: data?.limit,
+        query: typeof data?.q === 'string' ? data.q : '',
+        cursor: data?.cursor,
+        since: data?.since,
+        movedAfter: data?.movedAfter,
+      });
+      return { current: parser.ID_RE.test(host) ? host : '', ...page };
+    }),
+  'GET',
+);
+
 // Opt-in Beta features: the same file the plugin's hooks and the VS Code extension read.
 app.api('/api/beta-config', () => withParser((parser) => parser.loadBetaConfig()), 'GET');
 app.api('/api/beta-config', (data) => withParser((parser) => parser.saveBetaConfig(data)), 'POST');

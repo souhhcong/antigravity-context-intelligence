@@ -17,6 +17,7 @@ Back to [README](../README.md).
 ## Telemetry & Tabs
 
 - **Tabs** — **Overview** (active context and cache), **History** (**Turn history** and **Top context hogs**), **Cache** (an empirical **Cache survival** chart with self-eviction and effort-switch detection) and **Settings** (**Updates**, and **Beta** opt-in agent features).
+- **Session picker** — The dropdown under the title lists the 20 most recent sessions, newest first, with title, last activity and a subagent tag. **Show older sessions** lists the next 20, and the search box finds any session by title or ID. Pick one to track an older or parallel conversation without switching to it, and pick **Follow current session** to go back. The pane starts on the current session each time it opens. In VS Code the choice is the same pin the status bar uses.
 - **Category breakdown** — Sorted largest-first across **Assistant**, **Thinking**, **Files**, **Terminal**, **Skills**, **Web**, **MCP tools**, **System prompt**, **Summary** (after `/compact`), **User messages**, and **Free space** with linked hover highlighting.
 - **Turn history** — Per-model sparkline with a clickable legend for Orchestrator sessions.
 - **Top context hogs** — Up to 8 largest file reads, shell outputs, web searches, edits and plans; hover one to find its turn.

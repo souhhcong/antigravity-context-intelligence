@@ -1164,6 +1164,7 @@ function collectTranscriptCandidates(appDataDirs) {
               appName,
               ino: stat.ino,
               mtimeMs: stat.mtimeMs,
+              ctimeMs: stat.ctimeMs,
               size: stat.size,
             });
             break;
@@ -1174,7 +1175,9 @@ function collectTranscriptCandidates(appDataDirs) {
       }
     }
   }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  // Ties go by id, so the order is the same on every call (the session
+  // picker pages through it with a cursor).
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return { candidates, brainSig: brainMtimes.join('|') };
 }
 
@@ -1311,7 +1314,9 @@ function openingSender(c) {
  * Recent Antigravity conversations across app data directories, newest first,
  * yielded one at a time so a caller can stop at the first that suits it. Takes
  * the same options as `listRecentConversations` except `limit`, and yields the
- * same entries without `title`.
+ * same entries without `title`, plus the transcript's inode and change time
+ * (`ino`, `ctimeMs`) so callers can tell when the file was replaced or
+ * rewritten.
  */
 export function* iterateRecentConversations({ appDataDirs = findAppDataDirs(), excludeSubagents = true, budgetMs = Infinity } = {}) {
   const deadline = performance.now() + Math.max(0, budgetMs);
@@ -1320,7 +1325,7 @@ export function* iterateRecentConversations({ appDataDirs = findAppDataDirs(), e
   for (const c of candidates) {
     const isSubagent = childIds.has(c.id) || Boolean(openingSender(c));
     if (isSubagent && excludeSubagents) continue;
-    yield { id: c.id, path: c.path, appName: c.appName, mtimeMs: c.mtimeMs, size: c.size, isSubagent };
+    yield { id: c.id, path: c.path, appName: c.appName, mtimeMs: c.mtimeMs, size: c.size, ino: c.ino, ctimeMs: c.ctimeMs, isSubagent };
   }
 }
 
@@ -1344,11 +1349,153 @@ export function listRecentConversations({ appDataDirs = findAppDataDirs(), limit
   const out = [];
   if (!(limit > 0)) return out;
   for (const c of iterateRecentConversations({ appDataDirs, excludeSubagents, budgetMs })) {
-    const { isSubagent, ...rest } = c;
+    const { isSubagent, ino: _ino, ctimeMs: _ctimeMs, ...rest } = c;
     out.push({ ...rest, title: extractConversationTitle(c.path), isSubagent });
     if (out.length >= limit) break;
   }
   return out;
+}
+
+// Picker titles by transcript path, so searching past the first page does
+// not re-read every transcript's opening on each keystroke. An entry holds
+// only while the file is untouched: same inode, size, modification and change
+// time. Any write, in place or by replacing the file, moves the change time,
+// which nothing can set back. File times can be coarse (a clock tick of a few
+// ms), so a write landing in the same tick as the one before could leave them
+// all as they were; an entry is therefore trusted only when the file had been
+// left alone for a while before it was read. Sessions in use are read again
+// each time, the hundreds left alone are not. An empty title is not kept (the
+// prompt may still be on its way).
+const titleCache = new Map();
+const TITLE_SETTLED_MS = 1000;
+
+function cachedConversationTitle(c) {
+  const key = `${c.ino}:${c.size}:${c.mtimeMs}:${c.ctimeMs}`;
+  const hit = titleCache.get(c.path);
+  if (hit && c.ino !== undefined && hit.key === key && hit.settled) return hit.title;
+  const readAt = Date.now();
+  const title = extractConversationTitle(c.path);
+  const settled = Number.isFinite(c.ctimeMs) && c.ctimeMs < readAt - TITLE_SETTLED_MS;
+  if (title) setLruCache(titleCache, c.path, { key, title, settled }, SESSION_TITLE_CACHE_MAX);
+  else titleCache.delete(c.path);
+  return title;
+}
+
+export const SESSION_PAGE_SIZE = 20;
+const SESSION_LIMIT_MAX = 200;
+const SESSION_TITLE_CACHE_MAX = 2000;
+// `asOf` is set this far before the listing starts: a transcript written
+// while it runs may carry an mtime a little older than the clock read just
+// before, and must still count as changed since `asOf`.
+const SESSION_CLOCK_SLACK_MS = 2000;
+
+/** A cursor `"<mtimeMs>:<id>"` (the last session a walk reached), or null. */
+function parseSessionCursor(raw) {
+  if (typeof raw !== 'string') return null;
+  const at = raw.lastIndexOf(':');
+  const mtimeMs = Number(raw.slice(0, at));
+  const id = raw.slice(at + 1);
+  return at > 0 && Number.isFinite(mtimeMs) && ID_RE.test(id) ? { mtimeMs, id } : null;
+}
+
+/** Whether `c` comes after the cursor in the listing order (newest first, ties by id). */
+const afterCursor = (c, cur) => c.mtimeMs < cur.mtimeMs || (c.mtimeMs === cur.mtimeMs && c.id > cur.id);
+
+/** Oldest first, ties by id: the order `moved` is walked in. */
+const movedOrder = (a, b) => a.mtimeMs - b.mtimeMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+/**
+ * One page of the session picker's list, from `entries` (newest first, ties
+ * by id, each with `id`, `mtimeMs` and `isSubagent`; `titleOf` gives its
+ * title). A `query` keeps only entries whose title contains it or whose id
+ * starts with it (both ignoring case).
+ *
+ * The first page is the newest `limit` (up to 200) matches, with `hasMore`
+ * when there are others. It comes with an `asOf` time (see
+ * listSessionChoices), and the picker then walks two lists, each with a
+ * cursor that later writes cannot pass, so it reaches every session once
+ * however busy the transcripts are:
+ *
+ * - Sessions untouched since `asOf` (sent back as `since`): their order
+ *   cannot change. `cursor` is the last one reached (`"<mtimeMs>:<id>"`); the
+ *   page holds the next `limit` after it (0 for none: just the moved ones),
+ *   and `hasMore` says more remain.
+ * - Sessions written since: `moved`, oldest write first, up to 200 after
+ *   `movedAfter` (the last one received, same form), with `movedMore` when
+ *   others remain. One written again comes back later with its new time; one
+ *   not yet received can only move further along, never behind the cursor.
+ *
+ * Those pages also carry `reached`: the id of every session that still
+ * matches and that the walks have passed (all those written since, and the
+ * untouched ones up to `cursor`). Any listed row not among them was deleted
+ * or no longer matches the search, and the picker drops it.
+ */
+export function pageSessionChoices(
+  entries,
+  { limit = SESSION_PAGE_SIZE, query = '', cursor = null, since = null, movedAfter = null, titleOf = (c) => c.title || '' } = {},
+) {
+  const n = limit === null || limit === undefined || limit === '' ? NaN : Math.floor(Number(limit));
+  const max = Number.isFinite(n) && n >= 0 ? Math.min(SESSION_LIMIT_MAX, n) : SESSION_PAGE_SIZE;
+  const cur = parseSessionCursor(cursor);
+  const movedCur = parseSessionCursor(movedAfter);
+  const sinceMs = since === null || since === undefined || since === '' ? NaN : Number(since);
+  const tracking = Number.isFinite(sinceMs);
+  const needle = String(query || '').trim().toLowerCase();
+  const entry = (c) => ({ id: c.id, title: titleOf(c), mtimeMs: c.mtimeMs, isSubagent: Boolean(c.isSubagent) });
+  const sessions = [];
+  const written = [];
+  const reached = [];
+  let hasMore = false;
+  for (const c of entries) {
+    if (needle && !titleOf(c).toLowerCase().includes(needle) && !c.id.toLowerCase().startsWith(needle)) continue;
+    // Written since the browse began: newest first, so these all come
+    // before the untouched ones.
+    if (tracking && c.mtimeMs > sinceMs) {
+      reached.push(c.id);
+      if (!movedCur || movedOrder(c, movedCur) > 0) written.push(c);
+      continue;
+    }
+    if (cur && !afterCursor(c, cur)) {
+      reached.push(c.id);
+      continue;
+    }
+    if (sessions.length >= max) {
+      hasMore = true;
+      break;
+    }
+    sessions.push(entry(c));
+  }
+  if (!tracking) return { sessions, hasMore };
+  written.sort(movedOrder);
+  return {
+    sessions,
+    hasMore,
+    moved: written.slice(0, SESSION_LIMIT_MAX).map(entry),
+    movedMore: written.length > SESSION_LIMIT_MAX,
+    reached,
+  };
+}
+
+/**
+ * Sessions for the pane's session picker: one page (see pageSessionChoices)
+ * of the recent conversations, newest first, subagents included but flagged,
+ * with only what the picker shows (no file paths), searching every transcript
+ * rather than just the first page. `asOf` is the time to send back as
+ * `since` for the pages after this one. `budgetMs` caps subagent detection as
+ * in `listRecentConversations`.
+ */
+export function listSessionChoices({
+  appDataDirs = findAppDataDirs(),
+  limit = SESSION_PAGE_SIZE,
+  query = '',
+  cursor = null,
+  since = null,
+  movedAfter = null,
+  budgetMs = 250,
+} = {}) {
+  const asOf = Date.now() - SESSION_CLOCK_SLACK_MS;
+  const entries = iterateRecentConversations({ appDataDirs, excludeSubagents: false, budgetMs });
+  return { ...pageSessionChoices(entries, { limit, query, cursor, since, movedAfter, titleOf: cachedConversationTitle }), asOf };
 }
 
 const UPPER_TOKENS = new Set(['gpt', 'o1', 'o3', 'o4', 'ai']);

@@ -355,7 +355,7 @@ function buildBridgeScript() {
         if (!entry) return;
         pending.delete(msg.reqId);
         entry.resolve(msg.result || { error: 'No result' });
-      } else if (msg.type === 'fetchContextResult' || msg.type === 'betaConfigResult') {
+      } else if (msg.type === 'fetchContextResult' || msg.type === 'betaConfigResult' || msg.type === 'sessionsResult') {
         const entry = pending.get(msg.reqId);
         if (!entry) return;
         pending.delete(msg.reqId);
@@ -414,10 +414,12 @@ function buildBridgeScript() {
           const reqId = ++reqSeq;
           let etag = '';
           let pathname = '';
+          let query = {};
           try {
             const parsed = new URL(url, 'https://sidecar.local');
             etag = parsed.searchParams.get('etag') || '';
             pathname = parsed.pathname;
+            query = Object.fromEntries(parsed.searchParams);
           } catch {}
           const timer = setTimeout(() => {
             if (pending.has(reqId)) {
@@ -435,11 +437,12 @@ function buildBridgeScript() {
               reject(err);
             },
           });
-          if (pathname === '/api/beta-config') {
+          if (pathname === '/api/beta-config' || pathname === '/api/sessions') {
             const method = String((init && init.method) || 'GET').toUpperCase();
             let body = null;
             try { body = init && init.body ? JSON.parse(init.body) : null; } catch {}
-            vscode.postMessage({ type: 'betaConfig', reqId, method, body });
+            if (pathname === '/api/sessions') vscode.postMessage({ type: 'sessions', reqId, method, body, query });
+            else vscode.postMessage({ type: 'betaConfig', reqId, method, body });
             return;
           }
           vscode.postMessage({ type: 'fetchContext', reqId, etag });
@@ -553,6 +556,24 @@ function activate(context) {
     const latestConv = parser.listRecentConversations({ limit: 1, excludeSubagents: true, budgetMs })[0];
     if (!latestConv) return { id: '', title: '' };
     return { id: latestConv.id, title: latestConv.title || '' };
+  }
+
+  /**
+   * What the pane's session picker shows: a page of recent sessions (or of
+   * those matching `query.q`; `limit`, `cursor`, `since` and `movedAfter` as
+   * in pageSessionChoices), the Auto one, and the pin.
+   */
+  function sessionList(parser, query) {
+    const auto = parser.listRecentConversations({ limit: 1, excludeSubagents: true, budgetMs: SIBLING_BUDGET_MS })[0];
+    const q = query && typeof query === 'object' ? query : {};
+    const page = parser.listSessionChoices({
+      limit: q.limit,
+      query: typeof q.q === 'string' ? q.q : '',
+      cursor: q.cursor,
+      since: q.since,
+      movedAfter: q.movedAfter,
+    });
+    return { current: auto ? auto.id : '', pinned: pinnedConvId || '', ...page };
   }
 
   function applyStatusBar(snap, sessionTitle = '') {
@@ -712,6 +733,27 @@ function activate(context) {
           }
           return;
         }
+        if (msg && msg.type === 'sessions') {
+          // The pane's session picker. The pin is the same one the Select
+          // Session command sets, so the status bar tracks the choice too.
+          try {
+            const parser = await parserReady;
+            if (msg.method === 'POST') {
+              const want = msg.body && typeof msg.body.pinned === 'string' ? msg.body.pinned : '';
+              if (want && !parser.ID_RE.test(want)) throw new Error('Invalid session id');
+              pinnedConvId = want || null;
+              await tick({ force: true });
+            }
+            webviewView.webview.postMessage({ type: 'sessionsResult', reqId: msg.reqId, data: sessionList(parser, msg.query) });
+          } catch (err) {
+            webviewView.webview.postMessage({
+              type: 'sessionsResult',
+              reqId: msg.reqId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+          return;
+        }
         if (!msg || msg.type !== 'fetchContext') return;
         // Answered from the shared poll's latest snapshot; only re-read when
         // that is older than one poll interval (e.g. after polling paused
@@ -774,13 +816,18 @@ function activate(context) {
         })),
       ];
       const picked = await vscode.window.showQuickPick(items, {
-        placeHolder: 'Select an Antigravity conversation to inspect',
+        placeHolder: 'Select a recent Antigravity conversation (the pane\'s session dropdown reaches older ones)',
         matchOnDescription: true,
         matchOnDetail: true,
       });
       if (!picked) return;
       pinnedConvId = picked.id || null;
       await tick({ force: true });
+      // The pane's session picker re-reads the pin on refresh. The tracked
+      // session may not change (pinning the current Auto session, or going
+      // back to Auto from it), so a new snapshot alone would not tell it.
+      // A hidden pane is refreshed when it is shown again.
+      if (webviewVisible()) webviewViewRef.webview.postMessage({ type: 'forceRefresh' });
     }),
   );
 

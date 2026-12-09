@@ -220,6 +220,18 @@ test('installed extension activates and shows the latest session on this OS', as
   assert.equal(res.ok, true);
   assert.deepEqual(await res.json(), { quotaPressureNudge: true });
 
+  // ...and /api/sessions (the session picker) to its own handler.
+  // The list's page size and search go along as `query`.
+  const sessionsPending = page.sidecar.fetch('/api/sessions?limit=40&q=notes', { method: 'POST', body: JSON.stringify({ pinned: ID }) });
+  const sessionsOut = toHost.find((m) => m.type === 'sessions');
+  assert.deepEqual(
+    { ...sessionsOut, reqId: 0 },
+    { type: 'sessions', reqId: 0, method: 'POST', body: { pinned: ID }, query: { limit: '40', q: 'notes' } },
+  );
+  assert.ok(!toHost.some((m) => m.type === 'fetchContext'));
+  onPage({ data: { type: 'sessionsResult', reqId: sessionsOut.reqId, data: { current: ID, pinned: ID, sessions: [] } } });
+  assert.deepEqual(await (await sessionsPending).json(), { current: ID, pinned: ID, sessions: [] });
+
   // 6. The open command focuses the view.
   await calls.commands.get('antigravityContextMonitor.open')();
   assert.deepEqual(calls.executed, ['antigravityContextMonitor.view.focus']);
@@ -371,4 +383,77 @@ test('Auto mode stays on the parent session when a subagent transcript is writte
   const child = pickItems.find((it) => it.id === CHILD);
   assert.ok(child, 'child listed in the picker');
   assert.match(child.description, /^subagent · /);
+
+  // The pane's session picker lists the same sessions and shares the pin with
+  // the status bar.
+  const { view, posted, send } = makeWebviewView();
+  calls.views.get('antigravityContextMonitor.view').resolveWebviewView(view);
+  const reply = (reqId) => waitFor(() => posted.find((m) => m.type === 'sessionsResult' && m.reqId === reqId), `sessions reply ${reqId}`);
+
+  await send({ type: 'sessions', reqId: 1, method: 'GET', body: null });
+  const list = await reply(1);
+  assert.equal(list.error, undefined);
+  assert.equal(list.data.current, PARENT, 'Follow tracks the parent');
+  assert.equal(list.data.pinned, '');
+  assert.deepEqual(
+    list.data.sessions.map((s) => [s.id, s.title, s.isSubagent]),
+    [
+      [CHILD, 'Check it', true],
+      [PARENT, 'Big parent task', false],
+    ],
+  );
+  assert.ok(list.data.sessions.every((s) => !('path' in s)), 'no file paths reach the page');
+  assert.equal(list.data.hasMore, false);
+
+  // The pane's search and page size reach the list.
+  await send({ type: 'sessions', reqId: 11, method: 'GET', body: null, query: { q: 'parent', limit: '20' } });
+  assert.deepEqual((await reply(11)).data.sessions.map((s) => s.id), [PARENT]);
+  await send({ type: 'sessions', reqId: 12, method: 'GET', body: null, query: { limit: '1' } });
+  const firstPage = (await reply(12)).data;
+  assert.deepEqual([firstPage.sessions.map((s) => s.id), firstPage.hasMore], [[CHILD], true]);
+  const [lastOnFirst] = firstPage.sessions;
+  await send({
+    type: 'sessions',
+    reqId: 13,
+    method: 'GET',
+    body: null,
+    query: { limit: '1', cursor: `${lastOnFirst.mtimeMs}:${lastOnFirst.id}`, since: String(firstPage.asOf) },
+  });
+  const secondPage = (await reply(13)).data;
+  assert.deepEqual([secondPage.sessions.map((s) => s.id), secondPage.hasMore], [[PARENT], false]);
+  assert.ok(secondPage.moved.every((s) => s.id === CHILD), 'moved holds only what the first page listed');
+
+  await send({ type: 'sessions', reqId: 2, method: 'POST', body: { pinned: CHILD } });
+  assert.equal((await reply(2)).data.pinned, CHILD);
+  assert.equal(calls.statusBar.text, '$(pulse) 6% · 30.0K/512K', 'the status bar follows the pin');
+
+  await send({ type: 'sessions', reqId: 3, method: 'POST', body: { pinned: '../../etc' } });
+  assert.match((await reply(3)).error, /Invalid session id/);
+
+  await send({ type: 'sessions', reqId: 4, method: 'POST', body: { pinned: '' } });
+  assert.equal((await reply(4)).data.pinned, '');
+  assert.equal(calls.statusBar.text, '$(warning) 60% · 600.0K/1M', 'reset goes back to Auto');
+
+  // The toolbar pins the session Auto is already on, then goes back to Auto:
+  // the tracked session never changes, so the open pane is told to refresh
+  // and re-reads the pin.
+  const refreshes = () => posted.filter((m) => m.type === 'forceRefresh').length;
+  const before = refreshes();
+  vscode.window.showQuickPick = async (items) => items.find((it) => it.id === PARENT);
+  await calls.commands.get('antigravityContextMonitor.selectSession')();
+  assert.equal(refreshes(), before + 1);
+  await send({ type: 'sessions', reqId: 5, method: 'GET', body: null });
+  assert.equal((await reply(5)).data.pinned, PARENT);
+
+  vscode.window.showQuickPick = async (items) => items.find((it) => it.id === '');
+  await calls.commands.get('antigravityContextMonitor.selectSession')();
+  assert.equal(refreshes(), before + 2);
+  await send({ type: 'sessions', reqId: 6, method: 'GET', body: null });
+  assert.equal((await reply(6)).data.pinned, '');
+  assert.equal(calls.statusBar.text, '$(warning) 60% · 600.0K/1M');
+
+  // A cancelled pick changes nothing and sends nothing.
+  vscode.window.showQuickPick = async () => undefined;
+  await calls.commands.get('antigravityContextMonitor.selectSession')();
+  assert.equal(refreshes(), before + 2);
 });

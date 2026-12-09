@@ -253,8 +253,13 @@ export class Element {
     this.dispatchEvent({ type: 'click' });
   }
   focus() {
+    const prev = this.ownerDocument.activeElement;
+    if (prev === this) return;
     this.ownerDocument.activeElement = this;
+    // Like a browser: focusout (bubbling, naming where focus went) first.
+    prev?.dispatchEvent?.({ type: 'focusout', relatedTarget: this });
     this.dispatchEvent({ type: 'focus', bubbles: false });
+    this.dispatchEvent({ type: 'focusin', relatedTarget: prev || null });
   }
   blur() {
     if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null;
@@ -412,6 +417,7 @@ export async function bootApp({
   betaFails = false,
   updateStatus = null,
   updateResult = null,
+  sessions = null,
   host,
 } = {}) {
   const dir = join(repoDir, 'sidecars', 'context_monitor');
@@ -436,6 +442,12 @@ export async function bootApp({
   // Models /api/update-status and /api/update (also kept out of `requests`).
   const updateRequests = [];
   const updateBodies = [];
+  // Models /api/sessions: `sessions` is a reply, or a function of
+  // { method, body, query } returning one (or a promise of one); null answers 404
+  // (an older host).
+  const sessionRequests = [];
+  // Handlers the page registers with sidecar.onRefresh (the host's forceRefresh).
+  const refreshHandlers = [];
   let current = snapshot;
   const timeouts = [];
   const intervals = [];
@@ -458,6 +470,7 @@ export async function bootApp({
     },
     sidecar: {
       host,
+      onRefresh: (cb) => refreshHandlers.push(cb),
       fetch: async (url, init = {}) => {
         const parsed = new URL(url, 'http://local');
         if (parsed.pathname === '/api/beta-config') {
@@ -467,6 +480,18 @@ export async function bootApp({
           if (betaFails) return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
           if (method === 'POST') Object.assign(betaStore, body);
           return { ok: true, status: 200, json: async () => ({ ...betaStore }) };
+        }
+        if (parsed.pathname === '/api/sessions') {
+          const req = {
+            method: init.method || 'GET',
+            body: init.body ? JSON.parse(init.body) : null,
+            query: Object.fromEntries(parsed.searchParams),
+          };
+          sessionRequests.push(req);
+          // A function may return a promise, to hold the reply back.
+          const data = await (typeof sessions === 'function' ? sessions(req) : sessions);
+          if (!data) return { ok: false, status: 404, json: async () => ({}) };
+          return { ok: true, status: 200, json: async () => structuredClone(data) };
         }
         if (parsed.pathname === '/api/update-status' || parsed.pathname === '/api/update') {
           const method = init.method || 'GET';
@@ -534,12 +559,18 @@ export async function bootApp({
     betaStore,
     updateRequests,
     updateBodies,
+    sessionRequests,
     store,
     intervals,
     timeouts,
     $: (id) => doc.getElementById(id),
     setSnapshot(next) {
       current = next;
+    },
+    /** Run the page's onRefresh handlers, as a host forceRefresh would. */
+    async hostRefresh() {
+      for (const cb of refreshHandlers) cb();
+      await flush();
     },
     async pollNow() {
       await hooks.poll();
