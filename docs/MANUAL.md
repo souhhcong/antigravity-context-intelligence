@@ -110,6 +110,8 @@ agy plugin validate --strict .
 
 The parser lives in `sidecars/context_monitor/parser/`, one module per concern, each starting with a line saying what it covers. `parser.mjs` is its public API: it re-exports the modules and lists them in dependency order, and a module imports only from modules listed before it (`test/repo-invariants.test.mjs` checks this). Code inside the repo imports from the module that defines a name; the VS Code extension loads `parser.mjs` as a whole. The sidecar loads the parser once, so after editing it in a symlinked checkout, stop the sidecar process and Antigravity starts it again.
 
+The Context pane's code lives in `sidecars/context_monitor/ui/`: plain scripts (no modules or build step) that `index.html` loads in order, where a comment lists what each covers. They share one page scope, so each file uses the others' top-level names directly. Code that runs while the page loads may use only names from earlier files; functions it calls later may use any file's. `test/ui-scripts.test.mjs` checks that every name is declared once and used, and that nothing run while loading reaches a later file. The sidecar reads these files on each request, so a pane reload picks up edits.
+
 Commits and PR titles must match `feat(<scope>): <description>` or `fix(<scope>): <description>` (optional `!` before `:` for breaking changes). Enabling `.githooks/commit-msg` above checks commits locally, and `.github/workflows/commit-lint.yml` enforces the same rule in CI.
 
 `test/update-e2e.test.mjs` checks **Update** end to end against the real GitHub release and `agy`, in a throwaway `HOME`. It needs network access, so it runs only when asked:
