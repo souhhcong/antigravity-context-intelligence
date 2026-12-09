@@ -839,13 +839,15 @@ async function isCleanSingleCommitClone(dir) {
 /**
  * Runs the migration once. Resolves to the recorded state:
  * { status: 'done' | 'waiting' | 'failed' | 'skipped', detail, steps, lastAttemptMs }.
- * Once it's done, also starts the repair of the app's saved Context tabs:
- * the sidecar and hook that started this run checked too early (the old copy
- * was still enabled then), and nothing else may run before the app quits.
+ * Once the old copy is disabled (whether or not it could be uninstalled), also
+ * starts the repair of the app's saved Context tabs: the sidecar and hook that
+ * started this run checked too early (the old copy was still enabled then),
+ * and nothing else may run before the app quits.
  */
 export async function runMigration({ repairTabs = startPaneTabRepair, ...opts } = {}) {
   const result = await migrateOnce(opts);
-  if (result.status === 'done') {
+  const disabled = result.steps?.some((s) => s.step === 'disable' && s.ok);
+  if (result.status === 'done' || disabled) {
     const { root = DEFAULT_ROOT, home = homedir(), env = process.env } = opts;
     try {
       await repairTabs({ root, home, env });

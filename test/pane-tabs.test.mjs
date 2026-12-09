@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LEGACY_PLUGIN_NAME } from '../sidecars/context_monitor/migrate.mjs';
@@ -15,6 +15,7 @@ import {
   appDataDir,
   isAppRunning,
   ownsCurrentId,
+  recoverJournal,
   repairPaneTabs,
   repairStoredTabs,
   startPaneTabRepair,
@@ -424,4 +425,169 @@ test('the detached --wait process repairs the real file once the app process exi
   const code = await new Promise((r) => waiter.on('exit', r));
   assert.equal(code, 0);
   assert.deepEqual(JSON.parse(readFileSync(s.file, 'utf8')), repairStoredTabs(storage()).items);
+});
+
+test('ownsCurrentId needs the current copy enabled too: a tab pointed at a disabled copy would still be missing', noSymlinks, (t) => {
+  const s = setup(t);
+  assert.equal(ownsCurrentId(s), true);
+  setPlugins(s.home, { [PLUGIN_NAME]: { enabled: false } });
+  assert.equal(ownsCurrentId(s), false);
+  setPlugins(s.home, { [PLUGIN_NAME]: { enabled: true } });
+  assert.equal(ownsCurrentId(s), true);
+});
+
+test('a waiter queued before the current copy is disabled leaves the saved tab alone', noSymlinks, async (t) => {
+  const s = setup(t);
+  const before = readFileSync(s.file, 'utf8');
+  const alive = new Set([42]);
+  lockApp(s.dir, 42);
+  let polls = 0;
+  const sleep = async () => {
+    if (++polls === 1) {
+      // `agy plugin disable context-intelligence` while the waiter is pending, then the app quits.
+      setPlugins(s.home, { [PLUGIN_NAME]: { enabled: false } });
+      alive.delete(42);
+    }
+  };
+  const result = await waitThenRepair({ root: s.root, home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: (pid) => alive.has(pid), sleep });
+  assert.deepEqual(result, { status: 'skipped' });
+  assert.equal(readFileSync(s.file, 'utf8'), before, 'the tab still names the old id, ready for the old copy if it is re-enabled');
+});
+
+/** What the app's StorageManager.readRawItems gets from the file: its items, or null when it would call it corrupt. */
+function appReads(file) {
+  try {
+    const v = JSON.parse(readFileSync(file, 'utf8'));
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * writeSync that writes `limit` bytes in all, then fails, as at a full disk
+ * or a file size limit. With `once`, only the first failing call fails.
+ */
+function failingWrite(limit, code = 'EFBIG', { once = false } = {}) {
+  let left = limit;
+  let failed = false;
+  return (fd, buf, off, len, pos) => {
+    if (left <= 0 && !(once && failed)) {
+      failed = true;
+      throw Object.assign(new Error(code), { code });
+    }
+    if (failed) return writeSync(fd, buf, off, len, pos);
+    const n = writeSync(fd, buf, off, Math.min(len, left), pos);
+    left -= n;
+    return n;
+  };
+}
+
+const journalOf = (file) => `${file}.context-intelligence-repair`;
+
+/** Storage whose repair only renames tabs, so the file grows (the new id is longer). */
+function growingStorage() {
+  const items = storage();
+  const panes = JSON.parse(items['aux-pane-v2-session']);
+  delete panes.conversationPanes.both;
+  return { ...items, 'aux-pane-v2-session': JSON.stringify(panes) };
+}
+/** Bytes of the repaired text that a cut-off write must reach for the file to be torn. */
+function tearAt(items) {
+  const a = JSON.stringify(items, null, 2);
+  const b = JSON.stringify(repairStoredTabs(items).items, null, 2);
+  let i = 0;
+  while (a[i] === b[i]) i++;
+  return Buffer.byteLength(b.slice(0, i)) + 10;
+}
+const growthOf = (items) => Buffer.byteLength(JSON.stringify(repairStoredTabs(items).items, null, 2)) - Buffer.byteLength(JSON.stringify(items, null, 2));
+
+test('a write that stops short while the file grows leaves the app every saved key', noSymlinks, (t) => {
+  const s = setup(t, { items: growingStorage() });
+  const before = appReads(s.file);
+  assert.ok(growthOf(growingStorage()) > 3);
+  const result = repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => false, writeImpl: failingWrite(3) });
+  assert.deepEqual(result, { status: 'failed', error: 'EFBIG' });
+  assert.deepEqual(appReads(s.file), before);
+  assert.equal(existsSync(journalOf(s.file)), false);
+});
+
+test('a write that stops short while overwriting puts the old text back', noSymlinks, (t) => {
+  const s = setup(t, { items: growingStorage() });
+  const text = readFileSync(s.file, 'utf8');
+  const growth = growthOf(growingStorage());
+  assert.ok(growth > 0);
+  // Grows fully, then writes part of the new text and fails; writing the old text back works.
+  const result = repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => false, writeImpl: failingWrite(growth + tearAt(growingStorage()), 'ENOSPC', { once: true }) });
+  assert.deepEqual(result, { status: 'failed', error: 'ENOSPC' });
+  assert.deepEqual(appReads(s.file), JSON.parse(text), 'the app reads every key it saved');
+  assert.equal(existsSync(journalOf(s.file)), false);
+  // A later run repairs as usual.
+  assert.equal(repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => false }).status, 'repaired');
+  assert.deepEqual(appReads(s.file), repairStoredTabs(growingStorage()).items);
+});
+
+test('a write that fails right before its end still puts back a file the app reads in full', noSymlinks, (t) => {
+  const items = growingStorage();
+  const s = setup(t, { items });
+  const text = readFileSync(s.file, 'utf8');
+  const next = Buffer.byteLength(JSON.stringify(repairStoredTabs(items).items, null, 2));
+  // Past the old text's end: what's written back must cover the new bytes there too.
+  const result = repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => false, writeImpl: failingWrite(growthOf(items) + next - 2, 'EIO', { once: true }) });
+  assert.deepEqual(result, { status: 'failed', error: 'EIO' });
+  assert.deepEqual(appReads(s.file), JSON.parse(text));
+});
+
+test('a repair killed mid-write is undone from its journal, even while the app runs', noSymlinks, (t) => {
+  const items = growingStorage();
+  const s = setup(t, { items });
+  const text = readFileSync(s.file, 'utf8');
+  // Writing the old text back fails too, as a kill would leave it: cut off, journal kept.
+  const result = repairPaneTabs({ home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => false, writeImpl: failingWrite(growthOf(items) + tearAt(items)) });
+  assert.equal(result.status, 'failed');
+  const torn = appReads(s.file);
+  assert.notDeepEqual(torn, JSON.parse(text), 'neither the old file...');
+  assert.notDeepEqual(torn, repairStoredTabs(items).items, '...nor the repaired one');
+  const journal = JSON.parse(readFileSync(journalOf(s.file), 'utf8'));
+  assert.equal(journal.old.trimEnd(), text);
+
+  // The app starts again; its sidecar's first call puts the file back before the app's next save.
+  lockApp(s.dir, 42);
+  const opts = { root: s.root, home: s.home, env: {}, platform: PLATFORM, host: HOST, isAlive: () => true, spawnImpl: () => ({ pid: 1, on() {}, unref() {} }) };
+  assert.equal(startPaneTabRepair(opts), 'waiting');
+  assert.deepEqual(appReads(s.file), JSON.parse(text));
+  assert.equal(existsSync(journalOf(s.file)), false);
+});
+
+test('recoverJournal only undoes a cut-off write: a save the app made since stands', noSymlinks, (t) => {
+  const s = setup(t);
+  const text = readFileSync(s.file, 'utf8');
+  const next = JSON.stringify({ x: 'y'.repeat(text.length - 8) });
+  assert.equal(next.length, text.length);
+  const journal = JSON.stringify({ old: text, new: next });
+  // The app saved over the file since.
+  writeFileSync(journalOf(s.file), journal);
+  hostSave(s.file, 'zoomLevel', '1.5');
+  const saved = readFileSync(s.file, 'utf8');
+  assert.equal(recoverJournal({ file: s.file }), false);
+  assert.equal(readFileSync(s.file, 'utf8'), saved);
+  assert.equal(existsSync(journalOf(s.file)), false, 'dropped');
+  // The write finished.
+  writeFileSync(s.file, next);
+  writeFileSync(journalOf(s.file), journal);
+  assert.equal(recoverJournal({ file: s.file }), false);
+  assert.equal(readFileSync(s.file, 'utf8'), next);
+  // An unreadable journal is dropped, the file left as it is.
+  writeFileSync(journalOf(s.file), '{"old": ');
+  assert.equal(recoverJournal({ file: s.file }), false);
+  assert.equal(readFileSync(s.file, 'utf8'), next);
+  assert.equal(existsSync(journalOf(s.file)), false);
+  // Cut off partway: put back, and kept for the next try while that fails.
+  writeFileSync(s.file, next.slice(0, 40) + text.slice(40));
+  writeFileSync(journalOf(s.file), journal);
+  assert.equal(recoverJournal({ file: s.file, writeImpl: failingWrite(0, 'EIO') }), false);
+  assert.equal(readFileSync(journalOf(s.file), 'utf8'), journal);
+  assert.equal(recoverJournal({ file: s.file }), true);
+  assert.equal(readFileSync(s.file, 'utf8'), text);
+  assert.equal(existsSync(journalOf(s.file)), false);
 });

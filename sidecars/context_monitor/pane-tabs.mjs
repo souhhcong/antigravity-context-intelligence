@@ -13,7 +13,7 @@
 // when it already is (a hook run from agy CLI), otherwise by a small detached
 // process that waits for the app to quit.
 import { spawn } from 'node:child_process';
-import { closeSync, fstatSync, fsyncSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, fstatSync, fsyncSync, ftruncateSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -158,9 +158,10 @@ function pluginDisabled({ home }) {
 }
 
 /**
- * True when agy runs this copy under the current id (a plugins/ entry,
- * symlinked or not, that resolves here and whose plugin.json names it), and
- * no enabled plugin still registers the old sidecar id. A disabled old copy
+ * True when agy runs this copy under the current id (an enabled plugins/
+ * entry, symlinked or not, that resolves here and whose plugin.json names
+ * it), and no enabled plugin still registers the old sidecar id. A tab
+ * pointed at a disabled copy would only trade one missing view for another. A disabled old copy
  * (the migration keeps one while settings still point into it) registers
  * nothing, so its saved tabs already show the error.
  */
@@ -183,7 +184,7 @@ export function ownsCurrentId({ root = DEFAULT_ROOT, home = homedir() } = {}) {
       if (!disabled(name)) return false;
       continue;
     }
-    if (id !== PLUGIN_NAME) continue;
+    if (id !== PLUGIN_NAME || disabled(name)) continue;
     try {
       if (realpathSync(join(plugins, name)) === self) owns = true;
     } catch {
@@ -224,17 +225,141 @@ function readFd(fd) {
   }
 }
 
+const SPACE = 0x20;
+
+/** Writes all of `buf` at `pos`; a write that makes no progress is an error. */
+function writeAll(fd, buf, pos, writeImpl) {
+  for (let off = 0; off < buf.length; ) {
+    const n = writeImpl(fd, buf, off, buf.length - off, pos + off);
+    if (!(n > 0)) throw Object.assign(new Error('short write'), { code: 'EIO' });
+    off += n;
+  }
+}
+
+/** `buf` with spaces after it up to `length` bytes (JSON allows trailing spaces). */
+const padded = (buf, length) => (buf.length < length ? Buffer.concat([buf, Buffer.alloc(length - buf.length, SPACE)]) : buf);
+
+/** The file holds a JSON object, as the app's StorageManager needs to read it. */
+function isStorageJson(text) {
+  try {
+    const v = JSON.parse(text);
+    return !!v && typeof v === 'object' && !Array.isArray(v);
+  } catch {
+    return false;
+  }
+}
+
+/** Writes `text` to `path` through a synced temp file and a rename. */
+function writeAtomic(path, text) {
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    const fd = openSync(tmp, 'w', 0o600);
+    try {
+      writeFileSync(fd, text, 'utf-8');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 /**
- * Overwrites the open file from the start in one go. A shorter text is padded
- * with trailing spaces (valid JSON), so no truncate leaves a moment where the
- * file holds a cut-off copy.
+ * Replaces the open file's `oldText` with `text` in place, so that the file
+ * stays one the app can read when a write stops partway:
+ *   1. It first grows to its new length with spaces after the old JSON (still
+ *      valid JSON), so a full disk or a file size limit stops it there. A
+ *      shorter text is padded with spaces instead, so nothing is truncated.
+ *   2. With `journal`, the old and new text are saved there (synced, renamed
+ *      into place) before the overwrite, for recoverJournal() after a run
+ *      killed in the middle of it.
+ *   3. The overwrite then needs no new space. If it fails anyway, the old
+ *      text is written back over it.
+ * Throws when it couldn't write `text`; the file then holds `oldText`, or,
+ * when even writing it back failed, the journal does.
  */
-function overwrite(fd, text, oldText) {
-  const oldBytes = Buffer.byteLength(oldText);
-  let buf = Buffer.from(text, 'utf-8');
-  if (buf.length < oldBytes) buf = Buffer.concat([buf, Buffer.alloc(oldBytes - buf.length, 0x20)]);
-  for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off, off);
-  fsyncSync(fd);
+function overwrite(fd, text, oldText, { journal, writeImpl = writeSync } = {}) {
+  const old = Buffer.from(oldText, 'utf-8');
+  const next = padded(Buffer.from(text, 'utf-8'), old.length);
+  if (next.length > old.length) {
+    try {
+      writeAll(fd, Buffer.alloc(next.length - old.length, SPACE), old.length, writeImpl);
+    } catch (err) {
+      try {
+        ftruncateSync(fd, old.length);
+      } catch {
+        // Trailing spaces are harmless.
+      }
+      throw err;
+    }
+  }
+  // Both sides at the same length, so recoverJournal can tell a cut-off write.
+  if (journal) writeAtomic(journal, JSON.stringify({ old: padded(old, next.length).toString('utf-8'), new: next.toString('utf-8') }));
+  try {
+    writeAll(fd, next, 0, writeImpl);
+    fsyncSync(fd);
+  } catch (err) {
+    // Padded: the new text may have got past the old one's end. The journal stays if this fails too.
+    writeAll(fd, padded(old, next.length), 0, writeImpl);
+    fsyncSync(fd);
+    if (journal) rmSync(journal, { force: true });
+    throw err;
+  }
+  if (journal) rmSync(journal, { force: true });
+}
+
+/** Where a repair keeps the file's old and new text while it writes over it. */
+const journalPath = (file) => `${file}.context-intelligence-repair`;
+
+/**
+ * Puts back the file a killed repair left half-written. A write in place
+ * leaves each byte either old or new, so a file whose bytes all match one
+ * side or the other, but isn't the whole new text, is a cut-off write: the
+ * old text is put back. Anything else is a save the app made since (or the
+ * finished repair), which stands, and the journal is just dropped. Safe while
+ * the app runs: the app re-reads the file on each save, so restoring it
+ * before its next save keeps every key, and a save renamed over it meanwhile
+ * stands, as in repairPaneTabs. Returns true when it restored the file.
+ */
+export function recoverJournal({ file, writeImpl = writeSync }) {
+  const journal = journalPath(file);
+  const raw = readText(journal);
+  if (raw === null) return false;
+  let saved;
+  try {
+    saved = JSON.parse(raw);
+  } catch {
+    saved = null;
+  }
+  const old = typeof saved?.old === 'string' ? Buffer.from(saved.old, 'utf-8') : null;
+  const next = typeof saved?.new === 'string' ? Buffer.from(saved.new, 'utf-8') : null;
+  let fd;
+  try {
+    fd = openSync(file, 'r+');
+  } catch {
+    fd = null;
+  }
+  let keep = false;
+  try {
+    if (fd === null || !old || !next || old.length !== next.length || !isStorageJson(saved.old)) return false;
+    const cur = readFileSync(fd);
+    if (cur.length !== next.length || cur.equals(next) || cur.equals(old)) return false;
+    for (let i = 0; i < cur.length; i++) if (cur[i] !== old[i] && cur[i] !== next[i]) return false;
+    keep = true;
+    writeAll(fd, old, 0, writeImpl);
+    fsyncSync(fd);
+    keep = false;
+    return true;
+  } catch {
+    // The journal is kept for the next try.
+    return false;
+  } finally {
+    if (fd !== null) closeSync(fd);
+    if (!keep) rmSync(journal, { force: true });
+  }
 }
 
 /** True when `path` still names the open file (nothing was renamed over it). */
@@ -253,7 +378,8 @@ const WRITE_ATTEMPTS = 3;
 /**
  * Rewrites the app's saved old-id tabs if the app is closed. Returns
  * { status: 'repaired', changed } | { status: 'app-running' } | { status: 'none' }
- * | { status: 'busy' } (the file kept changing under it; a later run retries).
+ * | { status: 'busy' } (the file kept changing under it; a later run retries)
+ * | { status: 'failed', error } (the write failed; the file is as it was).
  *
  * The app has no lock on the file to share: it saves by reading it, writing a
  * temp file and renaming that over it. So the repair writes into the file it
@@ -270,14 +396,16 @@ export function repairPaneTabs({
   env = process.env,
   isAlive = pidAlive,
   host = hostname(),
-  // Test hooks: after planning (before the last comparison), and after the
-  // last look at the app's lock (right before the write).
+  // Test hooks: after planning (before the last comparison), after the last
+  // look at the app's lock (right before the write), and the write itself.
   staged = () => {},
   writing = () => {},
+  writeImpl = writeSync,
 } = {}) {
   const dir = appDataDir({ home, platform, env });
   const file = join(dir, 'app_storage.json');
   const running = () => isAppRunning({ dir, platform, isAlive, host });
+  recoverJournal({ file, writeImpl });
   // While the app runs, only look: it would write its in-memory copy back over a change.
   if (running()) return { status: planRepair(readText(file)) ? 'app-running' : 'none' };
   // Read only now that it's closed, so its last save on quit is in what gets rewritten.
@@ -297,7 +425,11 @@ export function repairPaneTabs({
       if (!stillAt(fd, file) || readText(file) !== text) continue;
       if (running()) return { status: 'app-running' };
       writing();
-      overwrite(fd, plan.out, text);
+      try {
+        overwrite(fd, plan.out, text, { journal: journalPath(file), writeImpl });
+      } catch (err) {
+        return { status: 'failed', error: err?.code || String(err?.message || err) };
+      }
       // Something renamed a save over the file since it was opened: that save
       // stands, and this write went to the file it replaced.
       if (!stillAt(fd, file)) continue;
@@ -324,6 +456,8 @@ export function startPaneTabRepair({
   spawnImpl = spawn,
 } = {}) {
   try {
+    // First, whatever else happens: a repair killed while writing left the file half-written.
+    recoverJournal({ file: join(appDataDir({ home, platform, env }), 'app_storage.json') });
     if (env.AGY_CTX_NO_MIGRATE === '1' || !ownsCurrentId({ root, home })) return 'skipped';
     const pidFile = waiterPidPath({ home });
     const waiter = Number(readFileSafe(pidFile));

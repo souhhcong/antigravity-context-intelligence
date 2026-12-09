@@ -25,7 +25,7 @@ import {
   statePath,
 } from '../sidecars/context_monitor/migrate.mjs';
 import { findAgyBinary } from '../sidecars/context_monitor/parser.mjs';
-import { LEGACY_SIDECAR_ID, SIDECAR_ID, appDataDir, startPaneTabRepair } from '../sidecars/context_monitor/pane-tabs.mjs';
+import { LEGACY_SIDECAR_ID, SIDECAR_ID, appDataDir, startPaneTabRepair, waitThenRepair } from '../sidecars/context_monitor/pane-tabs.mjs';
 import { PLUGIN_NAME } from '../sidecars/context_monitor/updates.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
@@ -64,6 +64,13 @@ function fakeAgy({ home, fail = {} }) {
     const verb = args[1];
     if (fail[verb]) return setImmediate(() => cb(new Error(fail[verb]), '', fail[verb]));
     if (verb === 'uninstall') rmSync(legacyPath({ home }), { recursive: true, force: true });
+    // Like agy: the enabled state goes to ~/.gemini/config/config.json, keyed by folder name.
+    if (verb === 'disable' || verb === 'enable') {
+      const cfg = join(home, '.gemini', 'config', 'config.json');
+      const json = existsSync(cfg) ? JSON.parse(readFileSync(cfg, 'utf8')) : {};
+      json.plugins = { ...json.plugins, [args[2]]: { ...json.plugins?.[args[2]], enabled: verb === 'enable' } };
+      writeFileSync(cfg, JSON.stringify(json, null, 2));
+    }
     return setImmediate(() => cb(null, verb === 'uninstall' ? `Uninstalled plugin "${args[2]}"` : '', ''));
   };
   return { calls, execFileImpl };
@@ -209,9 +216,61 @@ test('a finished migration starts the saved-tab repair itself (the earlier check
   assert.equal(res.status, 'done');
   assert.deepEqual(repaired, [{ root: done.root, home: done.home, env: {} }]);
 
-  const failed = setup(t);
-  await runMigration({ ...failed, env: {}, agyBin: 'agy', execFileImpl: fakeAgy({ home: failed.home, fail: { uninstall: 'nope' } }).execFileImpl, nowMs: 5, repairTabs });
-  assert.equal(repaired.length, 1, 'not while the old copy is still installed');
+  // The old copy is disabled, so it no longer registers the old id, even if it couldn't be removed.
+  const kept = setup(t);
+  const res2 = await runMigration({ ...kept, env: {}, agyBin: 'agy', execFileImpl: fakeAgy({ home: kept.home, fail: { uninstall: 'nope' } }).execFileImpl, nowMs: 5, repairTabs });
+  assert.equal(res2.status, 'failed');
+  assert.equal(repaired.length, 2, 'disabled but still installed');
+
+  const enabled = setup(t);
+  await runMigration({ ...enabled, env: {}, agyBin: 'agy', execFileImpl: fakeAgy({ home: enabled.home, fail: { disable: 'nope' } }).execFileImpl, nowMs: 5, repairTabs });
+  assert.equal(repaired.length, 2, 'not while the old copy is still enabled');
+});
+
+test('first sidecar start through the first quit: a migration that keeps the old copy (statusline) still repairs the saved tab', {
+  skip: process.platform === 'win32' && 'the app lock is a symlink',
+}, async (t) => {
+  const { home, root, old } = setup(t);
+  mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+  // A path the migration can't repoint, so the old copy's files stay.
+  writeFileSync(join(home, '.gemini', 'antigravity-cli', 'settings.json'), '{ "statusLine": { "command": "node ~/.gemini/config/plugins/context-monitor/cli/statusline.mjs" }, }');
+  const platform = 'linux';
+  const host = 'test-host';
+  const dir = appDataDir({ home, platform, env: {} });
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'app_storage.json');
+  const tab = { id: `sidecar__${LEGACY_SIDECAR_ID}__/`, content: { type: 'sidecarView', sidecarView: { sidecarId: LEGACY_SIDECAR_ID, path: '/' } } };
+  writeFileSync(file, JSON.stringify({ 'aux-pane-v2-session': JSON.stringify({ conversationPanes: { c: { tabs: [tab], activeTabId: tab.id } } }) }, null, 2));
+  // The app is running.
+  const alive = new Set([42]);
+  symlinkSync(`${host}-42`, join(dir, 'SingletonLock'));
+  const spawned = [];
+  const spawnImpl = () => {
+    spawned.push(4242);
+    return { pid: 4242, on() {}, unref() {} };
+  };
+  const opts = { platform, host, isAlive: (pid) => alive.has(pid), spawnImpl };
+
+  // The sidecar's start: the old copy is still enabled.
+  assert.equal(startPaneTabRepair({ root, home, env: {}, ...opts }), 'skipped');
+  // The migration it started disables the old copy but keeps its files for the statusline.
+  const res = await runMigration({ root, home, env: {}, agyBin: 'agy', execFileImpl: fakeAgy({ home }).execFileImpl, nowMs: 5, repairTabs: (o) => startPaneTabRepair({ ...o, ...opts }) });
+  assert.equal(res.status, 'waiting');
+  assert.equal(existsSync(join(old, 'plugin.json')), true);
+  assert.equal(spawned.length, 1, 'a waiter is queued for the quit');
+
+  // The first quit, with no hook run or sidecar restart in between: that waiter repairs.
+  let polls = 0;
+  const sleep = async () => {
+    if (++polls === 1) {
+      alive.delete(42);
+      rmSync(join(dir, 'SingletonLock'));
+    }
+  };
+  const result = await waitThenRepair({ root, home, env: {}, platform, host, isAlive: opts.isAlive, sleep });
+  assert.deepEqual(result, { status: 'repaired', changed: 1 });
+  const pane = JSON.parse(JSON.parse(readFileSync(file, 'utf8'))['aux-pane-v2-session']).conversationPanes.c;
+  assert.equal(pane.activeTabId, `sidecar__${SIDECAR_ID}__/`);
 });
 
 test('first run with both copies installed: the migration alone repoints the app\'s saved Context tab', async (t) => {
