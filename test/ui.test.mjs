@@ -2011,7 +2011,8 @@ test('the chart export button says what it does', async () => {
   assert.equal(buttons.length, 2);
   for (const b of buttons) {
     assert.match(b, /<span class="sec-export-label" aria-hidden="true">Copy image<\/span>/);
-    assert.match(b, /aria-label="Copy [a-z ]+ chart as image"/);
+    // The spoken name starts with the visible label, so "click Copy image" works in voice control.
+    assert.match(b, /aria-label="Copy image of [a-z ]+ chart"/);
     assert.match(b, /title="[^"]*session titles, IDs, paths and file names/);
   }
 });
