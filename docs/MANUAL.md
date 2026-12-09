@@ -124,3 +124,21 @@ npm run test:e2e
 ```
 
 Accessibility violations that predate these checks are listed in `e2e/a11y-baseline.json`. Deliberate exceptions, such as secondary text kept low-contrast so it doesn't clutter the pane, are listed with their reason in `e2e/a11y.spec.mjs`. A new violation fails the run, and so does a listed one that is gone, so the list only shrinks. After fixing one, rebuild the list with `E2E_UPDATE_A11Y_BASELINE=1 npm run test:e2e -- e2e/a11y.spec.mjs`.
+
+### Testing the CLI TUI
+
+The TUI has three suites besides the unit tests in `test/cli-tui.test.mjs`. Run `npm ci` first: the PTY suite needs the dev dependencies `@lydell/node-pty` (a node-pty fork with prebuilt binaries) and `@xterm/headless`, and skips itself without them.
+
+- **Golden frames** (`test/cli-tui-golden.test.mjs`) render every tab and overlay at 40x12, 80x24 and 120x40 from fixed sample sessions, plus one colored frame per tab, and compare them with the text files in `test/golden/tui/`. After an intended layout change, rewrite the files and review their diff:
+
+  ```bash
+  UPDATE_GOLDEN=1 node --test test/cli-tui-golden.test.mjs
+  ```
+
+- **Real terminal** (`test/cli-tui-pty.test.mjs`) starts `node cli/tui.mjs` in a pseudo-terminal against sample sessions in a temporary `HOME`, and asserts on the screen a headless xterm shows: alternate screen and hidden cursor, tab keys, `q`/Ctrl-C/SIGTERM cleanup, resizing, polling and saving settings. Linux and macOS only.
+- **Launcher** (`test/cli-launch-tui.test.mjs`) runs `cli/launch-tui.mjs` with fake `tmux` and `osascript` binaries first on `PATH` and checks the arguments they receive. Opening a real terminal app is still a manual check.
+
+```bash
+node --test test/cli-tui-golden.test.mjs test/cli-tui-pty.test.mjs test/cli-launch-tui.test.mjs
+node --test --experimental-test-coverage --test-coverage-include='cli/**'
+```

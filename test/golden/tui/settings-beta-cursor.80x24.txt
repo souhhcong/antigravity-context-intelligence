@@ -1,0 +1,24 @@
+Context Intelligence [AUTO·CLI] · Orchestrator · Hydrogen · Refactor CLI teleme…
+ 1 Overview   2 History (4)   3 Cache  [4 Settings]
+────────────────────────────────────────────────────────────────────────────────
+Display settings                                         shared with /statusline
+  Context ceiling                                                       < 200K >
+  Compact alert                                                          < 80% >
+  Cache TTL                                                               < 1h >
+
+Beta features (opt-in)                                                       2/6
+  [x] Compaction nudge (PreInvocation)
+      Nudge agent to wrap up and suggest /compact when compact-ready.
+▸ [x] Duplicate read guard (PreToolUse)
+      Block unchanged re-reads still in context once; retry goes through.
+  [ ] Runaway output alert (PreInvocation)
+      Nudge toward filtered/paged output after a 25K+ token tool step.
+  [ ] Heavy-context subagent nudge (PreInvocation)
+      Suggest delegating research at 150K+ context growing 5K+/turn.
+  [ ] Quota pressure nudge (PreInvocation)
+      Keep steps lean when active model group has <= 20% 5h/weekly quota.
+  [ ] Self-inspection CLI (Skill)
+      Unlock the context-intelligence skill local CLI.
+
+────────────────────────────────────────────────────────────────────────────────
+Compact alert: 80% · 1-4 tabs · ↑↓ select · Space toggle · s sessions · r refre…

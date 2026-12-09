@@ -1,0 +1,24 @@
+Context Intelligence [AUTO·CLI] · Orchestrator · Hydrogen · Refactor CLI teleme…
+ 1 Overview   2 History (4)  [3 Cache]  4 Settings
+────────────────────────────────────────────────────────────────────────────────
+Cache survival                                                  Orchestrator [m]
+▸   0–1m ████████████████████████████ 100% (1/1)
+    1–2m ████████████████████████████ 100% (1/1)
+    2–3m ░░░░░░░░░░░░░░░░░░░░░░░░░░░░   -  (0)
+    3–4m ░░░░░░░░░░░░░░░░░░░░░░░░░░░░   -  (0)
+    4–5m ░░░░░░░░░░░░░░░░░░░░░░░░░░░░   -  (0)
+   5–10m ░░░░░░░░░░░░░░░░░░░░░░░░░░░░   0% (0/1)
+  10–15m ░░░░░░░░░░░░░░░░░░░░░░░░░░░░   -  (0)
+    >15m ░░░░░░░░░░░░░░░░░░░░░░░░░░░░   -  (0)
+
+Bin 0–1m: 100% (1 hits / 0 misses)
+
+Forensics                                                                3 calls
+Learned TTL                                                 ~5m learned (4 gaps)
+Longest warm hit                                                     1m30s (92%)
+Self-evictions                                                          1 (-40K)
+Effort switches                                                     1 (1 missed)
+Top bust causes                                              SKILL.md loaded (1)
+
+────────────────────────────────────────────────────────────────────────────────
+1-4 tabs · ←→ bin · ↑↓ scroll · m model · s sessions · r refresh · ? help · q q…

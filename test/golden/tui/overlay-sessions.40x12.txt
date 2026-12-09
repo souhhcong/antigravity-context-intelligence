@@ -1,0 +1,12 @@
+Context [PIN] · Orchestrator · Hydrogen…
+[1 Overview]  2 History (4)   3 Cache  …
+────────────────────────────────────────
+┌─ Select Session (Enter to pick,… ┐
+│    Auto (follow CLI beacon / lat…│
+│    Refactor CLI telemetry  CLI ·…│
+│    [sub] Codebase Researcher  CL…│
+│▸ ✓ Fix flaky upload test  App · …│
+└──────────────────────────────────┘
+
+────────────────────────────────────────
+1-4 tabs · ↑↓ scroll · w waste · u suba…

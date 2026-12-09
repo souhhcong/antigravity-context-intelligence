@@ -1,0 +1,24 @@
+Context Intelligence [AUTO·CLI] · Orchestrator · Hydrogen · Refactor CLI teleme…
+[1 Overview]  2 History (4)   3 Cache   4 Settings
+────────────────────────────────────────────────────────────────────────────────
+51% used                                                             260K / 512K
+█████████████████████████████████████████░░░│░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
++12K/t · ~2t to compact · In compact band
+▸ Reclaimable: 32K (2 stale, 1 dup) [w]
+
+Breakdown                                                                4 turns
+● Files         ████░░░░░░                                              110K 42%
+● Thinking      ██░░░░░░░░                                               60K 23%
+● Assistant     ██░░░░░░░░                                               40K 15%
+● Terminal      █░░░░░░░░░                                              25K 9.6%
+● System prompt █░░░░░░░░░                                              15K 5.8%
+● User messages █░░░░░░░░░                                              10K 3.8%
+  Free space                                                            252K 49%
+
+Cache                                                                 84% cached
+Status                                                       ● Warm · ~4:15 left
+TTL                                                         ~5m learned (6 gaps)
+Cached / New                                                          210K / 50K
+↓ 10 more · j/k or ↑↓ scroll
+────────────────────────────────────────────────────────────────────────────────
+1-4 tabs · ↑↓ scroll · w waste · u subagents · s sessions · r refresh · ? help …

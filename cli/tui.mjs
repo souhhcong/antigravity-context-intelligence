@@ -3,6 +3,7 @@
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   CACHE_DROP_EVENTS,
   ID_RE,
@@ -324,6 +325,134 @@ export function pollSnapshot(
   return true;
 }
 
+const ESC = '\x1b';
+/** How long a lone Escape waits for the rest of a sequence before it counts as the Escape key. */
+export const ESCAPE_TIMEOUT_MS = 50;
+/**
+ * How long a partial sequence (`ESC [`, `ESC [ 1 ;`, `ESC O`) waits for its
+ * remaining bytes. These can only be the start of a key the TUI ignores or of
+ * an arrow split across reads, so waiting longer costs nothing visible.
+ */
+export const PARTIAL_SEQUENCE_TIMEOUT_MS = 500;
+
+/**
+ * Length of the escape sequence that starts at `s[i]` (an ESC), or -1 when `s`
+ * ends before the sequence does and more bytes may still arrive. With
+ * `flush`, whatever has arrived counts as complete.
+ *
+ * - CSI `ESC [ params final` and SS3 `ESC O params final` are one key each.
+ * - ESC before any other character is Meta (Alt) held with that key, which
+ *   terminals encode with an Escape prefix: `ESC q` is Meta+q, one key.
+ * - `ESC ESC [ A` is Meta with an arrow (iTerm2's Option+Up), also one key.
+ * @param {string} s
+ * @param {number} i
+ * @param {boolean} flush
+ * @returns {number}
+ */
+function escapeLength(s, i, flush) {
+  const next = s[i + 1];
+  if (next === undefined) return flush ? 1 : -1;
+  if (next === '[' || next === 'O') {
+    let j = i + 2;
+    // Parameter (0x30-0x3f) and intermediate (0x20-0x2f) bytes. SS3 takes them
+    // too: some terminfo entries send F13 as `ESC O 2 P` (Shift+F1).
+    while (j < s.length && s.charCodeAt(j) >= 0x20 && s.charCodeAt(j) <= 0x3f) j += 1;
+    if (j >= s.length) return flush ? j - i : -1;
+    const c = s.charCodeAt(j);
+    // A final byte ends the sequence; anything else means it was Meta+[ or
+    // Meta+O after all, and the bytes after it are keys of their own.
+    return c >= 0x40 && c <= 0x7e ? j + 1 - i : 2;
+  }
+  if (next === ESC) {
+    const inner = escapeLength(s, i + 1, flush);
+    return inner < 0 ? -1 : 1 + inner;
+  }
+  return 1 + String.fromCodePoint(/** @type {number} */ (s.codePointAt(i + 1))).length;
+}
+
+/**
+ * Splits buffered stdin input into single keys. A read can hold several keys
+ * when they arrive together (typing ahead while a frame draws, a paste, a slow
+ * link), and decodeKey only understands one at a time. A read can also end
+ * partway through a key (`ESC [` now, `B` in the next read); that tail comes
+ * back as `rest` to be prepended to the next read, unless `flush` says no more
+ * bytes are coming.
+ * @param {Buffer | string | null | undefined} buf
+ * @param {{ flush?: boolean }} [opts]
+ * @returns {{ keys: string[], rest: string }}
+ */
+export function splitKeys(buf, { flush = false } = {}) {
+  const s = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf || '');
+  const keys = [];
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === ESC) {
+      const len = escapeLength(s, i, flush);
+      if (len < 0) return { keys, rest: s.slice(i) };
+      keys.push(s.slice(i, i + len));
+      i += len;
+    } else if (s[i] === '\r' && s[i + 1] === '\n') {
+      keys.push('\r');
+      i += 2;
+    } else {
+      const ch = String.fromCodePoint(/** @type {number} */ (s.codePointAt(i)));
+      keys.push(ch);
+      i += ch.length;
+    }
+  }
+  return { keys, rest: '' };
+}
+
+/**
+ * Turns stdin reads into whole keys, holding back a key that a read cut short
+ * until its remaining bytes arrive. A lone Escape is only known to be the
+ * Escape key once nothing follows it for `escapeTimeoutMs`.
+ * @param {(keys: string[]) => void} onKeys
+ * @param {{ escapeTimeoutMs?: number, partialTimeoutMs?: number, setTimer?: typeof setTimeout, clearTimer?: typeof clearTimeout }} [opts]
+ */
+export function createKeyReader(
+  onKeys,
+  {
+    escapeTimeoutMs = ESCAPE_TIMEOUT_MS,
+    partialTimeoutMs = PARTIAL_SEQUENCE_TIMEOUT_MS,
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+  } = {},
+) {
+  // Keeps a UTF-8 character that a read split in two from turning into U+FFFD.
+  const decoder = new StringDecoder('utf8');
+  let pending = '';
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let timer = null;
+  const stopTimer = () => {
+    if (timer) clearTimer(timer);
+    timer = null;
+  };
+  /** @param {boolean} flush */
+  const emit = (flush) => {
+    const { keys, rest } = splitKeys(pending, { flush });
+    pending = rest;
+    if (keys.length) onKeys(keys);
+  };
+  return {
+    /** @param {Buffer | string} chunk */
+    push(chunk) {
+      stopTimer();
+      pending += Buffer.isBuffer(chunk) ? decoder.write(chunk) : String(chunk);
+      emit(false);
+      if (!pending) return;
+      timer = setTimer(
+        () => {
+          timer = null;
+          emit(true);
+        },
+        pending === ESC ? escapeTimeoutMs : partialTimeoutMs,
+      );
+    },
+    dispose: stopTimer,
+  };
+}
+
 /**
  * @param {Buffer | string | null | undefined} buf
  */
@@ -343,6 +472,9 @@ export function decodeKey(buf) {
   if (s === '\x1b[F' || s === '\x1bOF' || s === '\x1b[4~') return 'end';
   if (s === '\x1b[5~') return 'pageup';
   if (s === '\x1b[6~') return 'pagedown';
+  // Any other escape sequence is a key the TUI has no binding for: Meta+q,
+  // Ctrl+Up, F5. Ignore it rather than act on one of its bytes.
+  if (s[0] === ESC) return '';
   return s[0];
 }
 
@@ -1406,6 +1538,8 @@ if (isDirectEntrypoint(import.meta.url)) {
   let closed = false;
   /** @type {NodeJS.Timeout | null} */
   let timer = null;
+  /** @type {ReturnType<typeof createKeyReader> | null} */
+  let keyReader = null;
 
   const draw = () => {
     if (closed) return;
@@ -1419,6 +1553,7 @@ if (isDirectEntrypoint(import.meta.url)) {
     if (closed) return;
     closed = true;
     if (timer) clearInterval(timer);
+    keyReader?.dispose();
     try {
       if (process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
         process.stdin.setRawMode(false);
@@ -1430,38 +1565,8 @@ if (isDirectEntrypoint(import.meta.url)) {
     process.stdout.write('\x1b[?25h\x1b[?1049l');
   };
 
-  process.stdout.write('\x1b[?1049h\x1b[?25l');
-  draw();
-
-  if (process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
-    process.stdin.setRawMode(true);
-  }
-  process.stdin.resume();
-
-  process.stdin.on('data', (chunk) => {
-    const key = decodeKey(chunk);
-    const out = handleKey(state, key, {
-      onSaveCliConfig: (cfg) => saveCliConfig(cfg),
-      onSaveBetaConfig: (patch) => saveBetaConfig(patch),
-      onRefreshSessions: () => refreshSessionList(state, { appDataDirs: opts.appDataDirs, app: opts.app }),
-    });
-    if (out.quit) {
-      cleanup();
-      process.exit(0);
-    }
-    if (out.needsRefresh) {
-      pollSnapshot(state, { appDataDirs: opts.appDataDirs, app: opts.app, force: true });
-    }
-    if (out.needsRender) draw();
-  });
-
-  process.stdout.on('resize', draw);
-
-  timer = setInterval(() => {
-    pollSnapshot(state, { appDataDirs: opts.appDataDirs, app: opts.app });
-    draw();
-  }, opts.interval);
-
+  // Before switching screens: a signal that arrives while the first frame is
+  // drawing must still restore the terminal.
   process.on('SIGINT', () => {
     cleanup();
     process.exit(0);
@@ -1470,4 +1575,40 @@ if (isDirectEntrypoint(import.meta.url)) {
     cleanup();
     process.exit(0);
   });
+
+  process.stdout.write('\x1b[?1049h\x1b[?25l');
+  draw();
+
+  if (process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
+    process.stdin.setRawMode(true);
+  }
+  process.stdin.resume();
+
+  keyReader = createKeyReader((batch) => {
+    let render = false;
+    for (const raw of batch) {
+      const out = handleKey(state, decodeKey(raw), {
+        onSaveCliConfig: (cfg) => saveCliConfig(cfg),
+        onSaveBetaConfig: (patch) => saveBetaConfig(patch),
+        onRefreshSessions: () => refreshSessionList(state, { appDataDirs: opts.appDataDirs, app: opts.app }),
+      });
+      if (out.quit) {
+        cleanup();
+        process.exit(0);
+      }
+      if (out.needsRefresh) {
+        pollSnapshot(state, { appDataDirs: opts.appDataDirs, app: opts.app, force: true });
+      }
+      render ||= out.needsRender;
+    }
+    if (render) draw();
+  });
+  process.stdin.on('data', (chunk) => keyReader?.push(chunk));
+
+  process.stdout.on('resize', draw);
+
+  timer = setInterval(() => {
+    pollSnapshot(state, { appDataDirs: opts.appDataDirs, app: opts.app });
+    draw();
+  }, opts.interval);
 }
