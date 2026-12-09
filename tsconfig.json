@@ -1,0 +1,26 @@
+{
+  // Type-checks the plain .mjs files in "include" through their JSDoc; nothing
+  // is compiled or emitted. Every file there is checked, new ones included;
+  // the `// @ts-check` headers only tell editors outside this project to check.
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "target": "es2024",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    // TS 7 turns strict on by default; this project opts into its checks one
+    // at a time. noImplicitAny: every value has a known type or an explicit
+    // `any` (only for JSON from outside: hook payloads, other programs' files).
+    "strict": false,
+    "noImplicitAny": true,
+    "skipLibCheck": true
+  },
+  "include": [
+    "sidecars/context_monitor/*.mjs",
+    "cli/*.mjs",
+    "hooks/*.mjs",
+    "skills/context-intelligence/scripts/*.mjs"
+  ]
+}

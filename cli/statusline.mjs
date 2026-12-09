@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// @ts-check
 import { readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -44,6 +45,38 @@ const LIMIT_SET = new Set(LIMIT_PRESETS);
 const COMPACT_SET = new Set(COMPACT_PRESETS);
 const TTL_SET = new Set(TTL_PRESETS);
 
+/** @typedef {import('./shared.mjs').CliConfig} CliConfig */
+/** @typedef {import('./shared.mjs').LooseSnapshot} LooseSnapshot */
+/**
+ * A quota bucket as Antigravity or `agy usage` sends it: field names vary by
+ * version (`remaining_fraction` or `remainingFraction`, ...), so every read
+ * checks the value. MAP_KEY holds the key it had in a map of buckets.
+ * @typedef {{ [key: string | symbol]: any }} RawQuotaBucket
+ */
+/**
+ * @typedef {object} QuotaWindow
+ * @property {number} remainingFraction 0..1
+ * @property {number | null} resetTimeMs
+ */
+/** Command-line options as parseArgs returns them; any may be left out. */
+/** @typedef {Partial<ReturnType<typeof parseArgs>>} StatuslineOptions */
+/**
+ * What Antigravity pipes to the statusline on stdin (see parseStdinPayload).
+ * @typedef {object} StatuslinePayload
+ * @property {boolean} [hasPayload]
+ * @property {string} [conversationId]
+ * @property {string} [transcriptPath]
+ * @property {string} [cwd]
+ * @property {string} [modelName]
+ * @property {string} [title]
+ * @property {number | null} [terminalWidth]
+ * @property {any} [quota]
+ */
+
+/**
+ * @param {string[]} [argv]
+ * @param {{ env?: NodeJS.ProcessEnv, columns?: number }} [options]
+ */
 export function parseArgs(argv = [], { env = process.env, columns = process.stdout?.columns } = {}) {
   const defaultWidth = Number(columns) || Number(env?.COLUMNS) || 100;
   const opts = {
@@ -52,7 +85,7 @@ export function parseArgs(argv = [], { env = process.env, columns = process.stdo
     widthExplicit: false,
     conversation: '',
     transcript: '',
-    appDataDirs: [],
+    appDataDirs: /** @type {string[]} */ ([]),
     app: 'all',
     limit: '',
     compact: '',
@@ -140,6 +173,10 @@ export function usageText() {
   ].join('\n');
 }
 
+/**
+ * @param {unknown} rawText The statusline JSON Antigravity writes to stdin.
+ * @returns {StatuslinePayload}
+ */
 export function parseStdinPayload(rawText) {
   const s = String(rawText || '').trim();
   if (!s) return { hasPayload: false };
@@ -193,6 +230,10 @@ function loadPersistedAccountUsage(env = process.env) {
   return undefined;
 }
 
+/**
+ * @param {RawQuotaBucket | null | undefined} bucket
+ * @returns {number | null}
+ */
 function readBucketFraction(bucket) {
   if (!bucket || typeof bucket !== 'object') return null;
   const frac = bucket.remaining_fraction ?? bucket.remainingFraction;
@@ -202,6 +243,10 @@ function readBucketFraction(bucket) {
   return null;
 }
 
+/**
+ * @param {RawQuotaBucket | null | undefined} bucket
+ * @returns {number | null}
+ */
 function readBucketResetMs(bucket) {
   if (!bucket || typeof bucket !== 'object') return null;
   const raw =
@@ -221,6 +266,11 @@ function readBucketResetMs(bucket) {
   return null;
 }
 
+/**
+ * @param {RawQuotaBucket | null | undefined} bucket
+ * @param {number} nowMs
+ * @returns {QuotaWindow | null}
+ */
 function normalizeQuotaWindow(bucket, nowMs) {
   const remainingFraction = readBucketFraction(bucket);
   if (remainingFraction == null) return null;
@@ -231,6 +281,9 @@ function normalizeQuotaWindow(bucket, nowMs) {
 
 // Returns the same group keys as quotaGroupForModel: Claude and GPT models
 // share Antigravity's third-party ('3p') quota, so their buckets map there too.
+/**
+ * @param {unknown} raw
+ */
 function quotaGroupForTag(raw) {
   const tag = typeof raw === 'string' ? raw.toLowerCase() : '';
   if (!tag) return '';
@@ -250,6 +303,9 @@ const MAP_KEY = Symbol('quotaMapKey');
 
 // Checks each identifying field in precedence order, so an opaque id or map
 // key (e.g. 'bucket-17') does not hide a recognizable name or label.
+/**
+ * @param {RawQuotaBucket} bucket
+ */
 function inferBucketGroup(bucket) {
   if (!bucket || typeof bucket !== 'object') return '';
   for (const field of ['group', 'model', 'id', MAP_KEY, 'name', 'label']) {
@@ -270,6 +326,9 @@ const SEVEN_DAY_RE = /7\s*[-_]?\s*d(?:ays?)?/g;
 // A camelCase hump also ends a word, so 'wk' there counts when it is a whole
 // word: 'gemini-wkRolling', 'quotaWk', 'WKRolling'. 'wkspace-1' has no such
 // word, and neither does an opaque mixed-case id like 'xYwkQ2'.
+/**
+ * @param {string} raw
+ */
 function hasWeeklyCamelWord(raw) {
   return raw
     .replace(/([a-z])([A-Z])/g, '$1 $2')
@@ -283,6 +342,9 @@ function hasWeeklyCamelWord(raw) {
 // word ('usage7d', '7dRolling', 'rolling7days', 'P7D'), but not inside an
 // opaque id: touching another digit ('bucket-a7d9', or '17d', which is not
 // seven days) or within an all-hex run ('3f7d2a1b', 'fa7dce').
+/**
+ * @param {string} tag
+ */
 function hasSevenDayToken(tag) {
   for (const m of tag.matchAll(SEVEN_DAY_RE)) {
     const before = /[a-z0-9]*$/.exec(tag.slice(0, m.index))[0];
@@ -294,12 +356,16 @@ function hasSevenDayToken(tag) {
   return false;
 }
 
+/**
+ * @param {unknown} raw
+ * @param {boolean} explicit A `window` field, which may name the window more loosely.
+ */
 function quotaWindowForTag(raw, explicit) {
   const tag = typeof raw === 'string' ? raw.toLowerCase() : '';
   if (!tag) return '';
   const weekly = explicit
     ? WEEKLY_WINDOW_RE.test(tag)
-    : WEEKLY_WORD_RE.test(tag) || hasWeeklyCamelWord(raw) || hasSevenDayToken(tag);
+    : WEEKLY_WORD_RE.test(tag) || hasWeeklyCamelWord(/** @type {string} */ (raw)) || hasSevenDayToken(tag); // tag is set, so raw is a string
   if (weekly) return 'weekly';
   if (/hour|five|(?:^|[^a-z0-9])5\s*h(?:rs?)?(?:[^a-z0-9]|$)/.test(tag)) return 'fiveHour';
   return '';
@@ -308,6 +374,9 @@ function quotaWindowForTag(raw, explicit) {
 // An explicit window wins; otherwise the first id, map key, label or name that
 // names a window decides, so an opaque id does not hide a weekly label.
 // Unrecognized buckets count as five-hour.
+/**
+ * @param {RawQuotaBucket} bucket
+ */
 function inferBucketWindow(bucket) {
   const explicit = quotaWindowForTag(bucket.window, true);
   if (explicit) return explicit;
@@ -318,6 +387,11 @@ function inferBucketWindow(bucket) {
   return 'fiveHour';
 }
 
+/**
+ * @param {any} rawQuota The `quota` field of the statusline payload: an accountUsage, a window pair, one bucket, or a list or map of buckets.
+ * @param {string} [activeModel]
+ * @param {number} [nowMs]
+ */
 export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.now()) {
   if (!rawQuota || typeof rawQuota !== 'object') return null;
 
@@ -343,11 +417,12 @@ export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.
   }
 
   // Case 3: array of buckets or map of bucket objects
+  /** @type {RawQuotaBucket[]} */
   let buckets = [];
   if (Array.isArray(rawQuota)) {
-    buckets = rawQuota.filter((b) => b && typeof b === 'object');
+    buckets = rawQuota.filter((/** @type {unknown} */ b) => b && typeof b === 'object');
   } else if (Array.isArray(rawQuota.buckets)) {
-    buckets = rawQuota.buckets.filter((b) => b && typeof b === 'object');
+    buckets = rawQuota.buckets.filter((/** @type {unknown} */ b) => b && typeof b === 'object');
   } else {
     for (const [k, v] of Object.entries(rawQuota)) {
       if (v && typeof v === 'object' && !Array.isArray(v)) {
@@ -381,6 +456,13 @@ export function normalizeIncomingQuota(rawQuota, activeModel = '', nowMs = Date.
   return fiveHour || weekly ? { fiveHour, weekly } : null;
 }
 
+/**
+ * @param {LooseSnapshot | null} snap
+ * @param {any} accountUsage The cached `agy usage` result; undefined when not loaded, null when disabled.
+ * @param {string | undefined} payloadModelName
+ * @param {number} nowMs
+ * @param {any} [payloadQuota]
+ */
 function attachQuota(snap, accountUsage, payloadModelName, nowMs, payloadQuota = null) {
   if (!snap) return snap;
   const activeModel = snap.rawModel || payloadModelName || snap.modelName || '';
@@ -399,6 +481,10 @@ function attachQuota(snap, accountUsage, payloadModelName, nowMs, payloadQuota =
   return { ...snap, accountUsage, activeQuota };
 }
 
+/**
+ * @param {StatuslineOptions} [opts]
+ * @param {StatuslinePayload} [payload]
+ */
 export function resolveStatuslineWidth(opts = {}, payload = {}) {
   if (opts.widthExplicit) return opts.width;
   if (payload?.terminalWidth != null && Number.isFinite(payload.terminalWidth) && payload.terminalWidth >= 20) {
@@ -407,6 +493,9 @@ export function resolveStatuslineWidth(opts = {}, payload = {}) {
   return opts.width;
 }
 
+/**
+ * @param {{ opts?: StatuslineOptions, payload?: StatuslinePayload, env?: NodeJS.ProcessEnv, home?: string, nowMs?: number }} [args]
+ */
 export function loadStatuslineSnapshot({
   opts = {},
   payload = {},
@@ -481,6 +570,11 @@ export function loadStatuslineSnapshot({
   );
 }
 
+/**
+ * @param {any} snap
+ * @param {any} comp
+ * @param {{ nowMs?: number, accountUsage?: any }} [options]
+ */
 function collectAlerts(snap, comp, { nowMs = Date.now(), accountUsage } = {}) {
   const alerts = [];
   const ctx = Number(snap.currentContext) || 0;
@@ -540,6 +634,9 @@ function collectAlerts(snap, comp, { nowMs = Date.now(), accountUsage } = {}) {
     }
   }
   if (quota) {
+    /**
+     * @param {Partial<QuotaWindow> | null | undefined} win
+     */
     const unexpired = (win) => {
       if (!win || typeof win.remainingFraction !== 'number' || !Number.isFinite(win.remainingFraction)) return null;
       if (Number.isFinite(win.resetTimeMs) && win.resetTimeMs <= nowMs) return null;
@@ -562,6 +659,10 @@ function collectAlerts(snap, comp, { nowMs = Date.now(), accountUsage } = {}) {
   return alerts;
 }
 
+/**
+ * @param {any} rawSnap
+ * @param {{ lines?: string, width?: number, color?: boolean, cliConfig?: Partial<CliConfig>, nowMs?: number, accountUsage?: any }} [options]
+ */
 export function renderStatusline(
   rawSnap,
   { lines = 'auto', width = 100, color = true, cliConfig = {}, nowMs = Date.now(), accountUsage } = {},
@@ -658,6 +759,7 @@ function readStdinBounded(maxBytes = 131_072, timeoutMs = 150) {
       resolvePromise('');
       return;
     }
+    /** @type {Buffer[]} */
     const chunks = [];
     let total = 0;
     let done = false;

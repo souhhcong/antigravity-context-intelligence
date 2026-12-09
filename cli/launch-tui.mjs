@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// @ts-check
 import { spawn, spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,28 +10,37 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_TUI_PATH = join(__dirname, 'tui.mjs');
 const VALID_TABS = new Set(['overview', 'history', 'cache', 'settings']);
 
+/** @param {unknown} str */
 export function shellQuote(str) {
   return `'${String(str ?? '').replace(/'/g, "'\\''")}'`;
 }
 
+/** @param {unknown} str */
 export function winQuote(str) {
   const s = String(str ?? '');
   if (!/[\s"&|<>^%]/.test(s)) return s;
   return `"${s.replace(/"/g, '\\"')}"`;
 }
 
+/** @param {unknown} str */
 export function psQuote(str) {
   return `'${String(str ?? '').replace(/'/g, "''")}'`;
 }
 
+/** @param {string[]} execArgs */
 export function formatPowerShellCommand(execArgs) {
   return `& ${execArgs.map(psQuote).join(' ')}`;
 }
 
+/** @param {string[]} execArgs */
 export function formatCmdCommand(execArgs) {
   return execArgs.map(winQuote).join(' ');
 }
 
+/**
+ * @param {string[]} execArgs
+ * @param {NodeJS.Platform} [platform]
+ */
 export function formatLaunchCommand(execArgs, platform = process.platform) {
   if (platform === 'win32') {
     return `PowerShell: ${formatPowerShellCommand(execArgs)}\ncmd.exe:    ${formatCmdCommand(execArgs)}`;
@@ -38,6 +48,7 @@ export function formatLaunchCommand(execArgs, platform = process.platform) {
   return execArgs.map(shellQuote).join(' ');
 }
 
+/** @param {unknown} str */
 export function escapeAppleScript(str) {
   return String(str ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
@@ -57,6 +68,12 @@ export function buildTuiArgs({ conversationId = '', appDataDir = '', tab = '' } 
   return args;
 }
 
+/**
+ * @param {{
+ *   env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform, isTty?: boolean, split?: boolean,
+ *   nodePath?: string, tuiPath?: string, tuiArgs?: string[],
+ * }} [options]
+ */
 export function detectLauncher({
   env = process.env,
   platform = process.platform,
@@ -234,6 +251,7 @@ export function launchTui({
   return { launched: true, method: target.method, label: target.label, command };
 }
 
+/** @param {string[]} [argv] */
 function parseArgs(argv = []) {
   const opts = { conversationId: '', appDataDir: '', tab: '', split: false, help: false };
   forEachCliFlag(argv, (flag, takeValue, arg) => {
