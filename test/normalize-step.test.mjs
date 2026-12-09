@@ -191,3 +191,21 @@ test('a turn with no usable model runs its own phase\'s model, not the other pha
   // The session's active model follows: the pane picks the cache profile by it.
   assert.equal(res.rawModel, 'gemini-4-neon-high');
 });
+
+test('the first executor turn with no usable model stays unknown, not the planner\'s', () => {
+  const turn = (i, model, input, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 10, ...extra });
+  const res = parseTranscript(
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' }),
+      turn(1, 'gemini-4-neon-high', 120_000, { tool_calls: [{ name: 'exit_plan_mode' }] }),
+      JSON.stringify({ step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'plan approved' }),
+      turn(3, { id: 'gemini-4-hydrogen-high' }, 30_000),
+    ].join('\n'),
+  );
+  assert.equal(res.turns.length, 2);
+  assert.notEqual(res.turns[1].model, 'gemini-4-neon-high', 'not billed as the planner');
+  assert.ok(!res.turns[1].compacted, 'the smaller executor context is not a compaction');
+  assert.equal(res.compactionCount, 0);
+  assert.equal(res.rawModel, 'gemini-4-neon-high', 'the last known model stays the active one');
+});

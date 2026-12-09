@@ -3945,11 +3945,14 @@ export function analyzeTranscriptSteps(steps, _fileSizeBytes = 0, fallbackMtimeM
         plannerModel = step.model;
       }
     }
-    // A turn with no usable model ran its phase's model: in plan/execute
-    // sessions the last model overall may be the other phase's.
-    const turnModel = (inExecutionPhase ? executorModel : plannerModel) || rawModel;
+    // A turn with no usable model ran its phase's last model, or one not known
+    // yet: in plan/execute sessions the last model overall may be the other
+    // phase's, and borrowing it would bill the turn at that model's rate and
+    // read the hand-off's smaller context as a compaction. Outside plan/execute
+    // every turn is the planner's, so this is simply the last model.
+    const turnModel = inExecutionPhase ? executorModel : plannerModel;
     // The latest turn's model is the session's active one (cache profile, header).
-    rawModel = turnModel;
+    if (turnModel) rawModel = turnModel;
 
     const prevStep = !pendingCheckpoint && prevTurnIdx >= 0 ? steps[prevTurnIdx] : null;
     const prevToolCalls = Array.isArray(prevStep?.tool_calls) ? prevStep.tool_calls : [];
