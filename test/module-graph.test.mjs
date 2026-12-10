@@ -121,6 +121,19 @@ test('rename refuses clashes, captures, and names a module only re-exports', nee
   refuses('lib/b.mjs', 'double', 'x', /doesn't export double/);
 });
 
+test('rename follows an await import() binding that a module exports again', needsEslint, (t) => {
+  const root = fixture(t, {
+    'lazy.mjs': `const { double } = await import('./lib/a.mjs');\nconst { double: dbl } = await import('./lib/a.mjs');\n\nexport { double, dbl };\n`,
+    'lazy-user.mjs': `import { dbl, double } from './lazy.mjs';\n\nexport const eight = double(4) + dbl(0);\n`,
+  });
+  const { files } = renameExport(eslint, root, 'lib/a.mjs', 'double', 'twofold');
+  assert.equal(files.get('lazy.mjs'), `const { twofold } = await import('./lib/a.mjs');\nconst { twofold: dbl } = await import('./lib/a.mjs');\n\nexport { twofold, dbl };\n`);
+  assert.equal(files.get('lazy-user.mjs'), `import { dbl, twofold } from './lazy.mjs';\n\nexport const eight = twofold(4) + dbl(0);\n`, 'followed through lazy.mjs; the alias stays');
+
+  const clash = fixture(t, { 'lazy.mjs': `const { double } = await import('./lib/a.mjs');\nconst other = 2;\n\nexport { double, other as twofold };\n` });
+  assert.throws(() => renameExport(eslint, clash, 'lib/a.mjs', 'double', 'twofold'), (err) => err instanceof CodemodError && /lazy\.mjs exports double and already exports twofold/.test(err.message));
+});
+
 test('move takes the declaration and its comment, and repoints every import', needsEslint, (t) => {
   const { files } = moveExport(eslint, fixture(t), 'double', 'lib/a.mjs', 'lib/b.mjs');
   const a = files.get('lib/a.mjs');
