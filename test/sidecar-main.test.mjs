@@ -13,9 +13,10 @@ const ID = 'dddddddd-1111-2222-3333-444444444444';
 
 const SDK_STUB = `
 export class Response {
-  constructor(body, { contentType = 'text/plain', headers = {} } = {}) {
+  constructor(body, { contentType = 'text/plain', status = 200, headers = {} } = {}) {
     this.body = body;
     this.contentType = contentType;
+    this.status = status;
     this.headers = headers;
   }
 }
@@ -114,9 +115,7 @@ test('main.mjs registers the page, static assets and the context API, then runs'
   const { app, dir } = await loadSidecar(t);
   assert.equal(app.running, true);
   assert.deepEqual([...app.pages.keys()], ['/']);
-  const ui = readdirSync(join(dir, 'ui')).map((f) => `/ui/${f}`);
-  assert.ok(ui.length > 1);
-  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/api/sessions', '/api/update-status', '/styles.css', ...ui].sort());
+  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/api/sessions', '/api/update-status', '/styles.css', '/ui'].sort());
   assert.deepEqual([...(app.posts?.keys() || [])], ['/api/beta-config', '/api/update']);
   for (const { method } of app.apis.values()) assert.equal(method, 'GET');
 
@@ -127,12 +126,32 @@ test('main.mjs registers the page, static assets and the context API, then runs'
   assert.equal(css.headers['Cache-Control'], 'no-store');
   assert.equal(css.body, readFileSync(join(dir, 'styles.css'), 'utf-8'));
 
-  for (const route of ui) {
-    const js = app.apis.get(route).fn();
+  const ui = readdirSync(join(dir, 'ui'));
+  assert.ok(ui.length > 1);
+  for (const file of ui) {
+    const js = app.apis.get('/ui').fn({ file });
     assert.equal(js.contentType, 'application/javascript; charset=utf-8');
     assert.equal(js.headers['Cache-Control'], 'no-store');
-    assert.equal(js.body, readFileSync(join(dir, route.slice(1)), 'utf-8'));
+    assert.equal(js.body, readFileSync(join(dir, 'ui', file), 'utf-8'));
   }
+  for (const file of [undefined, '', '../main.mjs', '..%2Fmain.mjs', 'core', 'ui/core.js', 'missing.js']) {
+    const res = app.apis.get('/ui').fn(file === undefined ? {} : { file });
+    assert.equal(res.status, 404, String(file));
+  }
+});
+
+// A sidecar keeps running across an in-pane Update (the pane reloads 1.2 s
+// later against the same process), and the legacy view across every update.
+// So it must serve the ui/ files the newly installed index.html asks for,
+// even ones that did not exist when it started.
+test('a running sidecar serves ui/ files added or renamed after it started', async (t) => {
+  const { app, dir } = await loadSidecar(t);
+  const serve = (file) => app.apis.get('/ui').fn({ file });
+  writeFileSync(join(dir, 'ui', 'added-later.js'), 'const ADDED_LATER = 1;\n');
+  renameSync(join(dir, 'ui', 'cache.js'), join(dir, 'ui', 'prompt-cache.js'));
+  assert.equal(serve('added-later.js').body, 'const ADDED_LATER = 1;\n');
+  assert.equal(serve('prompt-cache.js').body, readFileSync(join(dir, 'ui', 'prompt-cache.js'), 'utf-8'));
+  assert.equal(serve('cache.js').status, 404);
 });
 
 test('/api/context rejects missing and malformed conversation ids before touching disk', async (t) => {

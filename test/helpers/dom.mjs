@@ -406,7 +406,7 @@ export class Document {
 export function uiScripts() {
   const dir = join(repoDir, 'sidecars', 'context_monitor');
   const html = readFileSync(join(dir, 'index.html'), 'utf-8');
-  const files = [...html.matchAll(/<script src="\/(ui\/[\w-]+\.js)" defer><\/script>/g)].map((m) => m[1]);
+  const files = [...html.matchAll(/<script src="\/ui\?file=([\w-]+\.js)" defer><\/script>/g)].map((m) => `ui/${m[1]}`);
   assert.ok(files.length > 0, 'index.html loads the ui/ scripts');
   return files.map((file) => ({ file, code: readFileSync(join(dir, file), 'utf-8') }));
 }

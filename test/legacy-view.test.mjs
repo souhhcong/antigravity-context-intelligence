@@ -132,7 +132,7 @@ test('an old tab gets the current pane, without a second migration or update che
   assert.ok(app, 'the view started a sidecar app');
   assert.equal(app.running, true);
   assert.equal(app.pages.get('/')(), readFileSync(join(current, 'index.html'), 'utf8'), 'the same pane as new tabs');
-  assert.equal(app.apis.get('GET /ui/core.js')().body, readFileSync(join(current, 'ui', 'core.js'), 'utf8'));
+  assert.equal(app.apis.get('GET /ui')({ file: 'core.js' }).body, readFileSync(join(current, 'ui', 'core.js'), 'utf8'));
   assert.deepEqual(app.apis.get('GET /api/context')({}), { conversationId: null, hasData: false, etag: 'none' });
 
   const status = await app.apis.get('GET /api/update-status')({ force: '1' });

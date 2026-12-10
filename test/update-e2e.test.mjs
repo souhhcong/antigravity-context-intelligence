@@ -12,7 +12,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -25,18 +25,19 @@ const OLD_VERSION = '0.0.1';
 
 const SDK_STUB = `
 export class Response {
-  constructor(body, { contentType = 'text/plain', headers = {} } = {}) {
-    Object.assign(this, { body, contentType, headers });
+  constructor(body, { contentType = 'text/plain', status = 200, headers = {} } = {}) {
+    Object.assign(this, { body, contentType, status, headers });
   }
 }
 export class SidecarApp {
   constructor() {
+    this.pages = new Map();
     this.gets = new Map();
     this.posts = new Map();
     this.config = {};
     (globalThis.__e2eSidecarApps ||= []).push(this);
   }
-  page() {}
+  page(route, fn) { this.pages.set(route, fn); }
   api(route, fn, method = 'GET') { (method === 'GET' ? this.gets : this.posts).set(route, fn); }
   run() {}
 }
@@ -130,15 +131,16 @@ test(
     assert.equal(realpathSync(entry.path), realpathSync(pluginDir));
 
     // 4. The still-running sidecar reads the pane's files from disk on each
-    //    request, so it serves the release's copies. Its routes stay the ones
-    //    it started with (Antigravity restarts the sidecar after an install,
-    //    which brings the release's own): each of its ui/ scripts the release
-    //    still has comes from the release.
+    //    request, so the pane's reload after Update gets the release's copies:
+    //    its page, styles, and every ui/ script the release has, whatever
+    //    files it adds or renames. (A release from before the ui/ split has
+    //    none, and its index.html asks for none.)
     const sidecar = join(pluginDir, 'sidecars', 'context_monitor');
+    assert.equal(app.pages.get('/')(), readFileSync(join(sidecar, 'index.html'), 'utf-8'));
     assert.equal(app.gets.get('/styles.css')().body, readFileSync(join(sidecar, 'styles.css'), 'utf-8'));
-    for (const [route, serve] of app.gets) {
-      const file = join(sidecar, route.slice(1));
-      if (route.startsWith('/ui/') && existsSync(file)) assert.equal(serve().body, readFileSync(file, 'utf-8'), route);
+    const uiDir = join(sidecar, 'ui');
+    for (const file of existsSync(uiDir) ? readdirSync(uiDir) : []) {
+      assert.equal(app.gets.get('/ui')({ file }).body, readFileSync(join(uiDir, file), 'utf-8'), file);
     }
   },
 );
