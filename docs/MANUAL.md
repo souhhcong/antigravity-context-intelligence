@@ -112,6 +112,15 @@ The parser lives in `sidecars/context_monitor/parser/`, one module per concern, 
 
 The Context pane's code lives in `sidecars/context_monitor/ui/`: plain scripts (no modules or build step) that `index.html` loads in order, where a comment lists what each covers. They share one page scope, so each file uses the others' top-level names directly. Code that runs while the page loads may use only names from earlier files; functions it calls later may use any file's. `test/ui-scripts.test.mjs` checks that every name is declared once and used, and that nothing run while loading reaches a later file. The sidecar serves them as `/ui?file=<name>.js`, one route that reads the named file on each request, so a pane reload picks up edits, and a sidecar still running after an update serves whatever `ui/` files the new release has.
 
+Because the files share one scope, an editor's Rename Symbol doesn't follow a top-level name from one `ui/` file to another. Two codemods do it through the syntax tree instead, using the same scope analysis as `test/ui-scripts.test.mjs`:
+
+```bash
+npm run codemod -- rename <name> <newName>
+npm run codemod -- move <name> <file.js> [--before <other>]
+```
+
+`rename` changes a top-level name where it is declared and everywhere it is used, leaving locals and properties of the same name alone, and lists mentions outside `ui/` (tests, the CLI, the VS Code extension) for you to check. `move` moves a top-level declaration, with the comment right above it, to the end of another `ui/` file or before `<other>`. Both re-run the name and load-order checks on the result and write nothing if it would add a problem; add `--dry-run` to see which files would change.
+
 Commits and PR titles must match `feat(<scope>): <description>` or `fix(<scope>): <description>` (optional `!` before `:` for breaking changes). Enabling `.githooks/commit-msg` above checks commits locally, and `.github/workflows/commit-lint.yml` enforces the same rule in CI.
 
 `test/update-e2e.test.mjs` checks **Update** end to end against the real GitHub release and `agy`, in a throwaway `HOME`. It needs network access, so it runs only when asked:
