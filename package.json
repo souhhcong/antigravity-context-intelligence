@@ -7,6 +7,7 @@
     "lint:fix": "eslint . --fix",
     "typecheck": "tsc -p .",
     "knip": "knip",
+    "codemod": "node scripts/codemod.mjs",
     "test": "node --test",
     "test:bench": "node --test bench/bench.suite.mjs",
     "test:all": "npm test && npm run test:bench",
