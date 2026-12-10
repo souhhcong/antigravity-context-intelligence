@@ -228,6 +228,8 @@ function analyzeModule(eslint, root, file, code) {
  * its top level, every literal `import()` that runs while it loads (written
  * at the top level, or in a function loading calls), since the await can
  * wait on it however the promise travels and a loop through it never settles.
+ * "Runs while it loads" is ./init-order.mjs's best effort: an `import()`
+ * inside a promise callback, for one, isn't counted.
  * @param {Map<string, ModuleInfo>} graph
  * @returns {Map<string, Set<string>>}
  */

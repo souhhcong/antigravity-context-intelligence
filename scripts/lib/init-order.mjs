@@ -4,6 +4,12 @@
 // access 'x' before initialization"), and one that reaches a later ui/ file
 // finds nothing. ./ui-program.mjs and ./module-codemods.mjs check for both
 // through this. Works on ESLint scope analysis (eslint-scope).
+//
+// This is a guard, not a proof: it follows code that runs where it is
+// written, top-level functions called while loading, and top-level classes
+// constructed then, but not every way code can run (a class defined and
+// built inside a function, a callback a promise runs). The tests and
+// typecheck are the backstop for a codemod's result.
 
 // Calls that keep a callback to run later: events, timers, observers, promise
 // handlers, and the host's on* subscriptions.

@@ -31,12 +31,14 @@
 // Each computes the new files in memory and re-runs the checks: for ui/,
 // those from test/ui-scripts.test.mjs (every name declared once and used,
 // nothing run while loading reaches a later file or a declaration below
-// it); for modules, those from test/module-graph.test.mjs (imports name real
-// exports, no import cycles, the parser's modules import only ones listed
-// above them), and that no module reads a declaration before it has run. It writes
-// nothing if the edit would add a problem or doesn't parse; --dry-run shows
-// the files it would change. Paths are relative to the repo; --dir (the
-// sidecar folder) and --root (the repo) point at another copy.
+// it); for modules, those from test/module-graph.test.mjs (imports name
+// real exports, no import cycles, the parser's modules import only ones
+// listed above them), and that no module reads a declaration before it has
+// run. It writes nothing if the edit would add a problem or doesn't parse;
+// --dry-run shows the files it would change. The load-time checks are a
+// guard, not a proof (see scripts/lib/init-order.mjs): run the tests after
+// a move. Paths are relative to the repo; --dir (the sidecar folder) and
+// --root (the repo) point at another copy.
 import { execFileSync } from 'node:child_process';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
