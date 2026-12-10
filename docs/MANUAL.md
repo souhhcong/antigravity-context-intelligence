@@ -121,6 +121,15 @@ npm run codemod -- move <name> <file.js> [--before <other>]
 
 `rename` changes a top-level name where it is declared and everywhere it is used, leaving locals and properties of the same name alone, and lists mentions outside `ui/` (tests, the CLI, the VS Code extension) for you to check. `move` moves a top-level declaration, with the comment right above it, to the end of another `ui/` file or before `<other>`. Both re-run the name and load-order checks on the result and write nothing if it would add a problem; add `--dry-run` to see which files would change.
 
+The same codemods work on the repo's ES modules (`.mjs`: the parser, CLI, hooks, scripts and tests), following each name through its imports:
+
+```bash
+npm run codemod -- rename <name> <newName> --in <module.mjs>
+npm run codemod -- move <name> <to.mjs> --from <module.mjs> [--before <other>]
+```
+
+`rename` changes an export in the module that declares it and wherever it is imported, re-exported (`parser.mjs`), read from a namespace or `await import()`, or named in a JSDoc type. A module that imports it under an alias keeps the alias. `move` takes an exported `function`, `class` or single `const`, with its comment and the imports it needs, to another module, and points every import of it at the new module; the old module imports it back if it still uses it. It refuses if the declaration uses a name its module doesn't export, or if a namespace import reads it. Both check that every import names a real export, that no modules import each other in a loop, and that the parser's modules still import only ones listed above them, and write nothing otherwise. `test/module-graph.test.mjs` runs the first two checks on the repo. The VS Code extension (`extension.cjs`) and copies under `vscode-extension/media/` aren't modules the codemods follow; `rename` lists their mentions for you to check.
+
 Commits and PR titles must match `feat(<scope>): <description>` or `fix(<scope>): <description>` (optional `!` before `:` for breaking changes). Enabling `.githooks/commit-msg` above checks commits locally, and `.github/workflows/commit-lint.yml` enforces the same rule in CI.
 
 `test/update-e2e.test.mjs` checks **Update** end to end against the real GitHub release and `agy`, in a throwaway `HOME`. It needs network access, so it runs only when asked:
