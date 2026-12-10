@@ -222,8 +222,10 @@ function analyzeModule(eslint, root, file, code) {
 }
 
 /**
- * The modules each module imports or re-exports from (static and literal
- * dynamic imports), within the graph.
+ * The modules each module needs evaluated before it finishes, within the
+ * graph: what it imports or re-exports from, and what it awaits a literal
+ * `import()` of at the top level (outside any function), since a loop
+ * through that never settles.
  * @param {Map<string, ModuleInfo>} graph
  * @returns {Map<string, Set<string>>}
  */
@@ -231,12 +233,25 @@ export function importEdges(graph) {
   /** @type {Map<string, Set<string>>} */
   const edges = new Map([...graph.keys()].map((f) => [f, new Set()]));
   for (const info of graph.values()) {
+    const add = (/** @type {unknown} */ specifier) => {
+      const to = resolveSpecifier(info.root, info.file, specifier);
+      if (to && graph.has(to)) edges.get(info.file)?.add(to);
+    };
     for (const stmt of info.sourceCode.ast.body) {
-      if (stmt.type === 'ImportDeclaration' || (stmt.type === 'ExportNamedDeclaration' && stmt.source)) {
-        const to = resolveSpecifier(info.root, info.file, stmt.source.value);
-        if (to && graph.has(to)) edges.get(info.file)?.add(to);
-      }
+      if (stmt.type === 'ImportDeclaration' || (stmt.type === 'ExportNamedDeclaration' && stmt.source)) add(stmt.source.value);
     }
+    const visit = (/** @type {any} */ node, /** @type {boolean} */ awaited) => {
+      if (!node || typeof node.type !== 'string' || /Function/.test(node.type)) return;
+      if (node.type === 'ImportExpression' && awaited) add(staticString(node.source));
+      for (const key of Object.keys(node)) {
+        if (key === 'parent') continue;
+        const child = node[key];
+        const inAwait = awaited || node.type === 'AwaitExpression' || (node.type === 'ForOfStatement' && node.await);
+        if (Array.isArray(child)) for (const c of child) visit(c, inAwait);
+        else if (child && typeof child.type === 'string') visit(child, inAwait);
+      }
+    };
+    visit(info.sourceCode.ast, false);
   }
   return edges;
 }

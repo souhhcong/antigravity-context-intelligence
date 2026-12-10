@@ -8,7 +8,8 @@ import { repoDir } from './helpers/zip.mjs';
 // The pane's code is plain scripts (sidecars/context_monitor/ui/) that
 // index.html loads in order and that share one page scope. These checks keep
 // what one script gave for free: every name declared once and used, and no
-// code that runs while loading reaching a file that hasn't loaded yet.
+// code that runs while loading reaching a file that hasn't loaded yet, or a
+// `const` of its own file above its declaration.
 
 // ESLint is a dev dependency. The macOS, Windows and WSL jobs run the suite
 // with no install, so the two checks below that use it skip there; they only
@@ -41,7 +42,7 @@ test('ui/ scripts, joined in load order, declare each name once and use every on
   assert.deepEqual(nameProblems(eslint, globals, program), []);
 });
 
-test('ui/ scripts run no code while loading that needs a later script', needsEslint, () => {
+test('ui/ scripts run no code while loading that needs a later script or declaration', needsEslint, () => {
   assert.deepEqual(loadOrderProblems(eslint, program), []);
 });
 

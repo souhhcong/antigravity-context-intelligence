@@ -30,9 +30,10 @@
 //
 // Each computes the new files in memory and re-runs the checks: for ui/,
 // those from test/ui-scripts.test.mjs (every name declared once and used,
-// nothing run while loading reaches a later file); for modules, those from
-// test/module-graph.test.mjs (imports name real exports, no import cycles,
-// the parser's modules import only ones listed above them). It writes
+// nothing run while loading reaches a later file or a declaration below
+// it); for modules, those from test/module-graph.test.mjs (imports name real
+// exports, no import cycles, the parser's modules import only ones listed
+// above them), and that no module reads a declaration before it has run. It writes
 // nothing if the edit would add a problem or doesn't parse; --dry-run shows
 // the files it would change. Paths are relative to the repo; --dir (the
 // sidecar folder) and --root (the repo) point at another copy.
@@ -40,7 +41,7 @@ import { execFileSync } from 'node:child_process';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CodemodError, IDENT_RE, applyEdits, declarationBlock, isShorthandValue, removeLines } from './lib/edits.mjs';
+import { CodemodError, IDENT_RE, applyEdits, bindingsOf, declarationBlock, isShorthandValue, removeLines } from './lib/edits.mjs';
 import { moveExport, renameInModule } from './lib/module-codemods.mjs';
 import { joinUi, loadOrderProblems, nameProblems, parseUi, readUiScripts } from './lib/ui-program.mjs';
 
@@ -123,7 +124,10 @@ export function renameTopLevel(eslint, globals, scripts, name, newName) {
   // declaration of the new name would hide it from every file.
   const global = sourceCode.scopeManager.globalScope.through.find((/** @type {any} */ r) => r.identifier.name === newName);
   if (global) throw new CodemodError(`${newName} is used as a global at ${program.where(global.identifier.range[0])}; a top-level ${newName} would hide it`);
-  for (const ref of v.references) {
+  // A class declaration is also bound inside its own body.
+  const bindings = bindingsOf(v);
+  const refs = bindings.flatMap((b) => b.references);
+  for (const ref of refs) {
     for (let s = ref.from; s && s !== top; s = s.upper) {
       if (s.set.has(newName)) {
         throw new CodemodError(`at ${program.where(ref.identifier.range[0])} a local ${newName} would capture the renamed ${name}`);
@@ -133,7 +137,7 @@ export function renameTopLevel(eslint, globals, scripts, name, newName) {
   /** @type {Map<number, any>} start -> identifier (a declarator's name is also a write reference) */
   const ids = new Map();
   for (const d of v.defs) ids.set(d.name.range[0], d.name);
-  for (const r of v.references) ids.set(r.identifier.range[0], r.identifier);
+  for (const r of refs) ids.set(r.identifier.range[0], r.identifier);
   const edits = [...ids.values()].map((id) => ({
     start: id.range[0],
     end: id.range[1],

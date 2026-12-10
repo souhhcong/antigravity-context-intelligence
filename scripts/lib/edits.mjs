@@ -1,6 +1,6 @@
 // Small pieces the codemods share: their refusal error, text edits by
-// offset, and finding a declaration's block (the statement and the comment
-// lines right above it).
+// offset, finding a declaration's block (the statement and the comment
+// lines right above it), and the bindings a rename has to follow.
 
 /** A refusal with a reason meant for the person running the codemod. */
 export class CodemodError extends Error {}
@@ -82,4 +82,19 @@ export function removeLines(code, start, end) {
     else tail = tail.slice(1);
   }
   return head + tail;
+}
+
+/**
+ * A variable and, for a class declaration, the binding of the same name
+ * inside the class (what `new Widget()` in its own methods reads): a rename
+ * has to follow both.
+ * @param {any} v an eslint-scope Variable
+ * @returns {any[]}
+ */
+export function bindingsOf(v) {
+  const def = v.defs[0];
+  if (def?.type !== 'ClassName') return [v];
+  const classScope = v.scope.childScopes.find((/** @type {any} */ s) => s.type === 'class' && s.block === def.node);
+  const inner = classScope?.set.get(v.name);
+  return inner ? [v, inner] : [v];
 }

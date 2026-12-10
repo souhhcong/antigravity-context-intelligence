@@ -70,6 +70,17 @@ test('rename changes the declaration and every use, in every file, and nothing e
   assert.deepEqual(problems(scripts), []);
 });
 
+test('rename follows a class into its own body', needsEslint, () => {
+  const a = `${A}\nclass Box {\n  static of() {\n    return new Box();\n  }\n}\n`;
+  const b = B.replace('+ TITLE;', '+ TITLE + Box.of();');
+  assert.deepEqual(problems(fixture(a, b)), []);
+  const { scripts } = renameTopLevel(eslint, globals, fixture(a, b), 'Box', 'Crate');
+  assert.match(scripts[0].code, /class Crate \{\n {2}static of\(\) \{\n {4}return new Crate\(\);/);
+  assert.match(scripts[1].code, /\+ Crate\.of\(\);/);
+  assert.doesNotMatch(scripts.map((x) => x.code).join(''), /\bBox\b/);
+  assert.throws(() => renameTopLevel(eslint, globals, fixture(a.replace('return new Box();', 'const Crate = 1;\n    return new Box(Crate);'), b), 'Box', 'Crate'), /a local Crate would capture the renamed Box/);
+});
+
 test('rename refuses names that would clash, hide a global or be captured', needsEslint, () => {
   const refuses = (name, newName, re) =>
     assert.throws(() => renameTopLevel(eslint, globals, fixture(), name, newName), (err) => err instanceof CodemodError && re.test(err.message), `${name} -> ${newName}`);
@@ -113,6 +124,33 @@ test('move refuses what would break the load order, and changes nothing', needsE
   assert.throws(() => moveTopLevel(eslint, globals, fixture(), 'double', 'zzz.js'), /not one of the ui\/ scripts/);
 });
 
+test('move refuses a declaration that its new file reads before it, at the end or --before', needsEslint, () => {
+  // b.js reads TAG while loading, so TAG can't go below that read; TITLE,
+  // whose declaration reads LIMIT, can't go above LIMIT.
+  const a = A.replace("function local()", "const TAG = LIMIT + 1;\n\nfunction local()");
+  const b = B.replace('+ TITLE;', '+ TITLE + TAG;');
+  assert.deepEqual(problems(fixture(a, b)), []);
+  assert.throws(
+    () => moveTopLevel(eslint, globals, fixture(a, b), 'TAG', 'b.js'),
+    (err) => err instanceof CodemodError && /ui\/b\.js:5 uses TAG before ui\/b\.js:7 declares it, while loading/.test(err.message),
+  );
+  const c = B.replace("const TITLE = 'Context';", "const TITLE = 'Context' + LIMIT;");
+  assert.deepEqual(problems(fixture(A, c)), []);
+  assert.throws(
+    () => moveTopLevel(eslint, globals, fixture(A, c), 'TITLE', 'a.js', { before: 'LIMIT' }),
+    (err) => err instanceof CodemodError && /ui\/a\.js:3 uses LIMIT before ui\/a\.js:5 declares it, while loading/.test(err.message),
+  );
+  // Through a function it calls: show() reads LIMIT, so LIMIT must come first.
+  assert.throws(
+    () => moveTopLevel(eslint, globals, fixture(), 'LIMIT', 'b.js'),
+    (err) => err instanceof CodemodError && /ui\/b\.js:5 uses (show -> )?LIMIT before ui\/b\.js:\d+ declares it, while loading/.test(err.message),
+  );
+  // A read in a callback that runs later (an event handler) is fine.
+  const d = B.replace('document.title =', "document.addEventListener('click', () => {\n  document.title = String(TAG);\n});\ndocument.title =");
+  const { scripts } = moveTopLevel(eslint, globals, fixture(a, d), 'TAG', 'b.js');
+  assert.deepEqual(problems(scripts), []);
+});
+
 test('rename works across the real ui/ scripts and leaves them clean', needsEslint, () => {
   const before = readUiScripts(sidecarDir);
   const { scripts } = renameTopLevel(eslint, globals, before, 'fmtLimit', 'formatLimit');
@@ -142,8 +180,11 @@ test('the command line writes only without --dry-run, and exits 1 on a refusal',
   assert.notEqual(core(), original);
   assert.match(core(), /function formatLimit\(n\)/);
 
-  const refused = run('move', 'formatLimit', 'boot.js');
+  // sessions.js reads limitBtn while loading, and boot.js reads it before
+  // the end of the file, where the move would put it.
+  const refused = run('move', 'limitBtn', 'boot.js');
   assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /while loading/);
+  assert.match(refused.stderr, /ui\/sessions\.js uses limitBtn \(ui\/boot\.js\) while loading/);
+  assert.match(refused.stderr, /ui\/boot\.js:\d+ uses .*limitBtn before ui\/boot\.js:\d+ declares it/);
   assert.equal(run().status, 2);
 });

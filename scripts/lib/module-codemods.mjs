@@ -4,8 +4,11 @@
 // imports. Each computes every changed file in memory and refuses
 // (CodemodError) when the result doesn't parse, leaves an import (or a JSDoc
 // `import('./x.mjs').Type`) naming something that doesn't exist, adds an
-// import cycle, or breaks the parser's import order.
-import { CodemodError, IDENT_RE, applyEdits, declarationBlock, isShorthandValue, removeLines } from './edits.mjs';
+// import cycle (counting top-level `await import()`), breaks the parser's
+// import order, or has a module read a declaration before it has run.
+import { posix } from 'node:path';
+import { CodemodError, IDENT_RE, applyEdits, bindingsOf, declarationBlock, isShorthandValue, removeLines } from './edits.mjs';
+import { readsBeforeInit } from './init-order.mjs';
 import { importTypeRe, jsdocMatches, jsdocTypes, typeofRe } from './jsdoc-types.mjs';
 import { buildGraph, importCycles, importEdges, resolveSpecifier, specifierFor } from './module-graph.mjs';
 
@@ -113,7 +116,10 @@ function renameBinding(info, variable, newName, changes, keepShorthand = new Set
   if (clash) throw new CodemodError(`${newName} is already declared at ${where(clash.identifiers[0] || clash.defs[0]?.name)}`);
   const outer = scope.through.find((/** @type {any} */ r) => r.identifier.name === newName);
   if (outer) throw new CodemodError(`${where(outer.identifier)} uses an outer ${newName}, which ${variable.name} renamed would hide`);
-  for (const ref of variable.references) {
+  // A class declaration is also bound inside its own body.
+  const bindings = bindingsOf(variable);
+  const refs = bindings.flatMap((b) => b.references);
+  for (const ref of refs) {
     for (let s = ref.from; s && s !== scope; s = s.upper) {
       if (s.set.has(newName)) throw new CodemodError(`at ${where(ref.identifier)} a local ${newName} would capture the renamed ${variable.name}`);
     }
@@ -122,7 +128,7 @@ function renameBinding(info, variable, newName, changes, keepShorthand = new Set
   const exportsDropped = [];
   const ids = new Map();
   for (const id of variable.identifiers) ids.set(id.range[0], id);
-  for (const r of variable.references) ids.set(r.identifier.range[0], r.identifier);
+  for (const r of refs) ids.set(r.identifier.range[0], r.identifier);
   for (const id of ids.values()) {
     const p = id.parent;
     const shorthand = isShorthandValue(id);
@@ -330,11 +336,39 @@ function verify(eslint, root, graph, files) {
   }
   const old = new Set(structureProblems(graph).map(stripLine));
   const added = structureProblems(after).filter((p) => !old.has(stripLine(p)));
+  for (const file of files.keys()) {
+    const was = new Set(graph.get(file) ? initProblems(/** @type {ModuleInfo} */ (graph.get(file))).map(stripLines) : []);
+    added.push(...initProblems(/** @type {ModuleInfo} */ (after.get(file))).filter((p) => !was.has(stripLines(p))));
+  }
   if (added.length) throw new CodemodError(`this would leave the modules with problems, so nothing was changed:\n  ${added.join('\n  ')}`);
+}
+
+/**
+ * Reads that run while a module is evaluated and reach one of its `const`s,
+ * `let`s or classes before the declaration has run, which throws. Each names
+ * the top-level statement holding the read: a declaration moved above it
+ * (`--before <name>`) is ready in time.
+ * @param {ModuleInfo} info
+ * @returns {string[]}
+ */
+function initProblems(info) {
+  const line = (/** @type {number} */ at) => `${info.file}:${info.sourceCode.getLocFromIndex(at).line}`;
+  return [
+    ...new Set(
+      readsBeforeInit(info.module).map(({ ref, variable, path }) => {
+        const stmt = topStatement(ref.identifier);
+        const decl = stmt?.type === 'ExportNamedDeclaration' || stmt?.type === 'ExportDefaultDeclaration' ? stmt.declaration : stmt;
+        const named = decl?.type === 'VariableDeclaration' ? decl.declarations[0]?.id?.name : decl?.id?.name;
+        const hint = named ? `; --before ${named} puts it above that read` : '';
+        return `${line(ref.identifier.range[0])} reads ${path.join(' -> ')} while the module loads, before ${line(variable.defs[0].name.range[0])} declares it${hint}`;
+      }),
+    ),
+  ];
 }
 
 // Line numbers move when lines are added above; compare problems without them.
 const stripLine = (/** @type {string} */ p) => p.replace(/:\d+ /, ' ');
+const stripLines = (/** @type {string} */ p) => p.replace(/:\d+/g, '');
 
 /**
  * An import or export-from statement as a list of specifiers, rewritten as
@@ -605,8 +639,9 @@ export function moveExport(eslint, root, name, fromFile, toFile, { before, graph
     }
   }
 
-  // Put the block into the new module.
-  let blockText = from.code.slice(block.start, block.end);
+  // Put the block into the new module, with the relative paths in it
+  // pointed from there.
+  let blockText = applyEdits(from.code.slice(block.start, block.end), rebasePaths(from, block, toFile));
   if (!blockText.endsWith('\n')) blockText += '\n';
   const toCode = files.get(toFile) ?? to.code;
   let newTo;
@@ -624,6 +659,68 @@ export function moveExport(eslint, root, name, fromFile, toFile, { before, graph
   files.set(toFile, newTo);
   verify(eslint, root, graph, files);
   return { files };
+}
+
+/**
+ * Relative paths in a moved block resolve from the module it leaves:
+ * `import('./x.mjs')` in its code and `import('./x.mjs').Type` in its JSDoc.
+ * Edits (offsets within the block) that point them from `toFile` instead, or
+ * refuse what can't be pointed: an `import()` of a computed path, or
+ * `import.meta`, when the block changes folders.
+ * @param {ModuleInfo} from
+ * @param {{ start: number, end: number }} block
+ * @param {string} toFile
+ * @returns {Edit[]}
+ */
+function rebasePaths(from, block, toFile) {
+  if (posix.dirname(from.file) === posix.dirname(toFile)) return [];
+  const rebase = (/** @type {string} */ spec) => {
+    const [path, ...query] = spec.split('?');
+    const rel = posix.relative(posix.dirname(toFile), posix.join(posix.dirname(from.file), path));
+    return [/^\.\.?\//.test(rel) ? rel : `./${rel}`, ...query].join('?');
+  };
+  const where = (/** @type {any} */ node) => `${from.file}:${node.loc.start.line}`;
+  /** @type {Edit[]} */
+  const edits = [];
+  walk(from.sourceCode.ast, (node) => {
+    if (node.range[1] <= block.start || node.range[0] >= block.end) return false;
+    if (node.type === 'MetaProperty' && node.meta.name === 'import') {
+      throw new CodemodError(`${where(node)} uses import.meta, which differs in ${toFile}; move it by hand`);
+    }
+    if (node.type === 'ImportExpression') {
+      const src = node.source;
+      const spec = src.type === 'Literal' && typeof src.value === 'string' ? src.value : src.type === 'TemplateLiteral' && src.expressions.length === 0 ? src.quasis[0].value.cooked : null;
+      if (spec === null) throw new CodemodError(`${where(node)} imports a computed path, which can't be pointed from ${toFile}; move it by hand`);
+      if (/^\.\.?\//.test(spec)) {
+        const q = from.code[src.range[0]];
+        edits.push({ start: src.range[0] - block.start, end: src.range[1] - block.start, text: `${q}${rebase(spec)}${q}` });
+      }
+    }
+    return true;
+  });
+  for (const c of from.sourceCode.getAllComments()) {
+    if (c.type !== 'Block' || c.range[1] <= block.start || c.range[0] >= block.end) continue;
+    for (const m of c.value.matchAll(/import\(\s*(['"])(\.\.?\/[^'"]+)\1\s*\)/g)) {
+      const start = c.range[0] + 2 + /** @type {number} */ (m.index) + m[0].indexOf(m[2]);
+      edits.push({ start: start - block.start, end: start + m[2].length - block.start, text: rebase(m[2]) });
+    }
+  }
+  return edits;
+}
+
+/**
+ * Visit a syntax tree depth first; `visit` returns false to skip a node's children.
+ * @param {any} node
+ * @param {(node: any) => boolean} visit
+ */
+function walk(node, visit) {
+  if (!node || typeof node.type !== 'string' || !visit(node)) return;
+  for (const key of Object.keys(node)) {
+    if (key === 'parent') continue;
+    const child = node[key];
+    if (Array.isArray(child)) for (const c of child) walk(c, visit);
+    else if (child && typeof child.type === 'string') walk(child, visit);
+  }
 }
 
 /** @param {any} node */

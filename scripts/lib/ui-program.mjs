@@ -6,6 +6,7 @@
 // an install can skip what needs it.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { initializedAt, loadTimeReaches } from './init-order.mjs';
 
 /** A script tag in index.html: one ui/ file, by name. */
 const UI_SCRIPT_TAG_RE = /<script src="\/ui\?file=([\w-]+\.js)" defer><\/script>/g;
@@ -119,74 +120,28 @@ export function nameProblems(eslint, globals, program) {
   });
 }
 
-// Calls that keep a callback to run later: events, timers, observers, promise
-// handlers, and the host's on* subscriptions.
-const DEFERS = /^(addEventListener|setTimeout|setInterval|requestAnimationFrame|queueMicrotask|then|catch|finally|MutationObserver|ResizeObserver|IntersectionObserver|on[A-Z]\w*)$/;
-
 /**
- * Code that runs while the page loads and reaches a name from a later file
- * (directly, or through the functions it calls).
+ * Code that runs while the page loads and reaches a name from a later file,
+ * or a `const`, `let` or class of its own file before that declaration has
+ * run (directly, or through the functions it calls).
  * @param {any} eslint The `eslint` module.
  * @param {UiProgram} program
- * @returns {string[]} "<file> uses <a> -> <b> (<file of b>) while loading"
+ * @returns {string[]} "<file> uses <a> -> <b> (<file of b>) while loading",
+ *   or "<file>:<line> uses <a> -> <b> before <file>:<line> declares it, while loading"
  */
 export function loadOrderProblems(eslint, program) {
   const { top } = parseUi(eslint, program);
   const order = program.scripts.map(({ file }) => file);
-  /** @type {Map<any, string>} top-level variable -> file */
-  const fileOf = new Map(top.variables.filter((/** @type {any} */ v) => v.defs[0]).map((/** @type {any} */ v) => [v, program.fileAt(v.defs[0].node.range[0])]));
-  // A declaration whose value is a function: what it uses when called.
-  const fnNode = (/** @type {any} */ v) => {
-    const n = v.defs[0]?.node;
-    if (n?.type === 'FunctionDeclaration') return n;
-    if (n?.type === 'VariableDeclarator' && /^(Arrow)?Function(Expression)?$/.test(n.init?.type)) return n.init;
-    return null;
-  };
-  const inside = (/** @type {any} */ node, /** @type {any} */ outer) => outer.range[0] <= node.range[0] && node.range[1] <= outer.range[1];
-  // Is a reference evaluated while loading? Code inside a function is,
-  // unless the function is a top-level declaration (followed through its
-  // calls below) or a callback handed to something that calls it later. Any
-  // other callback (forEach, map, sort, new Promise, ...) runs right away.
-  const callsLater = (/** @type {any} */ call) => {
-    const callee = call.callee.type === 'MemberExpression' ? call.callee.property : call.callee;
-    const name = callee?.type === 'Identifier' ? callee.name : '';
-    return DEFERS.test(name);
-  };
-  const runsNow = (/** @type {any} */ fnScope) => {
-    const fn = fnScope.block;
-    const parent = fn.parent;
-    if (fn.type === 'FunctionDeclaration' || parent?.type === 'VariableDeclarator') return false;
-    if ((parent?.type === 'CallExpression' || parent?.type === 'NewExpression') && parent.arguments.includes(fn)) return !callsLater(parent);
-    return false;
-  };
-  const atLoad = (/** @type {any} */ ref) => {
-    for (let s = ref.from; s && s !== top; s = s.upper) if (s.type === 'function' && !runsNow(s)) return false;
-    return true;
-  };
-  const uses = (/** @type {any} */ v) => {
-    const fn = fnNode(v);
-    if (!fn) return [];
-    return [...fileOf.keys()].filter((w) => w.references.some((/** @type {any} */ r) => inside(r.identifier, fn)));
-  };
   /** @type {Set<string>} */
   const problems = new Set();
-  for (const v of fileOf.keys()) {
-    for (const ref of v.references) {
-      if (!atLoad(ref)) continue;
-      const from = program.fileAt(ref.identifier.range[0]);
-      // Follow calls: what the referenced function uses, and so on.
-      const seen = new Set();
-      /** @type {[any, string[]][]} */
-      const stack = [[v, [v.name]]];
-      while (stack.length) {
-        const [w, path] = /** @type {[any, string[]]} */ (stack.pop());
-        if (seen.has(w)) continue;
-        seen.add(w);
-        if (order.indexOf(fileOf.get(w) || '') > order.indexOf(from)) {
-          problems.add(`${from} uses ${path.join(' -> ')} (${fileOf.get(w)}) while loading`);
-        }
-        for (const u of uses(w)) stack.push([u, [...path, u.name]]);
-      }
+  for (const { ref, variable, path } of loadTimeReaches(top)) {
+    const from = program.fileAt(ref.identifier.range[0]);
+    const declaredIn = program.fileAt(variable.defs[0].node.range[0]);
+    const init = initializedAt(variable);
+    if (order.indexOf(declaredIn) > order.indexOf(from)) {
+      problems.add(`${from} uses ${path.join(' -> ')} (${declaredIn}) while loading`);
+    } else if (declaredIn === from && init !== null && ref.identifier.range[0] < init) {
+      problems.add(`${program.where(ref.identifier.range[0])} uses ${path.join(' -> ')} before ${program.where(variable.defs[0].name.range[0])} declares it, while loading`);
     }
   }
   return [...problems];

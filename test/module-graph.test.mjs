@@ -169,6 +169,89 @@ test('move refuses cycles, the parser order, namespaces, and names it would leav
   refuses(withNamespace, ['double', 'lib/a.mjs', 'lib/b.mjs'], /ns\.mjs:1 reads double from a namespace of lib\/a\.mjs/);
 });
 
+/** Write a codemod's result over the fixture and run `code` as a module there. */
+function runIn(root, files, code) {
+  for (const [file, text] of files) writeFileSync(join(root, file), text);
+  return spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: root, encoding: 'utf8' });
+}
+
+test('move refuses a const the new module reads while it loads, and names a --before that works', needsEslint, (t) => {
+  const root = fixture(t, {
+    'lib/c.mjs': `export const LIMIT = 10;\n`,
+    'app/main.mjs': `// main: the app.\nimport { LIMIT } from '../lib/c.mjs';\n\nexport const ITEMS = [1].map((n) => n + LIMIT);\n\nexport function later() {\n  return LIMIT;\n}\n`,
+  });
+  assert.throws(
+    () => moveExport(eslint, root, 'LIMIT', 'lib/c.mjs', 'app/main.mjs'),
+    (err) => err instanceof CodemodError && /app\/main\.mjs:3 reads LIMIT while the module loads, before app\/main\.mjs:\d+ declares it; --before ITEMS puts it above that read/.test(err.message),
+  );
+  const { files } = moveExport(eslint, root, 'LIMIT', 'lib/c.mjs', 'app/main.mjs', { before: 'ITEMS' });
+  assert.match(files.get('app/main.mjs'), /export const LIMIT = 10;\n\nexport const ITEMS/);
+  const run = runIn(root, files, `const m = await import('./app/main.mjs'); console.log(m.ITEMS[0], m.later());`);
+  assert.equal(run.stdout.trim(), '11 10', run.stderr);
+});
+
+test('rename follows a class into its own body, and checks captures there', needsEslint, (t) => {
+  const widget = `export class Widget {\n  static create() {\n    return new Widget();\n  }\n\n  name() {\n    return Widget.name;\n  }\n}\n`;
+  const root = fixture(t, {
+    'lib/w.mjs': widget,
+    'lib/u.mjs': `import { Widget } from './w.mjs';\n\nexport const made = Widget.create().name();\n`,
+  });
+  const { files } = renameExport(eslint, root, 'lib/w.mjs', 'Widget', 'Panel');
+  assert.equal(files.get('lib/w.mjs'), widget.replaceAll('Widget', 'Panel'));
+  const run = runIn(root, files, `const { made } = await import('./lib/u.mjs'); console.log(made);`);
+  assert.equal(run.stdout.trim(), 'Panel', run.stderr);
+
+  const captured = fixture(t, { 'lib/w.mjs': widget.replace('return new Widget();', 'const Panel = 1;\n    return new Widget(Panel);') });
+  assert.throws(() => renameExport(eslint, captured, 'lib/w.mjs', 'Widget', 'Panel'), /at lib\/w\.mjs:4 a local Panel would capture the renamed Widget/);
+});
+
+test('move points relative import() paths, in code and JSDoc, from the new folder', needsEslint, (t) => {
+  const source = `// source: loading.
+
+/**
+ * Loads the value.
+ * @param {import('./settings.mjs').Settings} [s]
+ */
+export async function load(s) {
+  const { value } = await import('./settings.mjs');
+  return value + (s ? 0 : 1);
+}
+`;
+  const root = fixture(t, {
+    'lib/source.mjs': source,
+    'lib/settings.mjs': `/** @typedef {{ a: number }} Settings */\n\nexport const value = 41;\n`,
+    'app/dest.mjs': `export const NAME = 'dest';\n`,
+  });
+  const { files } = moveExport(eslint, root, 'load', 'lib/source.mjs', 'app/dest.mjs');
+  const dest = files.get('app/dest.mjs');
+  assert.match(dest, /await import\('\.\.\/lib\/settings\.mjs'\)/);
+  assert.match(dest, /@param \{import\('\.\.\/lib\/settings\.mjs'\)\.Settings\} \[s\]/);
+  const run = runIn(root, files, `const { load } = await import('./app/dest.mjs'); console.log(await load());`);
+  assert.equal(run.stdout.trim(), '42', run.stderr);
+
+  const refuses = (code, re) => assert.throws(() => moveExport(eslint, fixture(t, { 'lib/source.mjs': code, 'app/dest.mjs': `export const NAME = 'dest';\n` }), 'load', 'lib/source.mjs', 'app/dest.mjs'), re);
+  refuses(source.replace("await import('./settings.mjs')", 'await import(`./${s}.mjs`)'), /lib\/source\.mjs:8 imports a computed path, which can't be pointed from app\/dest\.mjs/);
+  refuses(source.replace('return value', 'return import.meta.url.length + value'), /lib\/source\.mjs:9 uses import\.meta, which differs in app\/dest\.mjs/);
+  // In the same folder the paths still resolve, so they stay as they are.
+  const fresh = fixture(t, { 'lib/source.mjs': source, 'lib/settings.mjs': `/** @typedef {{ a: number }} Settings */\n\nexport const value = 41;\n` });
+  const same = moveExport(eslint, fresh, 'load', 'lib/source.mjs', 'lib/a.mjs').files.get('lib/a.mjs');
+  assert.match(same, /await import\('\.\/settings\.mjs'\)/);
+});
+
+test('a top-level await import() counts toward import cycles; one inside a function does not', needsEslint, (t) => {
+  const root = fixture(t, {
+    'tla/dep.mjs': `export const helper = () => 1;\n`,
+    'tla/consumer.mjs': `import { helper } from './dep.mjs';\n\nexport const value = helper();\n`,
+    'tla/dest.mjs': `const { value } = await import('./consumer.mjs');\n\nexport const shown = value;\n`,
+    'lib/lazy.mjs': `import { fn } from '../user.mjs';\n\nexport async function lazy() {\n  const { fn: again } = await import('../user.mjs');\n  return again === fn;\n}\n`,
+  });
+  assert.deepEqual(structureProblems(buildGraph(eslint, root)), []);
+  assert.throws(
+    () => moveExport(eslint, root, 'helper', 'tla/dep.mjs', 'tla/dest.mjs'),
+    (err) => err instanceof CodemodError && /import cycle: tla\/consumer\.mjs -> tla\/dest\.mjs -> tla\/consumer\.mjs/.test(err.message),
+  );
+});
+
 test('rename and move work on the real modules, keeping multi-line imports', needsEslint, () => {
   const graph = buildGraph(eslint, repoDir);
   const P = 'sidecars/context_monitor/parser';
