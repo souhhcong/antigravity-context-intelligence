@@ -1,10 +1,12 @@
 // Codemods for the repo's ES modules, through the module graph
-// (./module-graph.mjs): rename an export everywhere it is taken, and move an
-// exported declaration to another module, rewriting the imports. Both compute
-// every changed file in memory and refuse (CodemodError) when the result
-// doesn't parse, leaves an import naming an export that doesn't exist, adds
-// an import cycle, or breaks the parser's import order.
+// (./module-graph.mjs): rename an export or a JSDoc typedef everywhere it is
+// taken, and move an exported declaration to another module, rewriting the
+// imports. Each computes every changed file in memory and refuses
+// (CodemodError) when the result doesn't parse, leaves an import (or a JSDoc
+// `import('./x.mjs').Type`) naming something that doesn't exist, adds an
+// import cycle, or breaks the parser's import order.
 import { CodemodError, IDENT_RE, applyEdits, declarationBlock, isShorthandValue, removeLines } from './edits.mjs';
+import { importTypeRe, jsdocMatches, jsdocTypes, typeofRe } from './jsdoc-types.mjs';
 import { buildGraph, importCycles, importEdges, resolveSpecifier, specifierFor } from './module-graph.mjs';
 
 /** @typedef {import('./module-graph.mjs').ModuleInfo} ModuleInfo */
@@ -15,7 +17,7 @@ const PARSER_DIR = 'sidecars/context_monitor/parser/';
 
 /**
  * Problems with the import structure: imports of names a module doesn't
- * export, import cycles, and parser modules importing one listed after them
+ * export (JSDoc type imports included), import cycles, and parser modules importing one listed after them
  * in parser.mjs's map ("Modules import each other in one direction").
  * @param {Map<string, ModuleInfo>} graph
  * @returns {string[]}
@@ -29,6 +31,15 @@ export function structureProblems(graph) {
       if (!target) continue;
       const name = u.kind === 'namespace' ? null : u.kind === 'dynamic' ? (u.specifier ? u.specifier.key.name : null) : (u.node.name ?? u.node.value);
       if (name && !target.exports.has(name)) problems.push(`${info.file}:${u.node.loc.start.line} imports ${name}, which ${u.from} doesn't export`);
+    }
+  }
+  for (const info of graph.values()) {
+    for (const t of jsdocTypes(info).imports) {
+      const from = resolveSpecifier(info.root, info.file, t.spec);
+      const target = from && graph.get(from);
+      if (target && !jsdocTypes(target).typedefs.has(t.name) && !target.exports.has(t.name)) {
+        problems.push(`${info.file}:${info.sourceCode.getLocFromIndex(t.start).line} imports type ${t.name}, which ${from} doesn't declare`);
+      }
     }
   }
   const edges = importEdges(graph);
@@ -83,34 +94,6 @@ class Changes {
     return out;
   }
 }
-
-/**
- * Where JSDoc comments in a module name `name` through a pattern: `typeof
- * name` (a value in this module's scope) or `import('<spec>').name`.
- * @param {ModuleInfo} info
- * @param {RegExp} re a global regex whose last group is the name
- * @returns {{ start: number, end: number, match: RegExpExecArray }[]}
- */
-function jsdocMatches(info, re) {
-  const out = [];
-  for (const c of info.sourceCode.getAllComments()) {
-    if (c.type !== 'Block') continue;
-    for (const match of c.value.matchAll(re)) {
-      const name = match[match.length - 1];
-      const end = c.range[0] + 2 + /** @type {number} */ (match.index) + match[0].length;
-      out.push({ start: end - name.length, end, match: /** @type {RegExpExecArray} */ (match) });
-    }
-  }
-  return out;
-}
-
-const escapeRe = (/** @type {string} */ s) => s.replace(/[$.*+?^()[\]{}|\\]/g, '\\$&');
-
-/** `typeof name` in JSDoc. @param {string} name */
-const typeofRe = (name) => new RegExp(`\\btypeof\\s+(${escapeRe(name)})(?![\\w$])`, 'g');
-
-/** `import('<spec>').name` in JSDoc. @param {string} name */
-const importTypeRe = (name) => new RegExp(`import\\(\\s*(['"])([^'"]+)\\1\\s*\\)\\.(${escapeRe(name)})(?![\\w$])`, 'g');
 
 /**
  * Rename a variable everywhere in its module, or refuse if the new name
@@ -235,6 +218,100 @@ export function renameExport(eslint, root, file, name, newName, { graph = buildG
   const files = changes.apply();
   verify(eslint, root, graph, files);
   return { files, edits: [...changes.edits.values()].reduce((n, e) => n + e.size, 0) };
+}
+
+/**
+ * Rename a typedef's declaration and every bare use of it in one module, or
+ * refuse if the new name is taken there.
+ * @param {ModuleInfo} info
+ * @param {string} name
+ * @param {string} newName
+ * @param {Changes} changes
+ */
+function renameTypeIn(info, name, newName, changes) {
+  const types = jsdocTypes(info);
+  const line = (/** @type {number} */ at) => `${info.file}:${info.sourceCode.getLocFromIndex(at).line}`;
+  const taken = types.typedefs.get(newName);
+  if (taken) throw new CodemodError(`${newName} is already a typedef at ${line(taken.start)}`);
+  const value = info.module.set.get(newName);
+  if (value) throw new CodemodError(`${newName} is already declared at ${line(value.identifiers[0]?.range[0] ?? 0)}`);
+  const used = types.refs.find((r) => r.name === newName && !types.templates[r.comment].has(newName));
+  if (used) throw new CodemodError(`${line(used.start)} uses a type ${newName}, which ${name} renamed would hide`);
+  const template = types.templates.findIndex((t) => t.has(newName));
+  if (template >= 0 && types.refs.some((r) => r.name === name)) throw new CodemodError(`${info.file} has a @template ${newName}, which could capture the renamed ${name}`);
+  const decl = /** @type {{ start: number, end: number }} */ (types.typedefs.get(name));
+  changes.add(info.file, decl.start, decl.end, newName);
+  for (const r of types.refs) {
+    if (r.name === name && !types.templates[r.comment].has(name)) changes.add(info.file, r.start, r.end, newName);
+  }
+}
+
+/**
+ * Rename a JSDoc typedef (or callback) in the module that declares it, in
+ * every JSDoc import type that takes it (`import(<module>).Name`), and in
+ * the typedefs that re-export it under the same name (as parser.mjs does for
+ * Turn), followed on to their importers. A typedef that takes it under another name keeps that name.
+ * @param {any} eslint
+ * @param {string} root
+ * @param {string} file the module that declares the typedef, relative to root
+ * @param {string} name
+ * @param {string} newName
+ * @param {{ graph?: Map<string, ModuleInfo> }} [options]
+ * @returns {{ files: Map<string, string>, edits: number }}
+ */
+export function renameTypedef(eslint, root, file, name, newName, { graph = buildGraph(eslint, root) } = {}) {
+  if (!IDENT_RE.test(newName)) throw new CodemodError(`${newName} is not a valid name`);
+  if (newName === name) throw new CodemodError(`${name} already has that name`);
+  const info = graph.get(file);
+  if (!info) throw new CodemodError(`${file} is not an ES module in the repo`);
+  const types = jsdocTypes(info);
+  if (!types.typedefs.has(name)) throw new CodemodError(`${file} doesn't declare a typedef ${name}`);
+  const own = types.imports.find((t) => t.aliasOf === name);
+  if (own && resolveSpecifier(root, file, own.spec)) throw new CodemodError(`${file} only re-exports type ${name}; rename it in ${resolveSpecifier(root, file, own.spec)}`);
+  const changes = new Changes(graph);
+  renameTypeIn(info, name, newName, changes);
+
+  /** @type {string[]} modules whose type `name` is now `newName` */
+  const queue = [file];
+  const seen = new Set();
+  while (queue.length) {
+    const from = /** @type {string} */ (queue.shift());
+    if (seen.has(from)) continue;
+    seen.add(from);
+    for (const m of graph.values()) {
+      for (const t of jsdocTypes(m).imports) {
+        if (t.name !== name || resolveSpecifier(root, m.file, t.spec) !== from) continue;
+        changes.add(m.file, t.start, t.end, newName);
+        if (t.aliasOf === name) {
+          renameTypeIn(m, name, newName, changes);
+          queue.push(m.file);
+        }
+      }
+    }
+  }
+  const files = changes.apply();
+  verify(eslint, root, graph, files);
+  return { files, edits: [...changes.edits.values()].reduce((n, e) => n + e.size, 0) };
+}
+
+/**
+ * Rename what a module calls `name`: an export (renameExport) or, when it
+ * exports no such value, a JSDoc typedef (renameTypedef).
+ * @param {any} eslint
+ * @param {string} root
+ * @param {string} file relative to root
+ * @param {string} name
+ * @param {string} newName
+ * @param {{ graph?: Map<string, ModuleInfo> }} [options]
+ * @returns {{ files: Map<string, string>, edits: number, kind: 'export' | 'type' }}
+ */
+export function renameInModule(eslint, root, file, name, newName, { graph = buildGraph(eslint, root) } = {}) {
+  const info = graph.get(file);
+  if (!info) throw new CodemodError(`${file} is not an ES module in the repo`);
+  const isType = jsdocTypes(info).typedefs.has(name);
+  if (info.exports.has(name) && isType) throw new CodemodError(`${file} has both an export and a typedef named ${name}; rename one by hand first`);
+  if (isType) return { ...renameTypedef(eslint, root, file, name, newName, { graph }), kind: 'type' };
+  return { ...renameExport(eslint, root, file, name, newName, { graph }), kind: 'export' };
 }
 
 /**

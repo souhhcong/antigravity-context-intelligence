@@ -20,7 +20,9 @@
 //
 //   npm run codemod -- rename <name> <newName> --in <module.mjs>
 //     Renames an export of <module.mjs> there and wherever it is imported,
-//     re-exported (parser.mjs), or read from a namespace or `await import()`.
+//     re-exported (parser.mjs), or read from a namespace or `await import()`;
+//     or, if <name> is a JSDoc typedef there, renames the type wherever
+//     `import('./module.mjs').<name>` takes it.
 //
 //   npm run codemod -- move <name> <to.mjs> --from <module.mjs> [--before <other>]
 //     Moves an exported declaration to another module with the imports it
@@ -39,7 +41,7 @@ import { realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CodemodError, IDENT_RE, applyEdits, declarationBlock, isShorthandValue, removeLines } from './lib/edits.mjs';
-import { moveExport, renameExport } from './lib/module-codemods.mjs';
+import { moveExport, renameInModule } from './lib/module-codemods.mjs';
 import { joinUi, loadOrderProblems, nameProblems, parseUi, readUiScripts } from './lib/ui-program.mjs';
 
 export { CodemodError };
@@ -282,9 +284,9 @@ async function main(argv) {
   try {
     if (modules) {
       if (command === 'rename') {
-        const result = renameExport(eslint, opts.root, rel(/** @type {string} */ (opts.in)), name, target);
+        const result = renameInModule(eslint, opts.root, rel(/** @type {string} */ (opts.in)), name, target);
         for (const [f, code] of result.files) files.set(f, code);
-        console.log(`Renamed ${name} to ${target}: ${result.edits} place(s).`);
+        console.log(`Renamed ${result.kind === 'type' ? 'type ' : ''}${name} to ${target}: ${result.edits} place(s).`);
       } else {
         const result = moveExport(eslint, opts.root, name, rel(/** @type {string} */ (opts.from)), rel(target), { before: opts.before });
         for (const [f, code] of result.files) files.set(f, code);

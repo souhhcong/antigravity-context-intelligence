@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CodemodError } from '../scripts/lib/edits.mjs';
-import { moveExport, renameExport, structureProblems } from '../scripts/lib/module-codemods.mjs';
+import { moveExport, renameExport, renameTypedef, structureProblems } from '../scripts/lib/module-codemods.mjs';
 import { buildGraph } from '../scripts/lib/module-graph.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
@@ -14,7 +14,7 @@ import { repoDir } from './helpers/zip.mjs';
 const eslint = await import('eslint').catch(() => null);
 const needsEslint = { skip: !eslint ? 'needs ESLint (npm install)' : false };
 
-test("the repo's modules import only names that exist and never import each other in a loop", needsEslint, () => {
+test("the repo's modules import only names and types that exist and never import each other in a loop", needsEslint, () => {
   // Also the parser's listed order, which test/repo-invariants.test.mjs checks without ESLint.
   assert.deepEqual(structureProblems(buildGraph(eslint, repoDir)), []);
 });
@@ -204,4 +204,90 @@ test('the command line renames and moves modules under --root', needsEslint, (t)
   assert.equal(renamed.status, 0, renamed.stderr);
   assert.match(b(), /twofold\(twofold\(n\)\)/);
   assert.equal(run('move', 'x', 'lib/a.mjs').status, 2, '--from is required');
+});
+
+// JSDoc types: types.mjs declares Item, barrel.mjs re-exports it under the
+// same name, consumer.mjs takes it under another name and inline.
+const TYPE_FILES = {
+  'types.mjs': `/**
+ * @typedef {object} Item
+ * @property {string} id
+ * @property {Item[]} [children]
+ */
+
+/** @typedef {{ Item: number, list: Item[] }} Index */
+
+/** @typedef {Item | null} MaybeItem */
+
+/**
+ * @template Item
+ * @param {Item} x
+ * @returns {Item}
+ */
+export function same(x) {
+  return x;
+}
+`,
+  'barrel.mjs': `/** @typedef {import('./types.mjs').Item} Item */
+
+/** @param {Item} i */
+export function idOf(i) {
+  return i.id;
+}
+`,
+  'consumer.mjs': `/** @typedef {import('./barrel.mjs').Item} Thing */
+
+/** @type {import('./types.mjs').Item | undefined} */
+export let last;
+
+/** @type {'Item' | 'Other'} */
+export const kind = 'Item';
+`,
+};
+
+test('rename follows a typedef through import() types and same-named re-exports', needsEslint, (t) => {
+  const root = fixture(t, TYPE_FILES);
+  const { files } = renameTypedef(eslint, root, 'types.mjs', 'Item', 'Entry');
+  const types = files.get('types.mjs');
+  assert.match(types, /@typedef \{object\} Entry\n/);
+  assert.match(types, /@property \{Entry\[\]\} \[children\]/);
+  assert.match(types, /\{\{ Item: number, list: Entry\[\] \}\} Index/, 'an object key of the same name stays');
+  assert.match(types, /\{Entry \| null\} MaybeItem/);
+  assert.match(types, /@template Item\n \* @param \{Item\} x\n \* @returns \{Item\}/, 'a @template of the same name is its own type');
+  assert.equal(files.get('barrel.mjs'), TYPE_FILES['barrel.mjs'].replaceAll('Item', 'Entry'));
+  const consumer = files.get('consumer.mjs');
+  assert.match(consumer, /import\('\.\/barrel\.mjs'\)\.Entry\} Thing/, 'its own name is kept');
+  assert.match(consumer, /import\('\.\/types\.mjs'\)\.Entry \| undefined/);
+  assert.match(consumer, /'Item' \| 'Other'/, 'strings stay');
+  assert.deepEqual([...files.keys()].sort(), ['barrel.mjs', 'consumer.mjs', 'types.mjs']);
+});
+
+test('typedef rename refuses taken names, re-exports, and broken type imports', needsEslint, (t) => {
+  const root = fixture(t, TYPE_FILES);
+  const graph = buildGraph(eslint, root);
+  const refuses = (file, name, newName, re) =>
+    assert.throws(() => renameTypedef(eslint, root, file, name, newName, { graph }), (err) => err instanceof CodemodError && re.test(err.message), `${file} ${name} -> ${newName}`);
+  refuses('types.mjs', 'Item', 'MaybeItem', /MaybeItem is already a typedef at types\.mjs:9/);
+  refuses('types.mjs', 'Item', 'same', /same is already declared at types\.mjs:\d+/);
+  refuses('types.mjs', 'Item', 'string', /types\.mjs:3 uses a type string, which Item renamed would hide/);
+  refuses('barrel.mjs', 'Item', 'Entry', /only re-exports type Item; rename it in types\.mjs/);
+  refuses('types.mjs', 'Nope', 'Entry', /doesn't declare a typedef Nope/);
+
+  const broken = fixture(t, { ...TYPE_FILES, 'stale.mjs': `/** @type {import('./types.mjs').Gone} */\nexport let x;\n` });
+  assert.deepEqual(structureProblems(buildGraph(eslint, broken)), ["stale.mjs:1 imports type Gone, which types.mjs doesn't declare"]);
+});
+
+test('typedef rename works on the real parser types, and from the command line', needsEslint, (t) => {
+  const P = 'sidecars/context_monitor/parser';
+  const { files } = renameTypedef(eslint, repoDir, `${P}/types.mjs`, 'Turn', 'TurnRecord');
+  assert.ok(files.has('sidecars/context_monitor/parser.mjs') && files.has('hooks/context-hooks.mjs'), [...files.keys()].join(' '));
+  assert.match(files.get(`${P}/types.mjs`), /@typedef \{object\} TurnRecord\n/);
+  const code = [...files.values()].join('\n').split('\n').filter((l) => !l.startsWith('//'));
+  assert.doesNotMatch(code.join('\n'), /\.mjs'\)\.Turn\b/, 'an example in a // comment is only listed');
+
+  const root = fixture(t, TYPE_FILES);
+  const r = spawnSync(process.execPath, [join(repoDir, 'scripts', 'codemod.mjs'), 'rename', 'Item', 'Entry', '--in', 'types.mjs', '--root', root], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Renamed type Item to Entry/);
+  assert.match(readFileSync(join(root, 'barrel.mjs'), 'utf8'), /\{Entry\}/);
 });

@@ -2,7 +2,7 @@
 // another module takes one of those exports (import, re-export, a namespace
 // import's `ns.name`, or `const { name } = await import('./x.mjs')`).
 // scripts/codemod.mjs renames and moves exports through it, and
-// test/module-order.test.mjs checks the parser's import order with it.
+// test/module-graph.test.mjs checks the repo's imports with it.
 // Parsing comes from ESLint (a dev dependency), which callers pass in.
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
