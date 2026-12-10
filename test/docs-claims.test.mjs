@@ -19,6 +19,7 @@ import {
 } from '../hooks/context-hooks.mjs';
 import { PLUGIN_NAME, REPO_URL } from '../sidecars/context_monitor/updates.mjs';
 import { LEGACY_PLUGIN_NAME } from '../sidecars/context_monitor/migrate.mjs';
+import { uiScripts } from './helpers/dom.mjs';
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(repo, p), 'utf8');
@@ -29,7 +30,8 @@ const DOCS = ['README.md', 'docs/MANUAL.md', 'vscode-extension/README.md'];
 const readme = read('README.md');
 const manual = read('docs/MANUAL.md');
 const extReadme = read('vscode-extension/README.md');
-const appJs = read('sidecars/context_monitor/app.js');
+// The pane's scripts, joined (index.html loads them in this order).
+const uiJs = uiScripts().map(({ code }) => code).join('\n');
 const extPkg = json('vscode-extension/package.json');
 
 const headingSlugs = (markdown) => {
@@ -55,8 +57,8 @@ const tok = (s) => {
   return Number(m[1]) * (m[2] === 'M' ? 1_000_000 : 1_000);
 };
 const arrayConst = (name) => {
-  const m = new RegExp(`const ${name} = (?:new Set\\()?\\[([^\\]]*)\\]`).exec(appJs);
-  assert.ok(m, `app.js no longer declares ${name}`);
+  const m = new RegExp(`const ${name} = (?:new Set\\()?\\[([^\\]]*)\\]`).exec(uiJs);
+  assert.ok(m, `no ui/ script declares ${name} any more`);
   return m[1].split(',').map((s) => s.trim().replace(/^'|'$/g, '').replace(/_/g, '')).filter(Boolean);
 };
 
@@ -194,19 +196,19 @@ test('the opt-in update check is the one network request, and the manual says ho
   const sidecarDir = 'sidecars/context_monitor';
   const NET = /(?<![.\w])fetch\(|\bglobalThis\.fetch\b|['"]node:(?:https?|http2|net|tls|dgram|dns)['"]/;
   const netFiles = [...readdirSync(join(repo, sidecarDir)), ...readdirSync(join(repo, sidecarDir, 'parser')).map((f) => `parser/${f}`)]
-    .filter((f) => /\.m?js$/.test(f) && f !== 'app.js')
+    .filter((f) => /\.m?js$/.test(f))
     .filter((f) => NET.test(read(`${sidecarDir}/${f}`)));
   assert.deepEqual(netFiles, ['updates.mjs'], 'only updates.mjs may reach the network');
   const updates = read(`${sidecarDir}/updates.mjs`);
   const section = /### Updating\r?\n([\s\S]*?)\r?\n## /.exec(manual)?.[1] || '';
   assert.match(updates, /LATEST_RELEASE_API = 'https:\/\/api\.github\.com\/repos\/[^']+\/releases\/latest'/);
   // On by default; unchecking stores '0' and the pane stops asking the sidecar.
-  assert.match(appJs, /storageGet\(UPDATE_CHECK_KEY\) !== '0'/);
+  assert.match(uiJs, /storageGet\(UPDATE_CHECK_KEY\) !== '0'/);
   assert.ok(section.includes('on by default') && section.includes('Uncheck it'), 'manual says the check is on by default');
-  assert.match(appJs, /if \(!updatesSupported \|\| !updateCheckOn\(\)\) return null;/);
+  assert.match(uiJs, /if \(!updatesSupported \|\| !updateCheckOn\(\)\) return null;/);
 
   const hours = Number(/CHECK_TTL_MS = (\d+) \* 3_600_000/.exec(updates)?.[1]);
-  const app = Number(/UPDATE_RECHECK_MS = (\d+) \* 3_600_000/.exec(appJs)?.[1]);
+  const app = Number(/UPDATE_RECHECK_MS = (\d+) \* 3_600_000/.exec(uiJs)?.[1]);
   assert.equal(app, hours, 'pane re-check interval matches the sidecar cache');
   assert.ok(section.includes(`every ${hours} hours`), 'manual states the check interval');
   assert.ok(section.includes('**Check for updates**') && read(`${sidecarDir}/index.html`).includes('>Check for updates<'));
@@ -223,12 +225,12 @@ test('category list in the manual matches the UI', () => {
   const m = /across ((?:\*\*[^*]+\*\*[^*]*?)+)with linked/.exec(manual);
   assert.ok(m, 'category sentence not found in manual');
   const named = [...m[1].matchAll(/\*\*([^*]+)\*\*/g)].map((x) => x[1]).sort();
-  const ui = [...appJs.matchAll(/cat: '\w+', label: '([^']+)'/g)].map((x) => x[1]);
+  const ui = [...uiJs.matchAll(/cat: '\w+', label: '([^']+)'/g)].map((x) => x[1]);
   assert.deepEqual(named, [...ui, 'Free space'].sort());
   assert.match(extReadme, new RegExp(`\\b${ui.length}-category breakdown`));
 });
 
-test('context ceiling and Compact alert presets in the manual match app.js', () => {
+test('context ceiling and Compact alert presets in the manual match the pane', () => {
   const ceilings = /fixed ceilings \(([^)]*)\)/.exec(manual)[1].match(/`([^`]+)`/g).map((s) => tok(s.slice(1, -1)));
   assert.deepEqual(ceilings, arrayConst('LIMIT_PRESETS').map(Number));
 

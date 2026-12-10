@@ -2,6 +2,7 @@
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": [
     "cli/*.mjs!",
+    "sidecars/context_monitor/ui/*.js!",
     "hooks/*.mjs!",
     "skills/*/scripts/*.mjs!",
     "vscode-extension/scripts/*.mjs",

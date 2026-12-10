@@ -110,6 +110,8 @@ agy plugin validate --strict .
 
 The parser lives in `sidecars/context_monitor/parser/`, one module per concern, each starting with a line saying what it covers. `parser.mjs` is its public API: it re-exports the modules and lists them in dependency order, and a module imports only from modules listed before it (`test/repo-invariants.test.mjs` checks this). Code inside the repo imports from the module that defines a name; the VS Code extension loads `parser.mjs` as a whole. The sidecar loads the parser once, so after editing it in a symlinked checkout, stop the sidecar process and Antigravity starts it again.
 
+The Context pane's code lives in `sidecars/context_monitor/ui/`: plain scripts (no modules or build step) that `index.html` loads in order, where a comment lists what each covers. They share one page scope, so each file uses the others' top-level names directly. Code that runs while the page loads may use only names from earlier files; functions it calls later may use any file's. `test/ui-scripts.test.mjs` checks that every name is declared once and used, and that nothing run while loading reaches a later file. The sidecar serves them as `/ui?file=<name>.js`, one route that reads the named file on each request, so a pane reload picks up edits, and a sidecar still running after an update serves whatever `ui/` files the new release has.
+
 Commits and PR titles must match `feat(<scope>): <description>` or `fix(<scope>): <description>` (optional `!` before `:` for breaking changes). Enabling `.githooks/commit-msg` above checks commits locally, and `.github/workflows/commit-lint.yml` enforces the same rule in CI.
 
 `test/update-e2e.test.mjs` checks **Update** end to end against the real GitHub release and `agy`, in a throwaway `HOME`. It needs network access, so it runs only when asked:
@@ -118,7 +120,7 @@ Commits and PR titles must match `feat(<scope>): <description>` or `fix(<scope>)
 AGY_E2E=1 node --test test/update-e2e.test.mjs
 ```
 
-`e2e/` drives the Context pane in a real browser: the shipped sidecar and parser serve sample sessions from a scratch directory, offline. Unit tests already run `app.js` in a simulated DOM, so these cover what only a real browser and the real sidecar show: data flowing from transcript to page, the session picker, the limit and TTL menus kept across reloads, per-model cache curves, image export, and Settings. They also check that no view scrolls sideways at side-panel widths, and run axe accessibility checks in both themes. They use the installed Google Chrome:
+`e2e/` drives the Context pane in a real browser: the shipped sidecar and parser serve sample sessions from a scratch directory, offline. Unit tests already run the pane's scripts (`ui/`) in a simulated DOM, so these cover what only a real browser and the real sidecar show: data flowing from transcript to page, the session picker, the limit and TTL menus kept across reloads, per-model cache curves, image export, and Settings. They also check that no view scrolls sideways at side-panel widths, and run axe accessibility checks in both themes. They use the installed Google Chrome:
 
 ```bash
 npm ci

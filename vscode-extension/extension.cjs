@@ -463,7 +463,6 @@ function buildWebviewHtml(context, webview) {
   const mediaDir = resolveMediaDir(context.extensionPath);
   const rawHtml = fs.readFileSync(path.join(mediaDir, 'index.html'), 'utf-8');
   const stylesUri = webview.asWebviewUri(mediaFileUri(context, mediaDir, 'styles.css'));
-  const appUri = webview.asWebviewUri(mediaFileUri(context, mediaDir, 'app.js'));
   const nonce = crypto.randomBytes(16).toString('base64');
 
   const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource} data: blob:; style-src ${webview.cspSource} 'unsafe-inline'; script-src ${webview.cspSource} 'nonce-${nonce}';">`;
@@ -487,7 +486,11 @@ function buildWebviewHtml(context, webview) {
     .replace('<head>', `<head>\n  ${csp}\n  ${themeVars}`)
     .replace('<script src="/preload.js"></script>', `<script nonce="${nonce}">${buildBridgeScript()}</script>`)
     .replace('<link rel="stylesheet" href="/styles.css">', `<link rel="stylesheet" href="${stylesUri}">`)
-    .replace('<script src="/app.js" defer></script>', `<script nonce="${nonce}" src="${appUri}" defer></script>`);
+    // The pane's scripts (media/ui/), in the order index.html lists them.
+    .replace(/<script src="\/ui\?file=([\w-]+\.js)" defer><\/script>/g, (_, file) => {
+      const uri = webview.asWebviewUri(mediaFileUri(context, mediaDir, `ui/${file}`));
+      return `<script nonce="${nonce}" src="${uri}" defer></script>`;
+    });
 }
 
 let pollTimer = null;

@@ -1,5 +1,5 @@
 // @ts-check
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // @ts-expect-error -- Antigravity provides sidecar_sdk at runtime and publishes no types for it.
@@ -18,10 +18,14 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // with this plugin's own sidecar, so neither runs twice.
 const LEGACY_VIEW = process.env.AGY_CTX_LEGACY_VIEW === '1';
 
-const STATIC = {
-  '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
-  '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
-};
+/** @type {Record<string, [string, string]>} Route -> [file in this folder, content type]. */
+const STATIC = { '/styles.css': ['styles.css', 'text/css; charset=utf-8'] };
+// The pane's scripts (ui/<name>.js), which index.html loads as /ui?file=<name>.js.
+// One route that reads the file named in the request, not a route per file
+// found at startup: a sidecar keeps running across an in-pane Update (and the
+// legacy view across every update), so it must serve whatever ui/ files the
+// installed release's index.html asks for, including ones added since it started.
+const UI_FILE_RE = /^[\w-]+\.js$/;
 
 /**
  * The part of the SDK's app this sidecar uses. Request data is whatever the
@@ -48,6 +52,22 @@ for (const [route, [file, contentType]] of Object.entries(STATIC)) {
     'GET',
   );
 }
+
+app.api(
+  '/ui',
+  (data) => {
+    const name = typeof data?.file === 'string' ? data.file : '';
+    const file = join(__dirname, 'ui', name);
+    if (!UI_FILE_RE.test(name) || !existsSync(file)) {
+      return new Response('not found', { status: 404, contentType: 'text/plain; charset=utf-8' });
+    }
+    return new Response(readFileSync(file, 'utf-8'), {
+      contentType: 'application/javascript; charset=utf-8',
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  },
+  'GET',
+);
 
 app.api(
   '/api/context',

@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { repoDir } from './zip.mjs';
 
 // A deliberately small DOM: enough of the element/selector/event surface for
-// app.js to boot from the real index.html and render into it, with no
+// the pane's scripts (ui/) to boot from the real index.html and render into it, with no
 // dependencies. Not a general HTML parser — it only needs to read our markup.
 
 const VOID_TAGS = new Set(['meta', 'link', 'br', 'img', 'input', 'hr']);
@@ -399,7 +400,20 @@ export class Document {
 }
 
 /**
- * Boot the real app.js against the real index.html in an isolated VM context.
+ * The pane's scripts in the order index.html loads them, with their source.
+ * @returns {{ file: string, code: string }[]} `file` relative to the sidecar folder (ui/<name>.js).
+ */
+export function uiScripts() {
+  const dir = join(repoDir, 'sidecars', 'context_monitor');
+  const html = readFileSync(join(dir, 'index.html'), 'utf-8');
+  const files = [...html.matchAll(/<script src="\/ui\?file=([\w-]+\.js)" defer><\/script>/g)].map((m) => `ui/${m[1]}`);
+  assert.ok(files.length > 0, 'index.html loads the ui/ scripts');
+  return files.map((file) => ({ file, code: readFileSync(join(dir, file), 'utf-8') }));
+}
+
+/**
+ * Boot the pane's real scripts (ui/, in index.html's order) against the real
+ * index.html in an isolated VM context.
  *
  * `snapshot` (or `respond(query)`) answers `/api/context`. Timers are captured
  * rather than run, so tests decide when a poll happens via `pollNow()`.
@@ -422,7 +436,6 @@ export async function bootApp({
 } = {}) {
   const dir = join(repoDir, 'sidecars', 'context_monitor');
   const html = readFileSync(join(dir, 'index.html'), 'utf-8');
-  const source = readFileSync(join(dir, 'app.js'), 'utf-8');
   const doc = new Document(html);
   if (theme) doc.body.classList.add(theme === 'light' ? 'vscode-light' : 'vscode-dark');
 
@@ -547,7 +560,8 @@ export async function bootApp({
   win.window = win;
   win.globalThis = win;
   const context = vm.createContext(win);
-  vm.runInContext(source, context, { filename: 'app.js' });
+  // Run in order in one context, so they share one scope as they do in a page.
+  for (const { file, code } of uiScripts()) vm.runInContext(code, context, { filename: file });
   await flush();
 
   return {

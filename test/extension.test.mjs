@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
-import { buildVsix, installVsix } from './helpers/zip.mjs';
+import { buildVsix, installVsix, repoDir } from './helpers/zip.mjs';
 
 // Installs the built .vsix into a folder whose path has spaces and non-ASCII
 // characters (like a Windows profile), then activates the real extension.cjs
@@ -165,7 +165,10 @@ test('installed extension activates and shows the latest session on this OS', as
   const { view, posted, send } = makeWebviewView();
   calls.views.get('antigravityContextMonitor.view').resolveWebviewView(view);
   assert.match(view.webview.html, /Content-Security-Policy/);
-  assert.ok(view.webview.html.includes(pathToFileURL(join(installDir, 'media', 'app.js')).href), 'app.js URI');
+  const scripts = [...view.webview.html.matchAll(/<script nonce="[^"]+" src="([^"]+)" defer><\/script>/g)].map((m) => m[1]);
+  const ui = [...readFileSync(join(repoDir, 'sidecars', 'context_monitor', 'index.html'), 'utf8').matchAll(/src="\/ui\?file=([\w-]+\.js)"/g)].map((m) => `ui/${m[1]}`);
+  assert.ok(ui.length > 1);
+  assert.deepEqual(scripts, ui.map((f) => pathToFileURL(join(installDir, 'media', f)).href), 'every ui/ script, in order, with the nonce');
   assert.ok(view.webview.html.includes(pathToFileURL(join(installDir, 'media', 'styles.css')).href), 'styles.css URI');
 
   await send({ type: 'fetchContext', reqId: 1, etag: '' });

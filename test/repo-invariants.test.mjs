@@ -15,7 +15,7 @@ const SYNCED = [
   ['sidecars/context_monitor/parser', 'vscode-extension/shared/parser'],
   ['sidecars/context_monitor/index.html', 'vscode-extension/media/index.html'],
   ['sidecars/context_monitor/styles.css', 'vscode-extension/media/styles.css'],
-  ['sidecars/context_monitor/app.js', 'vscode-extension/media/app.js'],
+  ['sidecars/context_monitor/ui', 'vscode-extension/media/ui'],
   ['assets/logo.svg', 'vscode-extension/media/logo.svg'],
 ];
 
@@ -23,7 +23,7 @@ test('vscode-extension synced copies are generated at build time, not tracked in
   const script = read('vscode-extension/scripts/sync-shared.mjs');
   for (const [src] of SYNCED) {
     const name = src.split('/').pop();
-    assert.ok(script.includes(name), `sync-shared.mjs no longer copies ${name}; update this list`);
+    assert.ok(script.includes(`'${name}'`), `sync-shared.mjs no longer copies ${name}; update this list`);
   }
   const probe = spawnSync('git', ['ls-files', '--', ...SYNCED.map(([, dst]) => dst)], { cwd: repoDir, encoding: 'utf8' });
   if (probe.error || probe.status !== 0) {

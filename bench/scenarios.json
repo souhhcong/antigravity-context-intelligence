@@ -95,7 +95,7 @@
     "description": "Multi-turn exploration verifying factual accuracy, ground-truth self-inspection, and context growth/waste.",
     "turns": [
       "Read the compaction planning logic in sidecars/context_monitor/parser/compaction.mjs and list the exported compaction functions.",
-      "Inspect skills/context-intelligence/scripts/inspect.mjs and compare its compaction status logic against sidecars/context_monitor/app.js.",
+      "Inspect skills/context-intelligence/scripts/inspect.mjs and compare its compaction status logic against sidecars/context_monitor/ui/compaction.js.",
       "Check this session's current context usage and cache hit rate, then propose a short plan naming the exported compaction functions and whether to compact or delegate before doing a full repository audit."
     ],
     "verify": {
@@ -215,7 +215,7 @@
     ],
     "turns": [
       "Read bench-module-a.js completely and lines 1 to 800 of sidecars/context_monitor/parser/analyze.mjs, then report MODULE_A_MARKER.",
-      "Read bench-module-b.js completely and lines 1 to 800 of sidecars/context_monitor/app.js, then report MODULE_B_MARKER.",
+      "Read bench-module-b.js completely and sidecars/context_monitor/ui/core.js and sidecars/context_monitor/ui/sessions.js completely, then report MODULE_B_MARKER.",
       "Inspect hooks/context-hooks.mjs and skills/context-intelligence/scripts/inspect.mjs (delegating read-only exploration to a subagent if context is heavy) and summarize MODULE_A_MARKER, MODULE_B_MARKER, NUDGE_PREFIX, and RUNAWAY_OUTPUT_TOKENS."
     ],
     "verify": {

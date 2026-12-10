@@ -173,7 +173,7 @@ test('Cache: a session with two models gets a survival curve per model', async (
 });
 
 test.describe('exporting a chart as an image', () => {
-  // Export cards are 640 CSS px wide (CARD_WIDTH in app.js), rendered at 2x.
+  // Export cards are 640 CSS px wide (CARD_WIDTH in ui/cards.js), rendered at 2x.
   const CARD_PX = 1280;
 
   /** Width, height and number of distinct colours of a PNG, decoded by the browser. */

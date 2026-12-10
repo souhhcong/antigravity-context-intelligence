@@ -46,7 +46,7 @@ jobs:
           node --check cli/launch-tui.mjs
           node --check sidecars/context_monitor/parser.mjs
           node --check sidecars/context_monitor/main.mjs
-          node --check sidecars/context_monitor/app.js
+          for f in sidecars/context_monitor/ui/*.js; do node --check "$f"; done
           node --check legacy-view/sidecars/context_monitor/legacy-view.mjs
           node --check skills/context-intelligence/scripts/inspect.mjs
           node --check bench/run-bench.mjs

@@ -1,5 +1,28 @@
+import { readdirSync, readFileSync } from 'node:fs';
 import js from '@eslint/js';
 import globals from 'globals';
+
+// The pane's scripts (sidecars/context_monitor/ui/) are plain scripts sharing
+// one page scope, so each may use the others' top-level names. Each gets them
+// as globals (let: writable; const and functions: read-only), which also makes
+// a name declared in two files a no-redeclare error.
+const UI_DIR = 'sidecars/context_monitor/ui';
+const uiTopLevel = Object.fromEntries(
+  readdirSync(UI_DIR)
+    .filter((f) => f.endsWith('.js'))
+    .map((f) => [
+      f,
+      Object.fromEntries(
+        [...readFileSync(`${UI_DIR}/${f}`, 'utf8').matchAll(/^(?:(let)|const|(?:async )?function\*?) ([\w$]+)/gm)].map((m) => [m[2], m[1] ? 'writable' : 'readonly']),
+      ),
+    ]),
+);
+const uiBlocks = Object.keys(uiTopLevel).map((file) => ({
+  files: [`${UI_DIR}/${file}`],
+  languageOptions: {
+    globals: Object.assign({}, ...Object.entries(uiTopLevel).filter(([f]) => f !== file).map(([, names]) => names)),
+  },
+}));
 
 export default [
   {
@@ -31,15 +54,16 @@ export default [
     },
   },
   {
-    // Browser UI script served by the sidecar and the VS Code webview.
+    // The pane's scripts, served by the sidecar and the VS Code webview.
     // Only browser globals: no block above matches .js, so Node's don't merge in.
-    files: ['sidecars/context_monitor/app.js'],
+    files: [`${UI_DIR}/*.js`],
     languageOptions: {
       ecmaVersion: 'latest',
       sourceType: 'script',
       globals: { ...globals.browser, acquireVsCodeApi: 'readonly' },
     },
   },
+  ...uiBlocks,
   {
     // Playwright tests run in Node but pass callbacks that run in the page.
     files: ['e2e/**/*.mjs', 'playwright.config.mjs'],
@@ -61,6 +85,15 @@ export default [
         // `const { a, b, ...rest } = obj` is how fields are dropped from a copy.
         ignoreRestSiblings: true,
       }],
+    },
+  },
+  {
+    // A ui/ script's top-level names are mostly used by the others, so here the
+    // rule checks only names inside functions. test/ui-scripts.test.mjs lints
+    // all of ui/ joined into one script, which catches an unused top-level name.
+    files: [`${UI_DIR}/*.js`],
+    rules: {
+      'no-unused-vars': ['error', { vars: 'local', argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrors: 'none', ignoreRestSiblings: true }],
     },
   },
 ];
