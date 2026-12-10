@@ -16,40 +16,52 @@ const callsLater = (/** @type {any} */ call) => {
 };
 
 /**
- * Does a function's body run as soon as the code around it does? A
- * declaration or a function stored in a variable runs when called (followed
- * through its calls instead); a callback runs right away (forEach, map, sort,
- * new Promise, ...) unless it is handed to something that calls it later.
- * @param {any} fnScope
+ * Does a function's body run as soon as the code around it does? One called
+ * where it is written runs (`(() => x)()`, `fn.call(...)`); a declaration or
+ * a function stored in a variable runs when called (followed through its
+ * calls instead); a callback runs right away (forEach, map, sort, new
+ * Promise, ...) unless it is handed to something that calls it later.
+ * @param {any} fn a function node
  */
-const runsNow = (fnScope) => {
-  const fn = fnScope.block;
+const runsNow = (fn) => {
   const parent = fn.parent;
   if (fn.type === 'FunctionDeclaration' || parent?.type === 'VariableDeclarator') return false;
+  if ((parent?.type === 'CallExpression' || parent?.type === 'NewExpression') && parent.callee === fn) return true;
+  if (parent?.type === 'MemberExpression' && parent.object === fn && /^(call|apply)$/.test(parent.property?.name) && parent.parent?.type === 'CallExpression' && parent.parent.callee === parent) return true;
   if ((parent?.type === 'CallExpression' || parent?.type === 'NewExpression') && parent.arguments.includes(fn)) return !callsLater(parent);
   return false;
 };
 
+/** Is `node` (a function or field initializer) a member of class `cls`'s body? */
+const memberOf = (/** @type {any} */ node, /** @type {any} */ cls) => Boolean(cls) && node.parent?.parent === cls.body;
+
 /**
  * Does a reference run as soon as `block`'s code does (with no function
  * between them that runs later)? Instance field initializers run on `new`,
- * not when the class is defined.
+ * not when the class is defined. With `cls` (a class being constructed or
+ * used), its constructor, methods and instance fields count as running.
  * @param {any} ref
  * @param {any} block
+ * @param {any} [cls]
  */
-const runsWith = (ref, block) => {
+const runsWith = (ref, block, cls = null) => {
   for (let s = ref.from; s && s.block !== block; s = s.upper) {
-    if (s.type === 'function' && !runsNow(s)) return false;
-    if (s.type === 'class-field-initializer' && !s.block.parent?.static) return false;
+    if (s.type === 'function' && !runsNow(s.block) && !(memberOf(s.block, cls) && s.block.parent.type === 'MethodDefinition')) return false;
+    if (s.type === 'class-field-initializer' && !s.block.parent?.static && !memberOf(s.block, cls)) return false;
   }
   return true;
 };
 
-/** A declaration whose value is a function: what runs when it is called. */
-const fnNode = (/** @type {any} */ v) => {
+/**
+ * What runs when a top-level binding is used: a function's body when it is
+ * called, or a class (its constructor, fields and methods) when it is
+ * constructed or its methods called.
+ * @param {any} v
+ */
+const bodyOf = (v) => {
   const n = v.defs[0]?.node;
-  if (n?.type === 'FunctionDeclaration') return n;
-  if (n?.type === 'VariableDeclarator' && /^(Arrow)?Function(Expression)?$/.test(n.init?.type)) return n.init;
+  if (n?.type === 'FunctionDeclaration' || n?.type === 'ClassDeclaration') return n;
+  if (n?.type === 'VariableDeclarator' && /^((Arrow)?Function|Class)(Expression)?$/.test(n.init?.type)) return n.init;
   return null;
 };
 
@@ -65,11 +77,12 @@ export function loadTimeReaches(top) {
   const declared = top.variables.filter((/** @type {any} */ v) => v.defs[0]);
   /** @type {Map<any, any[]>} */
   const usesCache = new Map();
-  // What a top-level function reads when it is called.
+  // What a top-level function reads when it is called, or a class when it is used.
   const uses = (/** @type {any} */ v) => {
     if (!usesCache.has(v)) {
-      const fn = fnNode(v);
-      usesCache.set(v, fn ? declared.filter((w) => w.references.some((/** @type {any} */ r) => fn.range[0] <= r.identifier.range[0] && r.identifier.range[1] <= fn.range[1] && runsWith(r, fn))) : []);
+      const body = bodyOf(v);
+      const cls = /^Class/.test(body?.type) ? body : null;
+      usesCache.set(v, body ? declared.filter((w) => w.references.some((/** @type {any} */ r) => body.range[0] <= r.identifier.range[0] && r.identifier.range[1] <= body.range[1] && runsWith(r, body, cls))) : []);
     }
     return /** @type {any[]} */ (usesCache.get(v));
   };
@@ -119,4 +132,31 @@ export function readsBeforeInit(top) {
     const at = initializedAt(variable);
     return at !== null && ref.identifier.range[0] < at;
   });
+}
+
+/**
+ * Does `node` run while `top`'s code first runs? It does outside any
+ * function, inside functions that run where they are written, and inside the
+ * body of a top-level function or class that loading reaches.
+ * @param {any} top
+ * @param {any} node
+ * @param {Set<any>} [reached] bodies loading reaches (from reachedBodies)
+ */
+export function runsAtLoad(top, node, reached = reachedBodies(top)) {
+  for (let n = node.parent, child = node; n; child = n, n = n.parent) {
+    if (reached.has(n)) return true;
+    const isFn = /Function/.test(n.type);
+    if (isFn && !runsNow(n) && !(n.parent?.type === 'MethodDefinition' && reached.has(n.parent.parent.parent))) return false;
+    if (n.type === 'PropertyDefinition' && child === n.value && !n.static && !reached.has(n.parent.parent)) return false;
+  }
+  return true;
+}
+
+/**
+ * The function and class bodies of top-level bindings that loading reaches.
+ * @param {any} top
+ * @returns {Set<any>}
+ */
+export function reachedBodies(top) {
+  return new Set(loadTimeReaches(top).map(({ variable }) => bodyOf(variable)).filter(Boolean));
 }

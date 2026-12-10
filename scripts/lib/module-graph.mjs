@@ -7,6 +7,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { reachedBodies, runsAtLoad } from './init-order.mjs';
 
 const SKIP_DIRS = new Set(['node_modules', '.git']);
 
@@ -223,9 +224,10 @@ function analyzeModule(eslint, root, file, code) {
 
 /**
  * The modules each module needs evaluated before it finishes, within the
- * graph: what it imports or re-exports from, and what it awaits a literal
- * `import()` of at the top level (outside any function), since a loop
- * through that never settles.
+ * graph: what it imports or re-exports from, and, in a module that awaits at
+ * its top level, every literal `import()` that runs while it loads (written
+ * at the top level, or in a function loading calls), since the await can
+ * wait on it however the promise travels and a loop through it never settles.
  * @param {Map<string, ModuleInfo>} graph
  * @returns {Map<string, Set<string>>}
  */
@@ -240,18 +242,25 @@ export function importEdges(graph) {
     for (const stmt of info.sourceCode.ast.body) {
       if (stmt.type === 'ImportDeclaration' || (stmt.type === 'ExportNamedDeclaration' && stmt.source)) add(stmt.source.value);
     }
-    const visit = (/** @type {any} */ node, /** @type {boolean} */ awaited) => {
-      if (!node || typeof node.type !== 'string' || /Function/.test(node.type)) return;
-      if (node.type === 'ImportExpression' && awaited) add(staticString(node.source));
+    /** @type {any[]} */
+    const dynamic = [];
+    let topLevelAwait = false;
+    const visit = (/** @type {any} */ node, /** @type {boolean} */ inFunction) => {
+      if (!node || typeof node.type !== 'string') return;
+      if (!inFunction && (node.type === 'AwaitExpression' || (node.type === 'ForOfStatement' && node.await))) topLevelAwait = true;
+      if (node.type === 'ImportExpression') dynamic.push(node);
+      const inner = inFunction || /Function/.test(node.type);
       for (const key of Object.keys(node)) {
         if (key === 'parent') continue;
         const child = node[key];
-        const inAwait = awaited || node.type === 'AwaitExpression' || (node.type === 'ForOfStatement' && node.await);
-        if (Array.isArray(child)) for (const c of child) visit(c, inAwait);
-        else if (child && typeof child.type === 'string') visit(child, inAwait);
+        if (Array.isArray(child)) for (const c of child) visit(c, inner);
+        else if (child && typeof child.type === 'string') visit(child, inner);
       }
     };
     visit(info.sourceCode.ast, false);
+    if (!topLevelAwait || dynamic.length === 0) continue;
+    const reached = reachedBodies(info.module);
+    for (const node of dynamic) if (runsAtLoad(info.module, node, reached)) add(staticString(node.source));
   }
   return edges;
 }

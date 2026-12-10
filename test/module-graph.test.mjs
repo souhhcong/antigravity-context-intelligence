@@ -232,6 +232,11 @@ export async function load(s) {
   const refuses = (code, re) => assert.throws(() => moveExport(eslint, fixture(t, { 'lib/source.mjs': code, 'app/dest.mjs': `export const NAME = 'dest';\n` }), 'load', 'lib/source.mjs', 'app/dest.mjs'), re);
   refuses(source.replace("await import('./settings.mjs')", 'await import(`./${s}.mjs`)'), /lib\/source\.mjs:8 imports a computed path, which can't be pointed from app\/dest\.mjs/);
   refuses(source.replace('return value', 'return import.meta.url.length + value'), /lib\/source\.mjs:9 uses import\.meta, which differs in app\/dest\.mjs/);
+  // import.meta names the module, so it changes even next door.
+  assert.throws(
+    () => moveExport(eslint, fixture(t, { 'lib/source.mjs': source.replace('return value', 'return import.meta.url.length + value') }), 'load', 'lib/source.mjs', 'lib/a.mjs'),
+    /lib\/source\.mjs:9 uses import\.meta, which differs in lib\/a\.mjs/,
+  );
   // In the same folder the paths still resolve, so they stay as they are.
   const fresh = fixture(t, { 'lib/source.mjs': source, 'lib/settings.mjs': `/** @typedef {{ a: number }} Settings */\n\nexport const value = 41;\n` });
   const same = moveExport(eslint, fresh, 'load', 'lib/source.mjs', 'lib/a.mjs').files.get('lib/a.mjs');
@@ -250,6 +255,49 @@ test('a top-level await import() counts toward import cycles; one inside a funct
     () => moveExport(eslint, root, 'helper', 'tla/dep.mjs', 'tla/dest.mjs'),
     (err) => err instanceof CodemodError && /import cycle: tla\/consumer\.mjs -> tla\/dest\.mjs -> tla\/consumer\.mjs/.test(err.message),
   );
+});
+
+test('move sees reads in functions called where they are written and in classes built while loading', needsEslint, (t) => {
+  const main = (body) => ({ 'lib/c.mjs': `export const LIMIT = 10;\n`, 'app/main.mjs': `// main: the app.\nimport { LIMIT } from '../lib/c.mjs';\n\n${body}` });
+  const refuses = (body, re) => {
+    const root = fixture(t, main(body));
+    assert.equal(runIn(root, [], `const m = await import('./app/main.mjs'); console.log(m.INITIAL);`).stdout.trim(), '10', 'works before the move');
+    assert.throws(() => moveExport(eslint, root, 'LIMIT', 'lib/c.mjs', 'app/main.mjs'), (err) => err instanceof CodemodError && re.test(err.message), body);
+  };
+  refuses(`export const INITIAL = (() => LIMIT)();\n`, /app\/main\.mjs:3 reads LIMIT while the module loads/);
+  refuses(`export const INITIAL = function () {\n  return LIMIT;\n}.call(null);\n`, /app\/main\.mjs:4 reads LIMIT while the module loads/);
+  refuses(`class Model {\n  limit = LIMIT;\n}\n\nexport const INITIAL = new Model().limit;\n`, /app\/main\.mjs:7 reads Model -> LIMIT while the module loads/);
+  refuses(`class Model {\n  constructor() {\n    this.limit = LIMIT;\n  }\n}\n\nexport const INITIAL = new Model().limit;\n`, /reads Model -> LIMIT while the module loads/);
+  refuses(`class Model {\n  static make() {\n    return LIMIT;\n  }\n}\n\nexport const INITIAL = Model.make();\n`, /reads Model -> LIMIT while the module loads/);
+
+  // A class only built later, in a function nobody calls while loading, is fine.
+  const later = fixture(t, main(`class Model {\n  limit = LIMIT;\n}\n\nexport function make() {\n  return new Model().limit;\n}\n`));
+  const { files } = moveExport(eslint, later, 'LIMIT', 'lib/c.mjs', 'app/main.mjs');
+  assert.equal(runIn(later, files, `const m = await import('./app/main.mjs'); console.log(m.make());`).stdout.trim(), '10');
+});
+
+test('a top-level await sees import() through a variable or a helper it calls, but not a function called later', needsEslint, (t) => {
+  const base = {
+    'tla/dep.mjs': `export const helper = () => 1;\n`,
+    'tla/consumer.mjs': `import { helper } from './dep.mjs';\n\nexport const value = helper();\n`,
+  };
+  const refuses = (dest) => {
+    const root = fixture(t, { ...base, 'tla/dest.mjs': dest });
+    assert.deepEqual(structureProblems(buildGraph(eslint, root)), []);
+    assert.throws(
+      () => moveExport(eslint, root, 'helper', 'tla/dep.mjs', 'tla/dest.mjs'),
+      (err) => err instanceof CodemodError && /import cycle: tla\/consumer\.mjs -> tla\/dest\.mjs -> tla\/consumer\.mjs/.test(err.message),
+      dest,
+    );
+  };
+  refuses(`const pending = import('./consumer.mjs');\n\nexport const shown = (await pending).value;\n`);
+  refuses(`function loadConsumer() {\n  return import('./consumer.mjs');\n}\n\nconst { value } = await loadConsumer();\n\nexport const shown = value;\n`);
+  refuses(`const loadConsumer = async () => (await import('./consumer.mjs')).value;\n\nexport const shown = await loadConsumer();\n`);
+
+  const root = fixture(t, { ...base, 'tla/dest.mjs': `export async function later() {\n  return (await import('./consumer.mjs')).value;\n}\n\nawait Promise.resolve();\n` });
+  const { files } = moveExport(eslint, root, 'helper', 'tla/dep.mjs', 'tla/dest.mjs');
+  const run = runIn(root, files, `const { later } = await import('./tla/dest.mjs'); console.log(await later());`);
+  assert.equal(run.stdout.trim(), '1', run.stderr);
 });
 
 test('rename and move work on the real modules, keeping multi-line imports', needsEslint, () => {

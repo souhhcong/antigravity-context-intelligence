@@ -665,15 +665,15 @@ export function moveExport(eslint, root, name, fromFile, toFile, { before, graph
  * Relative paths in a moved block resolve from the module it leaves:
  * `import('./x.mjs')` in its code and `import('./x.mjs').Type` in its JSDoc.
  * Edits (offsets within the block) that point them from `toFile` instead, or
- * refuse what can't be pointed: an `import()` of a computed path, or
- * `import.meta`, when the block changes folders.
+ * refuse what can't be pointed: an `import()` of a computed path when the
+ * block changes folders, or `import.meta` (it names the module) in any move.
  * @param {ModuleInfo} from
  * @param {{ start: number, end: number }} block
  * @param {string} toFile
  * @returns {Edit[]}
  */
 function rebasePaths(from, block, toFile) {
-  if (posix.dirname(from.file) === posix.dirname(toFile)) return [];
+  const sameFolder = posix.dirname(from.file) === posix.dirname(toFile);
   const rebase = (/** @type {string} */ spec) => {
     const [path, ...query] = spec.split('?');
     const rel = posix.relative(posix.dirname(toFile), posix.join(posix.dirname(from.file), path));
@@ -684,10 +684,11 @@ function rebasePaths(from, block, toFile) {
   const edits = [];
   walk(from.sourceCode.ast, (node) => {
     if (node.range[1] <= block.start || node.range[0] >= block.end) return false;
+    // import.meta.url and .filename name the module itself, in any folder.
     if (node.type === 'MetaProperty' && node.meta.name === 'import') {
       throw new CodemodError(`${where(node)} uses import.meta, which differs in ${toFile}; move it by hand`);
     }
-    if (node.type === 'ImportExpression') {
+    if (node.type === 'ImportExpression' && !sameFolder) {
       const src = node.source;
       const spec = src.type === 'Literal' && typeof src.value === 'string' ? src.value : src.type === 'TemplateLiteral' && src.expressions.length === 0 ? src.quasis[0].value.cooked : null;
       if (spec === null) throw new CodemodError(`${where(node)} imports a computed path, which can't be pointed from ${toFile}; move it by hand`);
@@ -698,6 +699,7 @@ function rebasePaths(from, block, toFile) {
     }
     return true;
   });
+  if (sameFolder) return edits;
   for (const c of from.sourceCode.getAllComments()) {
     if (c.type !== 'Block' || c.range[1] <= block.start || c.range[0] >= block.end) continue;
     for (const m of c.value.matchAll(/import\(\s*(['"])(\.\.?\/[^'"]+)\1\s*\)/g)) {
