@@ -182,6 +182,14 @@ export function renameExport(eslint, root, file, name, newName, { graph = buildG
     if (seen.has(`${from}\0${old}`)) continue;
     seen.add(`${from}\0${old}`);
     for (const m of graph.values()) {
+      // A binding taken from `from` and exported again as is (`export { old }`)
+      // renames that export too: follow it on to this module's importers.
+      const followExports = (/** @type {string[]} */ dropped) => {
+        for (const name of dropped) {
+          if (m.exports.has(newName)) throw new CodemodError(`${m.file} exports ${name} and already exports ${newName}`);
+          queue.push([m.file, name]);
+        }
+      };
       for (const j of jsdocMatches(m, importTypeRe(old))) {
         if (resolveSpecifier(root, m.file, j.match[2]) === from) changes.add(m.file, j.start, j.end, newName);
       }
@@ -189,7 +197,7 @@ export function renameExport(eslint, root, file, name, newName, { graph = buildG
         if (u.from !== from) continue;
         if (u.kind === 'import' && (u.node.name ?? u.node.value) === old) {
           if (u.specifier.local.name === old) {
-            for (const dropped of renameBinding(m, u.binding, newName, changes)) queue.push([m.file, dropped]);
+            followExports(renameBinding(m, u.binding, newName, changes));
             changes.add(m.file, u.node.range[0], u.node.range[1], newName);
           } else {
             changes.add(m.file, u.node.range[0], u.node.range[1], newName);
@@ -213,7 +221,7 @@ export function renameExport(eslint, root, file, name, newName, { graph = buildG
         } else if (u.kind === 'dynamic' && u.specifier && u.specifier.key.name === old) {
           const prop = u.specifier;
           if (prop.shorthand) {
-            renameBinding(m, u.binding, newName, changes, new Set([prop]));
+            followExports(renameBinding(m, u.binding, newName, changes, new Set([prop])));
           } else {
             changes.add(m.file, prop.key.range[0], prop.key.range[1], newName);
           }
