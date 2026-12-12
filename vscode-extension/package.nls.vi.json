@@ -1,0 +1,13 @@
+{
+  "view.container": "Phân tích ngữ cảnh",
+  "view.name": "Ngữ cảnh",
+  "command.open": "Antigravity Context Intelligence: Mở",
+  "command.selectSession": "Chọn phiên Antigravity",
+  "command.refresh": "Làm mới dữ liệu ngữ cảnh",
+  "config.showStatusBar": "Hiện tỷ lệ sử dụng ngữ cảnh Antigravity theo thời gian thực trên thanh trạng thái VS Code.",
+  "config.pollIntervalMs": "Khoảng thời gian giữa các lần đọc cập nhật nhật ký Antigravity trên máy, tính bằng mili giây.",
+  "config.showCacheIndicator": "Hiện thời gian còn lại của bộ nhớ đệm lời nhắc bên cạnh mức sử dụng ngữ cảnh. Nếu thời hạn thay đổi, hiển thị khả năng dữ liệu vẫn còn trong bộ nhớ đệm.",
+  "config.statusBarWarnings": "Làm nổi bật mục trên thanh trạng thái khi mức sử dụng ngữ cảnh chạm ngưỡng cảnh báo hoặc chỉ còn khoảng ba lượt nữa là đầy theo tốc độ hiện tại.",
+  "config.warnAtPercent": "Mức sử dụng ngữ cảnh (phần trăm) làm nổi bật mục trên thanh trạng thái khi bật cảnh báo.",
+  "config.modelPricing": "Ghi đè giá của từng mô hình (USD trên một triệu token) dùng để ước tính chi phí. Khóa phải khớp toàn bộ hoặc một phần mã mô hình, ví dụ: `{ \"hydrogen\": { \"input\": 1.25, \"cachedInput\": 0.125, \"output\": 10 } }`. Mặc định, `cachedInput` bằng 10% của `input`. Các giá trị này được ghi đè lên cấu hình trong `~/.gemini/context-monitor-pricing.json`."
+}
