@@ -4,7 +4,7 @@
 
 # Antigravity Context Intelligence
 
-**Live context window telemetry, cache forensics, compaction economics, and opt-in agent guardrails for Google Antigravity — 0 extra LLM tokens for default telemetry.**
+**See what fills your Google Antigravity context window, why your prompt cache missed, when to compact, and what each session costs. 0 extra LLM tokens by default.**
 
 [![Tests](https://github.com/souhhcong/antigravity-context-intelligence/actions/workflows/test.yml/badge.svg)](https://github.com/souhhcong/antigravity-context-intelligence/actions/workflows/test.yml)
 [![VS Code Marketplace](https://vsmarketplacebadges.dev/version-short/souhhcong.antigravity-context-monitor.svg?label=VS%20Code%20Marketplace&colorB=4c8bf5)](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor)
@@ -56,7 +56,7 @@ Open **Plugins → Context** via **Toggle Side Panels** or **Toggle Overview Pan
 node ~/.gemini/config/plugins/context-intelligence/cli/tui.mjs
 ```
 
-**Antigravity IDE / VS Code:** install **Antigravity Context Intelligence** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor) or [Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor) ([extension docs](vscode-extension/README.md)):
+**Antigravity IDE / VS Code:** install **Antigravity Context Intelligence: Token, Quota & Cost Monitor** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor) or [Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor) ([extension docs](vscode-extension/README.md)):
 
 ```bash
 antigravity-ide --install-extension souhhcong.antigravity-context-monitor

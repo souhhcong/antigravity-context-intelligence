@@ -8,7 +8,7 @@
 const CARD_WIDTH = 640;
 const CARD_PAD = 24;
 const CARD_FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
-const CARD_ATTRIBUTION = 'Antigravity Context Intelligence';
+const CARD_ATTRIBUTION = 'github.com/souhhcong/antigravity-context-intelligence';
 const CARD_PALETTES = {
   dark: {
     bg: '#18181b',

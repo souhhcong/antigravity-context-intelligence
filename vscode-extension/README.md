@@ -1,4 +1,4 @@
-# Antigravity Context Intelligence
+# Antigravity Context Intelligence: Token, Quota & Cost Monitor
 
 Live session context window breakdown, prompt cache survival & adaptive learned TTLs, compaction timing, cost, subagents, and opt-in agent telemetry for **Google Antigravity** inside VS Code — using **0 extra LLM tokens** by default and **zero runtime dependencies**.
 
@@ -25,7 +25,7 @@ Live session context window breakdown, prompt cache survival & adaptive learned 
 
 ## Install
 
-**VS Code:** open the Extensions view and search for **Antigravity Context Intelligence**, or [install from the Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor):
+**VS Code:** open the Extensions view and search for **Antigravity Context Intelligence: Token, Quota & Cost Monitor**, or [install from the Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor):
 
 ```bash
 code --install-extension souhhcong.antigravity-context-monitor

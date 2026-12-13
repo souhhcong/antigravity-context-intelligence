@@ -1,7 +1,7 @@
 {
   "name": "antigravity-context-monitor",
-  "displayName": "Antigravity Context Intelligence",
-  "description": "Live context window breakdown, prompt cache survival & TTLs, compaction timing, cost, subagents, and agent telemetry for Google Antigravity — zero extra LLM tokens by default.",
+  "displayName": "Antigravity Context Intelligence: Token, Quota & Cost Monitor",
+  "description": "See token usage, what fills your context window, why the prompt cache missed, when to compact, quota use and cost in Google Antigravity. 0 extra LLM tokens by default.",
   "publisher": "souhhcong",
   "version": "1.5.3",
   "license": "MIT",
@@ -27,11 +27,23 @@
   ],
   "keywords": [
     "antigravity",
-    "context",
-    "tokens",
-    "cache",
+    "google antigravity",
+    "agy",
     "gemini",
-    "ai"
+    "context",
+    "context window",
+    "token",
+    "tokens",
+    "token usage",
+    "usage",
+    "monitor",
+    "quota",
+    "cost",
+    "cache",
+    "prompt cache",
+    "compaction",
+    "ai",
+    "ai agent"
   ],
   "activationEvents": [
     "onStartupFinished"
