@@ -3,7 +3,7 @@
   "displayName": "Antigravity Context Intelligence: Token, Quota & Cost Monitor",
   "description": "See token usage, what fills your context window, why the prompt cache missed, when to compact, quota use and cost in Google Antigravity. 0 extra LLM tokens by default.",
   "publisher": "souhhcong",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "license": "MIT",
   "icon": "media/icon.png",
   "galleryBanner": {
