@@ -42,7 +42,7 @@
       "activitybar": [
         {
           "id": "antigravity-context-monitor",
-          "title": "Context Intelligence",
+          "title": "%view.container%",
           "icon": "media/activity-icon.svg"
         }
       ]
@@ -52,23 +52,23 @@
         {
           "type": "webview",
           "id": "antigravityContextMonitor.view",
-          "name": "Context"
+          "name": "%view.name%"
         }
       ]
     },
     "commands": [
       {
         "command": "antigravityContextMonitor.open",
-        "title": "Antigravity Context Intelligence: Open"
+        "title": "%command.open%"
       },
       {
         "command": "antigravityContextMonitor.selectSession",
-        "title": "Select Antigravity Session",
+        "title": "%command.selectSession%",
         "icon": "$(list-selection)"
       },
       {
         "command": "antigravityContextMonitor.refresh",
-        "title": "Refresh Context Intelligence",
+        "title": "%command.refresh%",
         "icon": "$(refresh)"
       }
     ],
@@ -92,36 +92,36 @@
         "antigravityContextMonitor.showStatusBar": {
           "type": "boolean",
           "default": true,
-          "description": "Show live Antigravity context usage percentage in the VS Code status bar."
+          "description": "%config.showStatusBar%"
         },
         "antigravityContextMonitor.pollIntervalMs": {
           "type": "number",
           "default": 1500,
           "minimum": 500,
           "maximum": 30000,
-          "description": "Polling interval in milliseconds for reading local Antigravity transcript updates."
+          "description": "%config.pollIntervalMs%"
         },
         "antigravityContextMonitor.showCacheIndicator": {
           "type": "boolean",
           "default": false,
-          "description": "Also show the prompt cache countdown (or, for variable caches, the chance it is still warm) next to context usage in the status bar."
+          "description": "%config.showCacheIndicator%"
         },
         "antigravityContextMonitor.statusBarWarnings": {
           "type": "boolean",
           "default": true,
-          "description": "Highlight the status bar item when context usage reaches the warning threshold or is about three turns from full at the current growth rate."
+          "description": "%config.statusBarWarnings%"
         },
         "antigravityContextMonitor.warnAtPercent": {
           "type": "number",
           "default": 85,
           "minimum": 50,
           "maximum": 100,
-          "description": "Context usage percentage at which the status bar item is highlighted (when status bar warnings are on)."
+          "description": "%config.warnAtPercent%"
         },
         "antigravityContextMonitor.modelPricing": {
           "type": "object",
           "default": {},
-          "markdownDescription": "Override per-model prices (USD per million tokens) used for cost estimates. Keys match the model id or a fragment of it, e.g. `{ \"hydrogen\": { \"input\": 1.25, \"cachedInput\": 0.125, \"output\": 10 } }`. `cachedInput` defaults to 10% of `input`. Merged over `~/.gemini/context-monitor-pricing.json`.",
+          "markdownDescription": "%config.modelPricing%",
           "additionalProperties": {
             "type": "object",
             "properties": {
