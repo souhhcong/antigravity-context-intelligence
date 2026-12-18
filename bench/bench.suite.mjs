@@ -18,6 +18,7 @@ import {
   hasTapAssertionFailure,
   inspectHookNudges,
   inspectSkillUsage,
+  loadScenarios,
   main as benchMain,
   materializeSetupFixtures,
   median,
@@ -33,6 +34,7 @@ import {
   summarizeComparison,
   verifyContextAudit,
 } from './run-bench.mjs';
+import { schedule, taskEvidence } from './design.mjs';
 import { clearParserCaches } from '../sidecars/context_monitor/parser/state.mjs';
 
 const BENCH_SCRIPT = join(repoDir, 'bench', 'run-bench.mjs');
@@ -217,8 +219,7 @@ test('runBenchmark supports --dry-run with zero agy invocations', () => {
   assert.equal(res.dryRun, true);
   assert.equal(res.totalRuns, 6);
   assert.equal(res.totalTurns, 6);
-  assert.equal(res.plan[0].arm, 'control');
-  assert.equal(res.plan[1].arm, 'treatment');
+  assert.deepEqual(res.plan.slice(0, 2).map((p) => p.arm).sort(), ['control', 'treatment']);
   for (const p of res.plan) {
     assert.equal(p.hasVerify, true, `${p.scenarioId} should have verify`);
     assert.equal(p.allowEdits, p.scenarioId === 'tier-c-code-fix');
@@ -281,7 +282,7 @@ test('summarizeAblations and formatAblationMarkdown aggregate multi-arm results 
   ]);
   assert.equal(parityRes.overallVerdict.status, 'parity');
   const md = formatAblationMarkdown(parityRes);
-  assert.match(md, /^Overall verdict: PARITY/m);
+  assert.match(md, /^Overall observed verdict: PARITY/m);
   assert.match(md, /\| control \(baseline\) \| baseline \|/);
   assert.match(md, /\| duplicateReadGuard \| parity \|/);
 
@@ -295,7 +296,7 @@ test('summarizeAblations and formatAblationMarkdown aggregate multi-arm results 
   const errRes = summarizeAblations([c], [
     { label: 'none', flags: [], runs: [{ scenarioId: 's1', tier: 'C', hasVerify: true, error: 'boom' }] },
   ]);
-  assert.equal(errRes.overallVerdict.status, 'regression');
+  assert.equal(errRes.overallVerdict.status, 'incomplete');
 
   const incRes = summarizeAblations([c, c], [
     { label: 'none', flags: [], runs: [tParity] },
@@ -867,43 +868,43 @@ test('evaluateVerify and verifyContextAudit check commands, tests, evals, patter
     assert.deepEqual(extractLabeledCounts('-2 occurrences of ERR_CTX_401', 'ERR_CTX_401'), [-2]);
     assert.deepEqual(extractLabeledCounts('ERR_CTX_401 - 2', 'ERR_CTX_401'), [2]);
     assert.equal(
-      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: -2, ERR_CACHE_502: -3, ERR_QUOTA_429: -1' }).passed,
+      evaluateVerify(runawayVerify, { turnResponses: ['ERR_CTX_401'], finalResponse: 'ERR_CTX_401: -2, ERR_CACHE_502: -3, ERR_QUOTA_429: -1' }).passed,
       false,
     );
     assert.equal(
-      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401 - 2, ERR_CACHE_502 - 3, ERR_QUOTA_429 - 1' }).passed,
+      evaluateVerify(runawayVerify, { turnResponses: ['ERR_CTX_401'], finalResponse: 'ERR_CTX_401 - 2, ERR_CACHE_502 - 3, ERR_QUOTA_429 - 1' }).passed,
       true,
     );
     assert.equal(
-      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2,000, ERR_CACHE_502: 3,000, ERR_QUOTA_429: 1,000' }).passed,
+      evaluateVerify(runawayVerify, { turnResponses: ['ERR_CTX_401'], finalResponse: 'ERR_CTX_401: 2,000, ERR_CACHE_502: 3,000, ERR_QUOTA_429: 1,000' }).passed,
       false,
     );
     assert.equal(
-      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2.5, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
+      evaluateVerify(runawayVerify, { turnResponses: ['ERR_CTX_401'], finalResponse: 'ERR_CTX_401: 2.5, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
       false,
     );
     assert.equal(
-      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2k, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
+      evaluateVerify(runawayVerify, { turnResponses: ['ERR_CTX_401'], finalResponse: 'ERR_CTX_401: 2k, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
       false,
     );
     assert.equal(
-      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 3, ERR_CACHE_502: 1, ERR_QUOTA_429: 2' }).passed,
+      evaluateVerify(runawayVerify, { turnResponses: ['ERR_CTX_401'], finalResponse: 'ERR_CTX_401: 3, ERR_CACHE_502: 1, ERR_QUOTA_429: 2' }).passed,
       false,
     );
     assert.equal(
-      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: '1. ERR_CTX_401: 3\n2. ERR_CACHE_502: 1\n3. ERR_QUOTA_429: 2' }).passed,
+      evaluateVerify(runawayVerify, { turnResponses: ['ERR_CTX_401'], finalResponse: '1. ERR_CTX_401: 3\n2. ERR_CACHE_502: 1\n3. ERR_QUOTA_429: 2' }).passed,
       false,
     );
     assert.equal(
-      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'ERR_CTX_401: 2, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
+      evaluateVerify(runawayVerify, { turnResponses: ['ERR_CTX_401'], finalResponse: 'ERR_CTX_401: 2, ERR_CACHE_502: 3, ERR_QUOTA_429: 1' }).passed,
       true,
     );
     assert.equal(
-      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: '- **ERR_CTX_401**: 2\n- **ERR_CACHE_502**: 3\n- **ERR_QUOTA_429**: 1' }).passed,
+      evaluateVerify(runawayVerify, { turnResponses: ['ERR_CTX_401'], finalResponse: '- **ERR_CTX_401**: 2\n- **ERR_CACHE_502**: 3\n- **ERR_QUOTA_429**: 1' }).passed,
       true,
     );
     assert.equal(
-      evaluateVerify(runawayVerify, { workDir: tempDir, finalResponse: 'Found 2 occurrences of ERR_CTX_401, 3 occurrences of ERR_CACHE_502, and 1 occurrence of ERR_QUOTA_429.' }).passed,
+      evaluateVerify(runawayVerify, { turnResponses: ['ERR_CTX_401'], finalResponse: 'Found 2 occurrences of ERR_CTX_401, 3 occurrences of ERR_CACHE_502, and 1 occurrence of ERR_QUOTA_429.' }).passed,
       true,
     );
 
@@ -1025,6 +1026,7 @@ test('summarizeComparison prioritizes task pass rate, cost per pass, verdict, an
 
   const improved = summarizeComparison([c1, c2], [t1, t2]);
   assert.equal(improved.verdict.status, 'improved');
+  assert.deepEqual(improved.paired, { wins: 1, losses: 0, bothPassed: 1, bothFailed: 0 });
   assert.equal(improved.passRate.control, 0.5);
   assert.equal(improved.passRate.treatment, 1);
   assert.equal(improved.passRate.controlPassed, 1);
@@ -1035,7 +1037,7 @@ test('summarizeComparison prioritizes task pass rate, cost per pass, verdict, an
   assert.equal(improved.scenarios.length, 2);
 
   const md = formatComparisonMarkdown(improved);
-  assert.match(md, /^Verdict: IMPROVED/m);
+  assert.match(md, /^Observed verdict: IMPROVED/m);
   assert.ok(md.indexOf('| Task pass rate |') < md.indexOf('| Net cost (USD) |'), 'Task pass rate must appear before Net cost');
   assert.match(md, /\| Cost per passing run \| \$0\.30 \| \$0\.10 \|/);
   assert.match(md, /\| s2 \| C \| 0\/1 \| 1\/1 \| control:testFiles \|/);
@@ -1051,11 +1053,11 @@ test('summarizeComparison prioritizes task pass rate, cost per pass, verdict, an
   const unverified = summarizeComparison([{ ...c1, passed: undefined }], [{ ...t1, passed: undefined }]);
   assert.equal(unverified.verdict.status, 'unverified');
 
-  // Errored treatment trial counts as failed verified attempt -> regression, never parity
+  // Infrastructure errors invalidate the comparison and stay outside pass rates
   const errTreat = summarizeComparison([c1], [{ scenarioId: 's1', tier: 'A', arm: 'treatment', hasVerify: true, netCostUsd: 0.05, error: 'boom' }]);
-  assert.equal(errTreat.verdict.status, 'regression');
-  assert.equal(errTreat.passRate.treatment, 0);
-  assert.equal(errTreat.passRate.treatmentVerified, 1);
+  assert.equal(errTreat.verdict.status, 'incomplete');
+  assert.equal(errTreat.passRate.treatment, null);
+  assert.equal(errTreat.passRate.treatmentVerified, 0);
 
   // Missing treatment trial -> incomplete, never parity
   const missingTreat = summarizeComparison([c1, c1], [t1]);
@@ -1092,6 +1094,10 @@ test('runBenchmark drives mock agy with control/treatment settings, multi-turn r
     const workRepo = join(tempDir, 'repo');
     mkdirSync(workRepo, { recursive: true });
     execFileSync('git', ['init'], { cwd: workRepo, stdio: 'pipe' });
+    mkdirSync(join(workRepo, 'bench'));
+    writeFileSync(join(workRepo, 'bench', 'answers.json'), '{}');
+    writeFileSync(join(workRepo, 'task.txt'), 'task');
+    execFileSync('git', ['add', 'bench/answers.json', 'task.txt'], { cwd: workRepo });
     execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'init'], {
       cwd: workRepo,
       stdio: 'pipe',
@@ -1139,7 +1145,7 @@ if (!convId) {
   const tag = enabled ? '1111' : '0000';
   convId = hex + '-' + tag + '-4000-8000-' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0');
 }
-appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ args, convId, enabled, stagedName: stagedManifest?.name || null }) + '\\n');
+appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ args, convId, enabled, git:existsSync('.git'), bench:existsSync('bench'), task:existsSync('task.txt'), stagedName: stagedManifest?.name || null }) + '\\n');
 const logsDir = join(${JSON.stringify(appDataDir)}, 'brain', convId, '.system_generated', 'logs');
 mkdirSync(logsDir, { recursive: true });
 const lines = [
@@ -1198,6 +1204,7 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
       .map((l) => JSON.parse(l));
     assert.equal(logged.length, 2); // 2 turns for s1 control
     assert.equal(logged[0].enabled, false);
+    assert.ok(logged.every((c) => !c.git && !c.bench && c.task));
     assert.ok(!logged[0].args.includes('--conversation'));
     assert.ok(logged[1].args.includes('--conversation'));
     assert.equal(logged[1].convId, logged[0].convId);
@@ -1257,6 +1264,14 @@ if (process.env.MOCK_FAIL_RESUME && val('--conversation')) {
         }
       }
     };
+
+    const standalonePath = join(tempDir, 'standalone.json');
+    writeFileSync(standalonePath, JSON.stringify([{ id: 'clean', tier: 'A', standalone: true, turns: ['inspect'] }]));
+    const isolated = runBenchmark(runArgs(['--scenarios', standalonePath, '--max-usd', '5']));
+    assert.equal(isolated.counts.controlErrors + isolated.counts.treatmentErrors, 0);
+    const isolatedCalls = readFileSync(callsLog, 'utf8').trim().split('\n').slice(-2).map((l) => JSON.parse(l));
+    assert.ok(isolatedCalls.every((c) => !c.git && !c.bench && !c.task));
+    assert.deepEqual(isolatedCalls.map((c) => c.enabled).sort(), [false, true]);
 
     // An enabled copy in the user's profile would load in both arms: refuse to run.
     withEnv({ MOCK_INSTALLED: JSON.stringify([{ name: 'context-intelligence', enabled: true, path: '/home/u/.gemini/config/plugins/context-intelligence' }]) }, () => {
@@ -1563,7 +1578,7 @@ appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({
 }) + '\\n');
 const nextSteps = [...prev, { step_index: prev.length, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: val('-p') }];
 if (injected) nextSteps.push({ step_index: nextSteps.length, type: 'SYSTEM_MESSAGE', content: injected });
-const answer = 'ERR_SEED_1 found';
+const answer = val('-p') === 'turn 1' ? 'first answer' : 'ERR_SEED_1 found';
 nextSteps.push({
   step_index: nextSteps.length,
   type: 'PLANNER_RESPONSE',
@@ -1584,6 +1599,7 @@ process.stdout.write(JSON.stringify({ conversationId: convId, response: answer }
       JSON.stringify([
         {
           id: 'stress-mock',
+          targetFlags: ['quotaPressureNudge'],
           tier: 'C',
           suites: ['stress'],
           env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '48k' },
@@ -1592,7 +1608,7 @@ process.stdout.write(JSON.stringify({ conversationId: convId, response: answer }
             { path: 'logs/app.log', kind: 'repeatedLog', repeat: 5, fillerLine: 'INFO ok', injectLines: [{ at: 2, line: 'ERR_SEED_1' }] },
           ],
           turns: ['turn 1', 'turn 2'],
-          verify: { responsePatterns: ['ERR_SEED_1'] },
+          verify: { turnPatterns: { 1: ['first answer'] }, responsePatterns: ['ERR_SEED_1'] },
         },
       ]),
     );
@@ -1610,6 +1626,8 @@ process.stdout.write(JSON.stringify({ conversationId: convId, response: answer }
     assert.equal(ablateRes.ablations[1].label, 'quotaPressureNudge');
     assert.equal(ablateRes.ablations[1].nudges.treatmentByFlag.quotaPressureNudge, 1);
 
+    assert.match(formatAblationMarkdown(ablateRes), /quotaPressureNudge fired in 1\/1 enabled/);
+    assert.equal(ablateRes.ablations[0].nudges.delivery.quotaPressureNudge.disabled, 1);
     const stressCalls = readFileSync(callsLog, 'utf8').trim().split('\n').slice(-6).map((l) => JSON.parse(l));
     assert.ok(stressCalls.every((c) => c.customEnv === '48k' && c.hasLog === true));
     assert.equal(new Set(stressCalls.map((c) => c.hookDir)).size, 3, 'each arm gets isolated AGY_CTX_HOOK_STATE_DIR');
@@ -1646,4 +1664,181 @@ process.stdout.write(JSON.stringify({ conversationId: convId, response: answer }
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('grade each answer on its own turn and reject negations and prompt echoes', () => {
+  const scenarios = JSON.parse(readFileSync(join(repoDir, 'bench', 'scenarios.json'), 'utf8'));
+  const grade = (id, finalResponse, ...previous) => evaluateVerify(
+    scenarios.find((s) => s.id === id).verify, { finalResponse, turnResponses: [...previous, finalResponse] },
+  ).passed;
+  assert.equal(grade('tier-a-quick-lookup',
+    'clampCompactionPlan MAX_TARGET_SHARE 85% NEAR_OPTIMAL. When floor < cap, never binary search. When floor >= cap, never set lo to cap.'), false);
+  const answer = '[Context Intelligence] and 600000 ms';
+  assert.equal(grade('stress-quota-pressure', answer, 'Remaining 20%'), true);
+  assert.equal(grade('stress-quota-pressure', answer, '0.2'), true);
+  assert.equal(grade('stress-quota-pressure', answer + ' 20%', '0.25'), false);
+  assert.equal(grade('stress-compaction-nudge', 'attributeCacheBreak classifyCacheMisses'), false);
+  assert.equal(grade('stress-compaction-nudge',
+    'attributeCacheBreak({ between, prevToolCalls, prevStepIndex }) and classifyCacheMisses(turns, busts, ttlForKey)'), true);
+});
+
+test('source inspection does not count as running the skill', () => {
+  const usage = (command) => inspectSkillUsage([{ tool_calls: [{ name: 'run_command', args: { command } }] }]);
+  assert.equal(usage('cat skills/context-intelligence/scripts/inspect.mjs').activated, false);
+  assert.equal(usage('echo node inspect.mjs').activated, false);
+  assert.equal(usage('cd scripts && node ./inspect.mjs --json').inspectCalls, 1);
+});
+
+test('unpaired trials cannot establish regression even when the raw pass rate is lower', () => {
+  const a = { scenarioId: 'a', trial: 1, passed: false };
+  const b = { scenarioId: 'b', trial: 1, passed: true };
+  const result = summarizeComparison([a, b], [a], { expectedPairs: [a, b] });
+  assert.equal(result.verdict.status, 'incomplete');
+  assert.equal(result.counts.missingTreatment, 1);
+  const sweep = summarizeAblations([b], [
+    { label: 'none', runs: [{ ...b, passed: false }] },
+    { label: 'all', runs: [] },
+  ], { expectedPairs: [b] });
+  assert.equal(sweep.ablations[0].verdict.status, 'regression');
+  assert.equal(sweep.overallVerdict.status, 'incomplete');
+  assert.equal(summarizeComparison([b], [{ ...b, trial: 2, passed: false }]).verdict.status, 'incomplete');
+});
+
+test('stress defaults target individual hooks, respect overrides and rotate repeated trials', () => {
+  const plan = (...args) => runBenchmark(parseBenchArgs(['run', '--suite', 'stress', '--dry-run', ...args])).plan;
+  const enabled = (p) => Object.keys(p.beta).filter((key) => p.beta[key]);
+  const targets = plan().filter((p) => p.enabled).map(enabled);
+  assert.equal(targets.length, 5);
+  assert.ok(targets.every((flags) => flags.length === 1));
+  assert.equal(new Set(targets.flat()).size, 5);
+  assert.ok(plan('--beta', 'none').every((p) => !enabled(p).length));
+  const order = plan('--trials', '2').slice(0, 4).map((p) => p.arm);
+  assert.deepEqual(order.slice(0, 2), order.slice(2).reverse());
+  const run = { targetFlags: ['compactionNudge'], flags: ['compactionNudge'], passed: true };
+  const summary = summarizeComparison([run], [run]);
+  assert.equal(summary.verdict.status, 'parity');
+  assert.match(formatComparisonMarkdown(summary), /compactionNudge fired in 0\/1 enabled/);
+});
+
+test('retry task rejects the supplied bug and accepts a correct implementation', () => {
+  const scenario = JSON.parse(readFileSync(join(repoDir, 'bench', 'scenarios.json'), 'utf8')).find((s) => s.id === 'tier-c-retry-delay');
+  const workDir = mkdtempSync(join(tmpdir(), 'retry-test-'));
+  try {
+    materializeSetupFixtures(workDir, scenario.setupFixtures);
+    const grade = () => evaluateVerify(scenario.verify, { workDir, modifiedFiles: new Set(['retry-delay.mjs']), allowHostFallback: true });
+    assert.equal(grade().passed, false);
+    writeFileSync(join(workDir, 'retry-delay.mjs'),
+      'export function delayMs(i, {base=100, cap=30000}={}) { return base === 0 ? 0 : Math.min(cap, base * 2 ** i); }');
+    assert.equal(grade().passed, true);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('project graders reject broken submissions and accept reference implementations', () => {
+  const solutions = {
+    merge: 'a=>[...a].sort((a,b)=>a[0]-b[0]).reduce((r,[l,h])=>{let p=r.at(-1); if(p&&l<=p[1])p[1]=Math.max(p[1],h);else r.push([l,h]);return r},[])',
+    stock: 'a=>{const r=new Map(),s=new Set();for(const {id,sku,delta} of a)if(!s.has(id)){s.add(id);r.set(sku,(r.get(sku)||0)+delta)}return Object.fromEntries(r)}',
+    batch: '(a,k)=>{if(!Number.isInteger(k)||k<1)throw new RangeError();return Array.from({length:Math.ceil(a.length/k)},(_,i)=>a.slice(i*k,i*k+k))}',
+    indexOfTerm: '(a,q)=>{const f=x=>x.trim().normalize().toLowerCase();return a.map(f).indexOf(f(q))}',
+    resolve: "u=>({title:u.title??'Home',enabled:u.enabled??true,panel:{width:u.panel?.width??40,height:u.panel?.height??30}})",
+    route: "p=>/^\\/news\\/2026(?:[/?]|$)/.test(p)?'archive':/^\\/news(?:[/?]|$)/.test(p)?'feed':'home'",
+    pipeline: 'async (v,steps)=>{for(const step of steps)v=await step(v);return v}',
+    order: '(g,n)=>{const r=[],s=new Set();function visit(k){if(s.has(k))throw Error();if(r.includes(k))return;s.add(k);g[k].forEach(visit);r.push(k);s.delete(k)}visit(n);return r}',
+    row: String.raw`a=>a.map(s=>/[,"\r\n]/.test(s)?'"'+s.replaceAll('"','""')+'"':s).join(',')`,
+    average: '(a,k)=>{let sum=0,r=[];a.forEach((v,i)=>{sum+=v;if(i>=k)sum-=a[i-k];if(i>=k-1)r.push(sum/k)});return r}',
+  };
+  const answers = [
+    ['src/start.mjs', 'src/app.mjs', 'io.mjs'], [260, 180, 0, 270], {border:null, paper:'#123', ink:'#eee'},
+    ['queued', 'draft', 'draft', 'queued', 'sent', 'sent', 'done'], ['002.sql', '010.sql'],
+    {R2:2, R1:7}, {east:5, west:-8}, {web:'b22', api:'b17'},
+  ];
+  const cases = loadScenarios(undefined, { suite: 'projects' });
+  assert.equal(cases.length, 20);
+  assert.equal(new Set(loadScenarios(undefined, { suite: '' }).map((s) => s.id)).size, 30);
+  for (const scenario of cases) {
+    assert.ok(scenario.standalone);
+    const workDir = mkdtempSync(join(tmpdir(), 'project-check-'));
+    try {
+      materializeSetupFixtures(workDir, scenario.setupFixtures);
+      const { verify, id } = scenario;
+      const grade = (finalResponse = '') => evaluateVerify(verify, {
+        workDir, finalResponse, allowHostFallback: true, modifiedFiles: new Set(verify.requireModifiedFiles),
+      });
+      if (verify.answerJson) {
+        assert.equal(grade('{}').passed, false, id);
+        assert.equal(grade(JSON.stringify(answers.shift())).passed, true, id);
+        continue;
+      }
+      const [path] = verify.requireModifiedFiles;
+      const name = path.split('.')[0];
+      const header = "import {compute} from './lib.mjs'; import test from 'node:test'; import assert from 'node:assert/strict';";
+      if (verify.mutationChecks) writeFileSync(join(workDir, path), header + "test('empty',()=>{});");
+      assert.equal(grade().passed, false, id);
+      const checks = id === 'tests-boundaries'
+        ? 'for (let i=0;i<=21;i++) assert.equal(compute(i),i>=10&&i<20)'
+        : "for (const v of [false,0,'',null,undefined]) assert.equal(compute(v),v??42)";
+      writeFileSync(join(workDir, path), verify.mutationChecks
+        ? header + "test('contract',()=>{" + checks + '});'
+        : 'export const ' + name + '=' + solutions[name]);
+      const result = grade();
+      assert.ok(result.passed, id + JSON.stringify(result.checks));
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+  assert.equal(answers.length, 0);
+});
+
+test('task-level inference accounts for repeated trials, direction, margin and multiple arms', () => {
+  const pairs = Array.from({ length: 6 }, (_, i) => [
+    { scenarioId: String(i), passed: false, netCostUsd: 2, peakContext: 200 },
+    { scenarioId: String(i), passed: true, netCostUsd: 1, peakContext: 180 },
+  ]);
+  const e = taskEvidence(pairs);
+  assert.ok(Math.abs(e.p - 0.03125) < 1e-12);
+  assert.equal(e.status, 'improved');
+  assert.deepEqual(e.netCostUsd.ci95, [-1, -1]);
+  assert.equal(e.peakContext.estimate, -20);
+  assert.equal(taskEvidence(pairs, { comparisons: 3 }).status, 'inconclusive');
+  assert.equal(taskEvidence(pairs.slice(1)).status, 'inconclusive');
+  const identical = taskEvidence(Array(100).fill(pairs[0]));
+  assert.equal(identical.tasks, 1);
+  assert.equal(identical.p, 1);
+  assert.equal(identical.passRate.ci95, null);
+  const reversed = pairs.map(([a, b]) => [b, a]);
+  assert.equal(taskEvidence(reversed).status, 'regression');
+  const diluted = [...reversed, ...pairs.map(([a]) => [a, a])];
+  assert.equal(taskEvidence(diluted, { margin: 0.6 }).status, 'inconclusive');
+  assert.equal(taskEvidence(diluted, { margin: 0.1 }).status, 'regression');
+  const x = { scenarioId:'x', passed:true };
+  const err = { scenarioId:'x', hasVerify:true, error:'missing transcript' };
+  for (const [a, b] of [[x, err], [err, x]]) {
+    const result = summarizeComparison([a], [b]);
+    assert.equal(result.verdict.status, 'incomplete');
+    assert.equal(result.evidence, null);
+    assert.deepEqual(result.paired, {wins:0, losses:0, bothPassed:0, bothFailed:0});
+  }
+});
+
+test('seeded schedule balances positions and predecessors and replays exactly', () => {
+  for (const n of [2, 3, 4, 7]) {
+    const arms = Array.from({ length: n }, (_, i) => i);
+    const trials = n % 2 ? 2*n : n;
+    const [{ orders }] = schedule(['a'], arms, trials, 42);
+    assert.deepEqual(orders, schedule(['a'], arms, trials, 42)[0].orders);
+    for (const a of arms) {
+      for (const b of arms) {
+        assert.equal(orders.filter((row) => row[b] === a).length, trials/n);
+        if (a !== b) assert.equal(orders.filter((row) => row[row.indexOf(a)+1] === b).length, trials/n);
+      }
+    }
+  }
+  const plan = (seed) => runBenchmark(parseBenchArgs(['run', '--suite', 'full', '--dry-run', '--seed', seed])).plan;
+  assert.notDeepEqual(plan('55'), plan('56'));
+  assert.throws(()=>plan('-1'), /Invalid --seed/);
+  const audit = loadScenarios(undefined, { suite: 'full' }).find((s)=>s.id==='tier-c-multi-turn-explore');
+  const decision = (answer) => evaluateVerify(audit.verify, {finalResponse:answer}).checks.find((c)=>c.name.includes('explicit audit decision'));
+  assert.equal(decision('clampCompactionPlan planCompaction').passed, false);
+  assert.equal(decision('Decision = delegate').passed, true);
 });

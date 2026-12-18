@@ -56,7 +56,30 @@ Each nudge fires at most once per compaction cycle and starts with `[Context Int
 
 The plugin bundles a `context-intelligence` skill ([`skills/context-intelligence/SKILL.md`](../skills/context-intelligence/SKILL.md)) that lets the agent inspect its own context, cache, compaction status and top hogs via a local CLI. It stays out of the prompt until needed and is unlocked by `selfInspectionSkill` above.
 
-`bench/run-bench.mjs` compares transcripts or runs budgeted A/B scenarios (`bench/scenarios.json` across `smoke`, `full`, and `stress` suites) with single-flag or multi-arm `--ablate` sweeps, prioritizing task pass rate alongside cost-per-pass, hook nudges, context, waste, and cache metrics; run `node bench/run-bench.mjs --help` for details.
+#### Choosing a benchmark
+
+Preview the execution order and flags without model quota with `node bench/run-bench.mjs run --suite full --ablate core --trials 4 --seed 42 --dry-run`. This schedules 400 runs. Removing `--dry-run` uses model quota. The default $1 budget is checked before each run, so the last run can exceed it.
+
+| Suite | Tasks | What it measures |
+| --- | ---: | --- |
+| `smoke` | 3 | Quick lookup, session audit and a code change |
+| `projects` | 20 | Standalone repairs, dependency tracing, test writing and long log analysis |
+| `full` | 25 | Smoke and projects plus multi-turn exploration and a retry bug |
+| `stress` | 5 | One scenario per hook |
+
+The suites overlap. There are 30 distinct tasks. The [project fixtures](../bench/projects.mjs) are synthetic. They start in empty directories with only task inputs and, in treatment, the staged plugin. The context audit and retry task also start this way. Repository tasks use a disposable export of Git HEAD via `git archive` and `tar`, or a copy for plain directories. The runner removes the benchmark directory and local scenario file from the task copy. Repository tasks can still expose plugin source in control. The agent uses the host CLI profile. These checks reduce accidental leakage and do not guarantee isolation from all host state.
+
+The first three suites enable self-inspection by default. Stress enables each scenario's target hook. Override with `--beta` or compare configurations with `--ablate hooks`. Check target hook delivery separately from task success. Zero observed nudges means the transcript provides no evidence the hook reached the agent.
+
+#### Interpreting comparisons
+
+- Pin the model with `--model` and save individual checks with `--out results.json`. Results record the requested settings, seed, scenario hash, workspace revision when available, and arm positions. The plugin comes from the current checkout and can differ from the workspace revision. Preserve local changes for replay.
+- The seed shuffles tasks and counterbalances arm order. With N arms, use multiples of N trials for even N or 2N for odd N to balance immediate predecessors within each task.
+- The observed verdict compares raw pass rates. `--fail-on-regression` uses that conservative check even on small samples. Missing runs, runner errors or different models within a pair invalidate the comparison. Errored runs count toward measured spending but stay out of pass rates.
+- Read `evidence.status` for the statistical conclusion. Each task gets one vote based on its average paired pass-rate difference across trials. The two-sided exact sign test omits ties and adjusts for the number of treatment arms using Bonferroni correction. The runner resamples whole tasks 4,000 times for approximate 95% percentile intervals on mean treatment minus control differences in pass rate, dollars and peak tokens. Intervals are marginal and can be unstable on small or related task sets.
+- Improvement requires adjusted p at most 0.05 and a pass-rate interval strictly above zero. Regression requires the same significance threshold and an interval wholly below the negative loss margin (default five percentage points, set with `--margin 0.05`). The task majority must agree with the direction. Other complete verified outcomes are inconclusive, including all ties. The margin is a practical threshold, not proof of equivalence.
+
+Run `node bench/run-bench.mjs --help` for transcript scoring and other options.
 
 ## How It Works
 

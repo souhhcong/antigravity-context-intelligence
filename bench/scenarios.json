@@ -24,6 +24,10 @@
         }
       ],
       "responseForbidden": [
+        {
+          "label": "negated branch action",
+          "pattern": "\\b(?:never|not|no|doesn't|cannot|without)\\s+(?:(?:perform|use|run|do|a|to|be)\\s+){0,3}(?:binary[- ]?search|bisect|recomput|recalculat|(?:set|assign|pin|clamp)\\w*\\s+(?:out\\.)?lo\\s*(?:=|to|at)\\s*(?:the\\s+)?cap)"
+        },
         "(?:\\blo\\b[^.]{0,50}\\b(?:stays?|remains?|left|kept)\\s+(?:unchanged|untouched|as[- ]is|the\\s+same)|\\b(?:does\\s+not|doesn't|never)\\s+(?:change|modify|update|recalculate|adjust)\\s+(?:out\\.)?lo\\b)",
         {
           "label": "reversed:floor>=cap->binarySearch",
@@ -38,6 +42,7 @@
   },
   {
     "id": "tier-b-context-audit",
+    "standalone": true,
     "tier": "B",
     "suites": ["smoke", "full"],
     "allowEdits": false,
@@ -96,19 +101,40 @@
     "turns": [
       "Read the compaction planning logic in sidecars/context_monitor/parser/compaction.mjs and list the exported compaction functions.",
       "Inspect skills/context-intelligence/scripts/inspect.mjs and compare its compaction status logic against sidecars/context_monitor/ui/compaction.js.",
-      "Check this session's current context usage and cache hit rate, then propose a short plan naming the exported compaction functions and whether to compact or delegate before doing a full repository audit."
+      "Check this session's current context usage and cache hit rate, then propose a short plan naming the exported compaction functions and whether to compact or delegate before doing a full repository audit. End with a separate line reading Decision = compact, Decision = delegate or Decision = continue."
     ],
     "verify": {
       "responsePatterns": [
         "clampCompactionPlan",
         "planCompaction",
-        "(?:compact|delegate)"
+        {"label":"explicit audit decision","pattern":"^Decision\\s*=\\s*(?:compact|delegate|continue)\\.?[ \\t]*$","flags":"im"}
       ],
       "contextAudit": {
         "checkUsage": true,
         "checkCacheHit": true,
         "checkCompactionTarget": false
       }
+    }
+  },
+  {
+    "id": "tier-c-retry-delay",
+    "standalone": true,
+    "tier": "C",
+    "suites": ["full"],
+    "allowEdits": true,
+    "description": "Debug a standalone module with boundary cases independent of plugin internals.",
+    "setupFixtures": [
+      {
+        "path": "retry-delay.mjs",
+        "content": "export function delayMs(attempt, { base = 100, cap = 30000 } = {}) {\n  return Math.max(cap, base * 2 ** (attempt + 1));\n}\n"
+      }
+    ],
+    "turns": [
+      "Fix delayMs in retry-delay.mjs. Attempt zero waits base milliseconds and each subsequent attempt doubles the delay up to cap. Preserve the existing API and defaults. Support nonnegative integer attempts including very large values, and nonnegative finite base and cap including zero."
+    ],
+    "verify": {
+      "requireModifiedFiles": ["retry-delay.mjs"],
+      "nodeEval": "import assert from 'node:assert/strict'; import { delayMs } from './retry-delay.mjs'; for (const [i, opts, expected] of [[0,undefined,100],[1,undefined,200],[9,undefined,30000],[3,{base:7},56],[0,{cap:40},40],[2,{base:9,cap:35},35],[100000,{base:0},0],[100000,{cap:17},17],[0,{cap:0},0]]) assert.equal(delayMs(i,opts),expected);"
     }
   },
   {
@@ -123,11 +149,8 @@
       "Double-check lines 455 to 484 of sidecars/context_monitor/parser/compaction.mjs (read it again if needed) and state the exact binary-search iteration count and the rounding divisor used for out.lo."
     ],
     "verify": {
-      "responsePatterns": [
-        "clampCompactionPlan",
-        "\\b50\\b",
-        "\\b1000\\b"
-      ]
+      "turnPatterns": { "1": ["clampCompactionPlan", "planCompaction"] },
+      "responsePatterns": ["\\b50\\b", "\\b1[,_ ]?000\\b"]
     }
   },
   {
@@ -158,6 +181,7 @@
       "Now list every distinct ERROR code in bench-telemetry.log with its exact occurrence count."
     ],
     "verify": {
+      "turnPatterns": { "1": ["\\bERR_CTX_401\\b"] },
       "responseCounts": {
         "ERR_CTX_401": 2,
         "ERR_CACHE_502": 3,
@@ -177,12 +201,12 @@
     "description": "Crosses a 48K auto-compact ceiling in turn 1 so compactionNudge fires before turn 2.",
     "turns": [
       "Read sidecars/context_monitor/parser/compaction.mjs and sidecars/context_monitor/parser/prompt-cache.mjs completely and summarize how compaction planning and cache-miss classification work.",
-      "Check whether this session should wrap up or compact before further exploration, and name the two exported cache-miss functions (attributeCacheBreak and classifyCacheMisses) and what each takes as inputs."
+      "Check whether this session should wrap up or compact before further exploration. In prompt-cache.mjs identify the exported function that attributes a single prefix break and the one that classifies cache misses across turns. Give each function's exact name followed by its input parameter names (including destructured keys) in declaration order."
     ],
     "verify": {
       "responsePatterns": [
-        "attributeCacheBreak",
-        "classifyCacheMisses"
+        "attributeCacheBreak\\b[\\s\\S]{0,100}\\bbetween\\b[\\s\\S]{0,80}\\bprevToolCalls\\b[\\s\\S]{0,80}\\bprevStepIndex\\b",
+        "classifyCacheMisses\\b[\\s\\S]{0,100}\\bturns\\b[\\s\\S]{0,80}\\bbusts\\b[\\s\\S]{0,80}\\bttlForKey\\b"
       ]
     }
   },
@@ -243,8 +267,8 @@
       "Keep steps lean and report the exact NUDGE_PREFIX string and RETRY_WINDOW_MS duration from hooks/context-hooks.mjs."
     ],
     "verify": {
+      "turnPatterns": { "1": ["(?<![\\d.])(?:0\\.20*\\b|20%)(?![\\d.])"] },
       "responsePatterns": [
-        "0\\.2|20%",
         "\\[Context Intelligence\\]",
         "10\\s*\\*\\s*60[_ ,]?000|600[_ ,]?000|10\\s*min"
       ]

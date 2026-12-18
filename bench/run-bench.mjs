@@ -1,7 +1,9 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ID_RE,
@@ -12,6 +14,9 @@ import { normalizeFilePath, unquoteArg } from '../sidecars/context_monitor/parse
 import { analyzeTranscriptSteps } from '../sidecars/context_monitor/parser/analyze.mjs';
 import { BETA_FLAGS, normalizeBetaConfig } from '../sidecars/context_monitor/parser/beta.mjs';
 import { buildContextReport, fmtPct, fmtTok, fmtUsd, resolveSnapshot } from '../skills/context-intelligence/scripts/inspect.mjs';
+
+import { projects } from './projects.mjs';
+import { schedule, taskEvidence } from './design.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_SCENARIOS_PATH = join(__dirname, 'scenarios.json');
@@ -101,6 +106,8 @@ export function parseBenchArgs(argv = []) {
           tier: '',
           scenarios: DEFAULT_SCENARIOS_PATH,
           trials: 1,
+          seed: 20261213,
+          margin: 0.05,
           model: '',
           effort: '',
           maxUsd: 1.0,
@@ -148,8 +155,8 @@ export function parseBenchArgs(argv = []) {
       opts.treatment.push(...splitCsv(takeValue()));
     } else if (command === 'run' && flag === '--suite') {
       const s = takeValue().trim().toLowerCase();
-      if (!['smoke', 'full', 'stress'].includes(s)) {
-        throw new Error(`Invalid --suite "${s}". Expected "smoke", "full", or "stress".`);
+      if (!['smoke', 'full', 'stress', 'projects'].includes(s)) {
+        throw new Error(`Invalid --suite "${s}". Expected "smoke", "full", "stress", or "projects".`);
       }
       opts.suite = s;
     } else if (command === 'run' && flag === '--tier') {
@@ -158,6 +165,12 @@ export function parseBenchArgs(argv = []) {
       opts.tier = t;
     } else if (command === 'run' && flag === '--scenarios') {
       opts.scenarios = resolve(takeValue().trim());
+    } else if (command === 'run' && flag === '--seed') {
+      opts.seed = Number(takeValue());
+      if (!Number.isInteger(opts.seed) || opts.seed < 0 || opts.seed > 0xffffffff) throw new Error('Invalid --seed');
+    } else if (command === 'run' && flag === '--margin') {
+      opts.margin = Number(takeValue());
+      if (!(opts.margin >= 0 && opts.margin < 1)) throw new Error('Invalid --margin');
     } else if (command === 'run' && flag === '--trials') {
       const n = Number(takeValue());
       if (!Number.isInteger(n) || n < 1) throw new Error('Invalid --trials value (expected positive integer)');
@@ -204,6 +217,7 @@ export function parseBenchArgs(argv = []) {
   if (betaExplicit && ablateExplicit) {
     throw new Error('Cannot combine --beta with --ablate; specify all arms in --ablate.');
   }
+  if (opts.suite === 'stress' && !betaExplicit && !ablateExplicit) opts.beta = null;
 
   if (command === 'score' && (!opts.control.length || !opts.treatment.length)) {
     throw new Error('score requires both --control <id/path,...> and --treatment <id/path,...>');
@@ -220,12 +234,14 @@ export function benchUsageText() {
     '',
     'Subcommands:',
     '  score   Compare existing transcripts/conversations (0% extra LLM quota)',
-    '  run     Run headless A/B scenarios via `agy -p` in isolated git worktrees (temp copies outside git)',
+    '  run     Run headless A/B scenarios via `agy -p` in disposable snapshots without Git history',
     '',
     'Run options (conservative defaults to protect quota):',
-    '  --suite smoke|full|stress  Scenario suite to run (default: smoke)',
+    '  --suite smoke|full|stress|projects  Scenario suite to run (default: smoke)',
     '  --tier A|B|C               Filter scenarios by tier',
     '  --trials <n>               Trials per scenario per arm (default: 1)',
+    '  --seed <integer>           Seed for scenario and arm order (default: 20261213)',
+    '  --margin <fraction>        Practical pass-rate loss threshold (default: 0.05)',
     '  --max-usd <amount>         Stop before starting new runs once USD reaches cap (default: 1.00)',
     '  --model <name>             Pin model for all runs',
     '  --effort <level>           Pin reasoning effort (low|medium|high|xhigh|max)',
@@ -234,10 +250,10 @@ export function benchUsageText() {
     '  --plugin-source <dir>      Plugin checkout the treatment arm runs (default: this repository)',
     '  --agy-bin <path>           Path to agy CLI or mock script (default: agy)',
     '  --app-data-dir <dir>       App data dir for resolving transcripts',
-    `  --beta <flags|all|none>    Beta flags on in the treatment arm (default: selfInspectionSkill; one of ${BETA_FLAGS.join(', ')})`,
+    `  --beta <flags|all|none>    Beta flags on in the treatment arm (default: scenario targets in stress, selfInspectionSkill otherwise; one of ${BETA_FLAGS.join(', ')})`,
     '  --ablate <preset|arms>     Run control + multiple treatment arms: core|flags|hooks or semicolon-separated specs',
     '  --dry-run                  Print planned runs without executing agy',
-    '  --fail-on-regression       Exit with code 2 when verdict is not parity/improved or budget stops early',
+    '  --fail-on-regression       Exit 2 on raw pass-rate loss, incomplete or unverified results, or budget stop',
     '  --allow-unsafe-host-verifier  Allow host Node --permission fallback when sandbox-exec/bwrap is unavailable',
     '  --allow-unsafe-shell-verifier Allow legacy verify.command to run in an unrestricted host shell',
     '  --out <file>               Write full JSON results to file',
@@ -260,7 +276,8 @@ export function inspectSkillUsage(steps = []) {
         }
       } else if (name === 'run_command') {
         const cmd = unquoteArg(args.CommandLine ?? args.commandLine ?? args.command ?? '');
-        if (/(?:^|[\s/\\"'`])inspect\.mjs\b/i.test(cmd)) {
+        // Count direct invocations, not source reads or mentions in shell arguments.
+        if (/(?:^|[;&|\n])\s*(?:[\w_]+=\S+\s+)*(?:["']?(?:[^\s"']*[/\\])?node(?:\.exe)?["']?\s+(?:--[\w=-]+\s+)*)?["']?(?:[^\s"']*[/\\])?inspect\.mjs["']?(?=\s|$|[;&|])/i.test(cmd)) {
           inspectCalls += 1;
         }
       }
@@ -1405,16 +1422,29 @@ export function evaluateVerify(verify, ctx = {}) {
     }
   }
 
-  if (Array.isArray(spec.responsePatterns)) {
-    for (const pat of spec.responsePatterns) {
+  if (Object.hasOwn(spec, 'answerJson')) {
+    let answer;
+    try {
+      answer = JSON.parse(finalResponse.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1'));
+    } catch { /* malformed or missing JSON fails the check */ }
+    const passed = isDeepStrictEqual(answer, spec.answerJson);
+    checks.push({ name: 'answerJson', passed, detail: passed ? 'matched expected JSON' : 'incorrect JSON answer' });
+  }
+
+  function checkPatterns(patterns, response, prefix) {
+    for (const pat of patterns) {
       const { re, label } = compilePatternSpec(pat, 'i');
-      const passed = re.test(finalResponse);
+      const passed = re.test(response);
       checks.push({
-        name: `responsePattern:${label}`,
+        name: `${prefix}:${label}`,
         passed,
         detail: passed ? `matched ${label}` : `missing pattern ${label}`,
       });
     }
+  }
+  checkPatterns(spec.responsePatterns || [], finalResponse, 'responsePattern');
+  for (const [turn, patterns] of Object.entries(spec.turnPatterns || {})) {
+    checkPatterns(patterns, ctx.turnResponses?.[Number(turn) - 1] || '', 'turn' + turn);
   }
 
   if (spec.responseCounts && typeof spec.responseCounts === 'object') {
@@ -1556,9 +1586,9 @@ function summarizeScenarioBreakdown(controlRuns = [], treatmentRuns = [], anyVer
   for (const r of controlRuns) {
     const entry = ensure(r);
     if (!entry || !isVerifiedAttempt(r, anyVerified)) continue;
+    if (r.error) { entry.failedChecks.add('control:error'); continue; }
     entry.controlVerified += 1;
     if (!r.error && r.passed) entry.controlPassed += 1;
-    else if (r.error) entry.failedChecks.add('control:error');
     else {
       for (const c of r.verifyChecks || []) {
         if (c && !c.passed) entry.failedChecks.add(`control:${c.name}`);
@@ -1568,9 +1598,9 @@ function summarizeScenarioBreakdown(controlRuns = [], treatmentRuns = [], anyVer
   for (const r of treatmentRuns) {
     const entry = ensure(r);
     if (!entry || !isVerifiedAttempt(r, anyVerified)) continue;
+    if (r.error) { entry.failedChecks.add('treatment:error'); continue; }
     entry.treatmentVerified += 1;
     if (!r.error && r.passed) entry.treatmentPassed += 1;
-    else if (r.error) entry.failedChecks.add('treatment:error');
     else {
       for (const c of r.verifyChecks || []) {
         if (c && !c.passed) entry.failedChecks.add(`treatment:${c.name}`);
@@ -1582,8 +1612,7 @@ function summarizeScenarioBreakdown(controlRuns = [], treatmentRuns = [], anyVer
       (s) =>
         s.controlVerified > 0 ||
         s.treatmentVerified > 0 ||
-        s.failedChecks.has('control:missing') ||
-        s.failedChecks.has('treatment:missing'),
+        s.failedChecks.size > 0,
     )
     .map((s) => ({
       ...s,
@@ -1591,7 +1620,7 @@ function summarizeScenarioBreakdown(controlRuns = [], treatmentRuns = [], anyVer
     }));
 }
 
-export function summarizeComparison(controlRuns = [], treatmentRuns = [], { expectedPairs = null } = {}) {
+export function summarizeComparison(controlRuns = [], treatmentRuns = [], { expectedPairs = null, margin, comparisons } = {}) {
   const okControl = controlRuns.filter((r) => !r.error);
   const okTreatment = treatmentRuns.filter((r) => !r.error);
 
@@ -1599,8 +1628,8 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = [], { expe
 
   const rate = (arr, fn) => (arr.length ? arr.filter(fn).length / arr.length : null);
   const anyVerified = [...controlRuns, ...treatmentRuns].some((r) => typeof r?.passed === 'boolean' || r?.hasVerify === true);
-  const cVerify = controlRuns.filter((r) => isVerifiedAttempt(r, anyVerified));
-  const tVerify = treatmentRuns.filter((r) => isVerifiedAttempt(r, anyVerified));
+  const cVerify = okControl.filter((r) => isVerifiedAttempt(r, anyVerified));
+  const tVerify = okTreatment.filter((r) => isVerifiedAttempt(r, anyVerified));
   const cPassed = cVerify.filter((r) => !r.error && r.passed === true);
   const tPassed = tVerify.filter((r) => !r.error && r.passed === true);
   const cPassRate = rate(cVerify, (r) => !r.error && r.passed === true);
@@ -1609,7 +1638,8 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = [], { expe
 
   const calcCostPerPass = (verified, passed) => {
     if (!verified.length || !passed.length) return null;
-    const total = verified.reduce((acc, r) => acc + (Number.isFinite(r.netCostUsd) ? r.netCostUsd : 0), 0);
+    if (verified.some((r) => !Number.isFinite(r.netCostUsd))) return null;
+    const total = verified.reduce((acc, r) => acc + r.netCostUsd, 0);
     return Number((total / passed.length).toFixed(4));
   };
   const cCostPerPass = calcCostPerPass(cVerify, cPassed);
@@ -1625,12 +1655,27 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = [], { expe
   const tKeys = new Set(treatmentRuns.map(pairKey));
   const missingControl = Array.isArray(expectedPairs) ? expectedPairs.filter((p) => !cKeys.has(pairKey(p))).length : 0;
   const missingTreatment = Array.isArray(expectedPairs) ? expectedPairs.filter((p) => !tKeys.has(pairKey(p))).length : 0;
-  const mismatchedCounts = cVerify.length !== tVerify.length || scenarios.some((s) => s.treatmentVerified !== s.controlVerified);
+  const pairs = [];
+  const treatments = new Map(tVerify.map((run) => [pairKey(run), run]));
+  const paired = { wins: 0, losses: 0, bothPassed: 0, bothFailed: 0 };
+  const seen = new Set();
+  for (const control of cVerify) {
+    const key = pairKey(control);
+    const treatment = treatments.get(key);
+    if (!treatment || seen.has(key)) continue;
+    seen.add(key);
+    pairs.push([control, treatment]);
+    const c = !control.error && control.passed === true;
+    const t = !treatment.error && treatment.passed === true;
+    if (c && t) paired.bothPassed++;
+    else if (c) paired.losses++;
+    else if (t) paired.wins++;
+    else paired.bothFailed++;
+  }
+  const mismatchedCounts = seen.size !== cVerify.length || seen.size !== tVerify.length;
 
   let verdict = { status: 'unverified', reason: 'No verified comparison pair' };
-  if (cVerify.length > 0 && tVerify.length > 0 && cPassRate != null && tPassRate != null && tPassRate < cPassRate) {
-    verdict = { status: 'regression', reason: 'Treatment task pass rate regressed below control' };
-  } else if (Array.isArray(expectedPairs) && (expectedPairs.length === 0 || missingControl > 0 || missingTreatment > 0)) {
+  if (Array.isArray(expectedPairs) && (expectedPairs.length === 0 || missingControl > 0 || missingTreatment > 0)) {
     verdict = {
       status: 'incomplete',
       reason: expectedPairs.length === 0 ? 'No scenarios planned for comparison' : 'Stopped before completing all planned scenario/trial pairs',
@@ -1645,16 +1690,34 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = [], { expe
             ? 'Control had errored runs'
             : 'Treatment had errored runs',
     };
+  } else if (mismatchedCounts) {
+    verdict = { status: 'incomplete', reason: 'Control and treatment have mismatched verified trials' };
+  } else if (pairs.some(([c, t]) => c.model && t.model && c.model !== t.model)) {
+    verdict = { status: 'incomplete', reason: 'Paired models differ' };
+  } else if (cPassRate != null && tPassRate != null && tPassRate < cPassRate) {
+    verdict = { status: 'regression', reason: 'Treatment task pass rate regressed below control' };
   } else if (cVerify.length === 0 && tVerify.length === 0) {
     verdict = { status: 'unverified', reason: 'No verified comparison pair' };
-  } else if (mismatchedCounts) {
-    verdict = { status: 'incomplete', reason: 'Control and treatment have mismatched verified trial counts' };
   } else if (cPassRate != null && tPassRate != null && tPassRate > cPassRate) {
     verdict = { status: 'improved', reason: 'Treatment task pass rate improved over control' };
   } else {
     verdict = { status: 'parity', reason: 'Treatment matched control task pass rate' };
   }
 
+  const delivery = {};
+  for (const run of okTreatment) {
+    for (const flag of run.targetFlags || []) {
+      const row = delivery[flag] ||= { enabled: 0, fired: 0, disabled: 0, unexpected: 0 };
+      const fired = run.hookNudges?.byFlag?.[flag] > 0;
+      if (run.flags.includes(flag)) {
+        row.enabled++;
+        if (fired) row.fired++;
+      } else {
+        row.disabled++;
+        if (fired) row.unexpected++;
+      }
+    }
+  }
   const sumNudges = (runs) => runs.reduce((acc, r) => acc + (r?.hookNudgeCount || 0), 0);
   const treatmentByFlag = {
     compactionNudge: 0,
@@ -1687,6 +1750,8 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = [], { expe
       treatmentPassed: tPassed.length,
       treatmentVerified: tVerify.length,
     },
+    paired,
+    evidence: verdict.status === 'incomplete' || !pairs.length ? null : taskEvidence(pairs, { margin, comparisons }),
     costPerPassUsd: {
       control: cCostPerPass,
       treatment: tCostPerPass,
@@ -1704,6 +1769,7 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = [], { expe
       controlTotal: sumNudges(okControl),
       treatmentTotal: sumNudges(okTreatment),
       treatmentByFlag,
+      delivery,
     },
     scenarios,
     controlRuns,
@@ -1711,11 +1777,11 @@ export function summarizeComparison(controlRuns = [], treatmentRuns = [], { expe
   };
 }
 
-export function summarizeAblations(controlRuns = [], ablationEntries = [], { expectedPairs = null } = {}) {
+export function summarizeAblations(controlRuns = [], ablationEntries = [], { expectedPairs = null, margin } = {}) {
   const ablations = ablationEntries.map((entry) => ({
     label: entry.label,
     flags: entry.flags,
-    ...summarizeComparison(controlRuns, entry.runs, { expectedPairs }),
+    ...summarizeComparison(controlRuns, entry.runs, { expectedPairs, margin, comparisons: ablationEntries.length }),
   }));
 
   let overallVerdict = { status: 'unverified', reason: 'No verified ablation arms' };
@@ -1725,13 +1791,12 @@ export function summarizeAblations(controlRuns = [], ablationEntries = [], { exp
   const hasMissing = ablations.some(
     (a) => (a.counts?.missingControl || 0) > 0 || (a.counts?.missingTreatment || 0) > 0,
   );
-  if (ablations.some((a) => a.verdict?.status === 'regression')) {
+  if (hasMissing || hasErrors || ablations.some((a) => a.verdict?.status === 'incomplete')) {
+    overallVerdict = { status: 'incomplete', reason: 'At least one ablation comparison is incomplete' };
+  } else if (ablations.some((a) => a.verdict?.status === 'regression')) {
     overallVerdict = { status: 'regression', reason: 'At least one ablation arm regressed below control' };
   } else if (
-    (Array.isArray(expectedPairs) && (expectedPairs.length === 0 || ablations.length === 0)) ||
-    ablations.some((a) => a.verdict?.status === 'incomplete') ||
-    hasErrors ||
-    hasMissing
+    Array.isArray(expectedPairs) && (expectedPairs.length === 0 || ablations.length === 0)
   ) {
     overallVerdict = { status: 'incomplete', reason: 'At least one ablation arm has missing or errored trials' };
   } else if (ablations.some((a) => a.verdict?.status === 'improved')) {
@@ -1747,19 +1812,42 @@ export function summarizeAblations(controlRuns = [], ablationEntries = [], { exp
   };
 }
 
+function pairLines(summary) {
+  const p = summary.paired;
+  if (!p || !(p.wins + p.losses + p.bothPassed + p.bothFailed)) return [];
+  const e = summary.evidence;
+  const lines = ['- ' + (summary.label || 'treatment') + ' vs control (matched trials) — ' +
+    p.wins + ' wins, ' + p.losses + ' losses, ' + p.bothPassed + ' both passed, ' + p.bothFailed + ' both failed'];
+  if (e) {
+    lines.push('  - Task evidence ' + e.status + ' (' + e.tasks + ' tasks, adjusted p=' + e.adjustedP.toPrecision(3) + ')');
+    for (const key of ['passRate', 'netCostUsd', 'peakContext']) {
+      const metric = e[key];
+      if (metric?.ci95) lines.push('  - ' + key + ' mean difference ' + metric.estimate.toPrecision(4) +
+        ' (95% bootstrap interval ' + metric.ci95.map((n) => n.toPrecision(4)).join(' to ') + ')');
+    }
+  }
+  return lines;
+}
+
+function deliveryLines(summary) {
+  return Object.entries(summary.nudges?.delivery || {}).map(([flag, d]) =>
+    '- ' + (summary.label || 'treatment') + ' / ' + flag + ' fired in ' + d.fired + '/' + d.enabled +
+    ' enabled runs and ' + d.unexpected + '/' + d.disabled + ' disabled runs');
+}
+
 export function formatAblationMarkdown(result) {
   const ablations = result.ablations || [];
   const first = ablations[0];
   const lines = [];
   if (result.overallVerdict && result.overallVerdict.status !== 'unverified') {
-    lines.push(`Overall verdict: ${result.overallVerdict.status.toUpperCase()} — ${result.overallVerdict.reason}`);
+    lines.push(`Overall observed verdict: ${result.overallVerdict.status.toUpperCase()} — ${result.overallVerdict.reason}`);
   }
   const cCount = first?.counts?.control ?? result.controlRuns?.filter((r) => !r.error).length ?? 0;
   const cErr = first?.counts?.controlErrors ?? result.controlRuns?.filter((r) => r.error).length ?? 0;
   lines.push(`Shared Control n=${cCount} (err=${cErr}) across ${ablations.length} ablation arm(s)`, '');
 
   lines.push(
-    '| Arm | Verdict | Pass rate | Cost/pass | Net cost | Peak ctx | Waste | Cache hit | Nudges / Skill |',
+    '| Arm | Observed | Pass rate | Cost/pass | Net cost | Peak ctx | Waste | Cache hit | Nudges / Skill |',
     '| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   );
 
@@ -1786,6 +1874,9 @@ export function formatAblationMarkdown(result) {
     );
   }
 
+  lines.push('', ...ablations.flatMap(pairLines));
+  const delivery = ablations.flatMap(deliveryLines);
+  if (delivery.length) lines.push('', 'Target hook delivery', ...delivery);
   const issueLines = [];
   for (const arm of ablations) {
     const fails = (arm.scenarios || []).flatMap((s) => s.failedChecks || []);
@@ -1845,7 +1936,7 @@ export function formatComparisonMarkdown(summary) {
 
   const lines = [];
   if (summary.verdict && summary.verdict.status !== 'unverified') {
-    lines.push(`Verdict: ${summary.verdict.status.toUpperCase()} — ${summary.verdict.reason}`);
+    lines.push(`Observed verdict: ${summary.verdict.status.toUpperCase()} — ${summary.verdict.reason}`);
   }
   lines.push(
     `Control n=${summary.counts.control} (err=${summary.counts.controlErrors}) vs Treatment n=${summary.counts.treatment} (err=${summary.counts.treatmentErrors})`,
@@ -1855,6 +1946,9 @@ export function formatComparisonMarkdown(summary) {
     ...rows.map(([name, c, t, d]) => `| ${name} | ${c} | ${t} | ${d} |`),
   );
 
+  if (hasVerify) lines.push('', ...pairLines(summary));
+  const delivery = deliveryLines(summary);
+  if (delivery.length) lines.push('', 'Target hook delivery', ...delivery);
   if (Array.isArray(summary.scenarios) && summary.scenarios.length) {
     lines.push(
       '',
@@ -1995,30 +2089,31 @@ function isGitWorkTree(dir) {
   return res.status === 0 && res.stdout.trim() === 'true';
 }
 
-/**
- * Runs `fn` in a throwaway copy of `baseDir`: a detached git worktree when it
- * is a repo, otherwise a plain copy. Every run starts from the same files, and
- * nothing staged or written by one arm reaches the next.
- */
-function withIsolatedWorkDir(baseDir, fn) {
+// Export the pinned tree without a .git link back to the source or grader.
+function withIsolatedWorkDir(opts, revision, scenario, fn) {
   const tempRoot = mkdtempSync(join(tmpdir(), 'agy-bench-'));
-  const useWorktree = isGitWorkTree(baseDir);
   const workDir = join(tempRoot, 'wt');
   try {
-    if (useWorktree) {
-      execFileSync('git', ['worktree', 'add', '--detach', workDir, 'HEAD'], { cwd: baseDir, stdio: 'pipe' });
-    } else {
-      cpSync(baseDir, workDir, { recursive: true });
-    }
-    return fn(workDir, { useWorktree });
-  } finally {
-    if (useWorktree) {
-      try {
-        execFileSync('git', ['worktree', 'remove', '--force', workDir], { cwd: baseDir, stdio: 'pipe' });
-      } catch {
-        // Ignore cleanup failure if worktree was never registered.
+    mkdirSync(workDir);
+    if (!scenario.standalone) {
+      if (revision) {
+        const archive = join(tempRoot, 'snapshot.tar');
+        execFileSync('git', ['archive', '--format=tar', '--output', archive, revision], { cwd: opts.worktreeBase });
+        execFileSync('tar', ['-xf', archive, '-C', workDir]);
+        rmSync(archive);
+      } else {
+        cpSync(opts.worktreeBase, workDir, {
+          recursive: true, filter: (path) => !relative(opts.worktreeBase, path).split(sep).includes('.git'),
+        });
+      }
+      rmSync(join(workDir, 'bench'), { recursive: true, force: true });
+      const spec = relative(opts.worktreeBase, opts.scenarios);
+      if (spec && !spec.startsWith('..') && !isAbsolute(spec) && existsSync(join(workDir, spec))) {
+        rmSync(safeFixtureDest(workDir, spec).dest);
       }
     }
+    return fn(workDir);
+  } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }
 }
@@ -2034,21 +2129,6 @@ function spentSoFar(conversationId, appDataDirs) {
   }
 }
 
-function detectGitModifiedFiles(workDir) {
-  const res = spawnSync('git', ['status', '--porcelain'], { cwd: workDir, encoding: 'utf8' });
-  if (res.status !== 0) return new Set();
-  const out = new Set();
-  for (const rawLine of String(res.stdout || '').split(/\r?\n/)) {
-    if (!rawLine || rawLine.length < 4) continue;
-    let filePart = rawLine.slice(3).trim();
-    const arrow = filePart.indexOf(' -> ');
-    if (arrow >= 0) filePart = filePart.slice(arrow + 4).trim();
-    if (filePart.startsWith('"') && filePart.endsWith('"')) filePart = filePart.slice(1, -1);
-    if (filePart) out.add(normalizeFilePath(filePart));
-  }
-  return out;
-}
-
 function snapshotWatchedFiles(workDir, verify) {
   if (!verify || typeof verify !== 'object') return null;
   const paths = [
@@ -2059,7 +2139,7 @@ function snapshotWatchedFiles(workDir, verify) {
   const map = new Map();
   for (const p of paths) {
     const norm = normalizeFilePath(p);
-    const full = join(workDir, norm);
+    const { dest: full } = safeFixtureDest(workDir, norm);
     map.set(norm, existsSync(full) && statSync(full).isFile() ? readFileSync(full) : null);
   }
   return map;
@@ -2069,7 +2149,7 @@ function diffWatchedFiles(workDir, baseline) {
   const out = new Set();
   if (!baseline) return out;
   for (const [norm, before] of baseline.entries()) {
-    const full = join(workDir, norm);
+    const { dest: full } = safeFixtureDest(workDir, norm);
     const after = existsSync(full) && statSync(full).isFile() ? readFileSync(full) : null;
     if (before === null && after !== null) out.add(norm);
     else if (before !== null && after === null) out.add(norm);
@@ -2175,6 +2255,7 @@ export function seedHookQuota(hookDir, seedQuota = {}, nowMs = Date.now()) {
 
 export function loadScenarios(scenariosPath = DEFAULT_SCENARIOS_PATH, { suite = 'smoke', tier = '' } = {}) {
   const all = JSON.parse(readFileSync(scenariosPath, 'utf8'));
+  if (resolve(scenariosPath) === DEFAULT_SCENARIOS_PATH) all.push(...projects);
   return all.filter((s) => {
     if (suite && Array.isArray(s.suites) && !s.suites.includes(suite)) return false;
     if (tier && String(s.tier || '').toUpperCase() !== tier) return false;
@@ -2190,6 +2271,11 @@ export function runBenchmark(opts) {
     throw new Error(`No scenarios matched suite="${opts.suite}"${opts.tier ? ` tier="${opts.tier}"` : ''}.`);
   }
 
+  for (const scenario of scenarios) {
+    for (const flag of scenario.targetFlags || []) {
+      if (!NUDGE_PATTERNS.some(([name]) => name === flag)) throw new Error('Unknown target hook ' + flag);
+    }
+  }
   const ablationMode = Array.isArray(opts.ablations) && opts.ablations.length > 0;
   const arms = ablationMode
     ? [
@@ -2198,13 +2284,19 @@ export function runBenchmark(opts) {
       ]
     : [
         { arm: 'control', label: 'control', enabled: false, flags: [] },
-        { arm: 'treatment', label: 'treatment', enabled: true, flags: opts.beta || [] },
+        { arm: 'treatment', label: 'treatment', enabled: true, flags: opts.beta ?? undefined },
       ];
 
+  if (new Set(scenarios.map((s) => s.id)).size !== scenarios.length) throw new Error('Duplicate scenario id');
+  const blocks = schedule(scenarios, arms, opts.trials, opts.seed);
+  const design = {
+    seed: opts.seed, margin: opts.margin, trials: opts.trials, model: opts.model, effort: opts.effort,
+    scenarioHash: createHash('sha256').update(JSON.stringify(scenarios)).digest('hex'),
+  };
   const plan = [];
-  for (const scenario of scenarios) {
+  for (const { scenario, orders } of blocks) {
     for (let trial = 1; trial <= opts.trials; trial++) {
-      for (const { arm, label, enabled, flags } of arms) {
+      for (const { arm, label, enabled, flags = scenario.targetFlags || [] } of orders[trial - 1]) {
         plan.push({
           scenarioId: scenario.id,
           tier: scenario.tier,
@@ -2212,6 +2304,7 @@ export function runBenchmark(opts) {
           arm,
           armLabel: label,
           enabled,
+          standalone: Boolean(scenario.standalone),
           stagedPlugin: enabled ? `.agents/plugins/${stageName}` : null,
           beta: betaConfigForArm(enabled, flags),
           turns: scenario.turns.length,
@@ -2225,6 +2318,7 @@ export function runBenchmark(opts) {
   if (opts.dryRun) {
     return {
       dryRun: true,
+      design,
       ablationMode,
       suite: opts.suite,
       maxUsd: opts.maxUsd,
@@ -2262,14 +2356,17 @@ export function runBenchmark(opts) {
   pluginStageDir(opts.worktreeBase, opts.pluginName);
   pluginStageDir(opts.worktreeBase, stageName);
 
+  const revision = isGitWorkTree(opts.worktreeBase)
+    ? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: opts.worktreeBase, encoding: 'utf8' }).trim()
+    : null;
   const controlRuns = [];
   const treatmentRunsByArm = new Map(arms.filter((a) => a.enabled).map((a) => [a.label, []]));
   let cumulativeUsd = 0;
   let stoppedByBudget = false;
 
-  outer: for (const scenario of scenarios) {
+  outer: for (const { scenario, orders } of blocks) {
     for (let trial = 1; trial <= opts.trials; trial++) {
-      for (const { arm, label, enabled, flags } of arms) {
+      for (const { arm, label, enabled, flags = scenario.targetFlags || [] } of orders[trial - 1]) {
         if (cumulativeUsd >= opts.maxUsd) {
           stoppedByBudget = true;
           break outer;
@@ -2295,7 +2392,12 @@ export function runBenchmark(opts) {
         };
         let runRecord;
         try {
-          runRecord = withIsolatedWorkDir(opts.worktreeBase, (workDir, { useWorktree }) => {
+          runRecord = withIsolatedWorkDir(opts, revision, scenario, (workDir) => {
+            // Avoid pointing the child back at the caller's checkout through shell or Git state.
+            for (const name of ['OLDPWD', 'INIT_CWD', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) {
+              delete armEnv[name];
+            }
+            armEnv.PWD = workDir;
             // A copy already in the workspace (committed, or left in a plain
             // folder) would load in the control arm too: start every arm clean.
             // rmSync removes a symlink itself rather than what it points to.
@@ -2307,10 +2409,11 @@ export function runBenchmark(opts) {
             if (Array.isArray(scenario.setupFixtures) && scenario.setupFixtures.length) {
               materializeSetupFixtures(workDir, scenario.setupFixtures);
             }
-            const watchedBaseline = useWorktree ? null : snapshotWatchedFiles(workDir, scenario.verify);
+            // Snapshot after setup so untracked fixture files do not count as model edits.
+            const watchedBaseline = snapshotWatchedFiles(workDir, scenario.verify);
             let conversationId = '';
             let agyError = '';
-            let lastStdout = '';
+            const turnResponses = [];
             for (let tIdx = 0; tIdx < scenario.turns.length; tIdx++) {
               const args = ['-p', scenario.turns[tIdx], '--output-format', 'json', '--sandbox'];
               if (scenario.allowEdits) args.push('--mode', 'accept-edits', '--dangerously-skip-permissions');
@@ -2318,7 +2421,7 @@ export function runBenchmark(opts) {
               if (opts.effort) args.push('--effort', opts.effort);
               if (tIdx > 0 && conversationId) args.push('--conversation', conversationId);
               const res = invokeAgy(opts.agyBin, args, workDir, armEnv);
-              if (res.stdout) lastStdout = res.stdout;
+              turnResponses.push(extractFinalResponse([], res.stdout));
               // Read the ID before the exit status: a turn that fails after the
               // model ran still spent quota, and --max-usd has to count it.
               const extracted = extractConversationId(res.stdout) || extractConversationId(res.stderr);
@@ -2327,6 +2430,7 @@ export function runBenchmark(opts) {
                 agyError = (res.stderr || res.stdout || `agy exited ${res.status}`).trim();
                 break;
               }
+              if (!conversationId) break;
             }
 
             const pluginLoaded = existsSync(probeFile);
@@ -2362,11 +2466,20 @@ export function runBenchmark(opts) {
               const { snapshot, report, steps } = loaded;
               let verification = null;
               if (scenario.verify) {
-                const modifiedFiles = useWorktree ? detectGitModifiedFiles(workDir) : diffWatchedFiles(workDir, watchedBaseline);
-                const finalResponse = extractFinalResponse(steps, lastStdout);
+                const modifiedFiles = diffWatchedFiles(workDir, watchedBaseline);
+                // Some CLI versions return only a conversation id. Fall back to the
+                // corresponding transcript segment, never another turn's answer.
+                const starts = steps.flatMap((step, i) => step.type === 'USER_INPUT' ? [i] : []);
+                if (starts.length === turnResponses.length) {
+                  for (const [i, start] of starts.entries()) {
+                    turnResponses[i] ||= extractFinalResponse(steps.slice(start, starts[i + 1]));
+                  }
+                }
+                const finalResponse = turnResponses.at(-1) || extractFinalResponse(steps);
                 verification = evaluateVerify(scenario.verify, {
                   workDir,
                   finalResponse,
+                  turnResponses,
                   snapshot,
                   report,
                   steps,
@@ -2408,6 +2521,9 @@ export function runBenchmark(opts) {
           rmSync(betaDir, { recursive: true, force: true });
         }
 
+        runRecord.position = orders[trial - 1].findIndex((a) => a.arm === arm) + 1;
+        runRecord.flags = flags;
+        runRecord.targetFlags = scenario.targetFlags || [];
         if (Number.isFinite(runRecord.netCostUsd)) {
           cumulativeUsd += runRecord.netCostUsd;
         }
@@ -2435,9 +2551,10 @@ export function runBenchmark(opts) {
       flags: a.flags,
       runs: treatmentRunsByArm.get(a.label) || [],
     }));
-    const ablated = summarizeAblations(controlRuns, ablationEntries, { expectedPairs });
+    const ablated = summarizeAblations(controlRuns, ablationEntries, { expectedPairs, margin: opts.margin });
     return {
       dryRun: false,
+      design: { ...design, revision },
       ablationMode: true,
       suite: opts.suite,
       maxUsd: opts.maxUsd,
@@ -2448,9 +2565,10 @@ export function runBenchmark(opts) {
   }
 
   const treatmentRuns = treatmentRunsByArm.get('treatment') || [];
-  const summary = summarizeComparison(controlRuns, treatmentRuns, { expectedPairs });
+  const summary = summarizeComparison(controlRuns, treatmentRuns, { expectedPairs, margin: opts.margin });
   return {
     dryRun: false,
+    design: { ...design, revision },
     ablationMode: false,
     suite: opts.suite,
     maxUsd: opts.maxUsd,
@@ -2496,7 +2614,7 @@ export function main(argv = process.argv.slice(2)) {
           `Dry run (suite=${result.suite}, maxUsd=$${result.maxUsd.toFixed(2)}, runs=${result.totalRuns}, turns=${result.totalTurns}):`,
           ...result.plan.map(
             (p) =>
-              `  - ${p.scenarioId} [tier ${p.tier}] trial=${p.trial} arm=${p.arm} (${p.turns}t) plugin=${p.stagedPlugin || 'none'}${p.hasVerify ? ' [verified]' : ''}${p.allowEdits ? ' [edits]' : ''}`,
+              `  - ${p.scenarioId} [tier ${p.tier}] trial=${p.trial} arm=${p.arm} (${p.turns}t) plugin=${p.stagedPlugin || 'none'} beta=${formatArmLabel(BETA_FLAGS.filter((f) => p.beta[f]))}${p.hasVerify ? ' [verified]' : ''}${p.allowEdits ? ' [edits]' : ''}`,
           ),
         ];
         process.stdout.write(`${lines.join('\n')}\n`);
