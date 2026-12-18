@@ -3,7 +3,7 @@
 
 /** @typedef {import('./types.mjs').CrossSessionScan} CrossSessionScan */
 
-export const PARSER_VERSION = 23;
+export const PARSER_VERSION = 24;
 
 export const snapshotCache = new Map();
 

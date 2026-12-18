@@ -95,8 +95,13 @@ test('parseAgyUsageOutput parses active and unstarted quota buckets', () => {
 
 test('quotaGroupForModel separates Gemini/Orchestrator from Claude and GPT models', () => {
   assert.equal(quotaGroupForModel('gemini-4-neon-high'), 'gemini');
+  assert.equal(quotaGroupForModel('gemini-4-carbon-high'), 'gemini');
+  assert.equal(quotaGroupForModel('gemini-4-helium-high'), 'gemini');
+  assert.equal(quotaGroupForModel('gemini-helium-high'), 'gemini');
   assert.equal(quotaGroupForModel('Orchestrator'), 'gemini');
   assert.equal(quotaGroupForModel('claude-opus-5-5'), '3p');
+  assert.equal(quotaGroupForModel('claude-sonnet-5-5-high'), '3p');
+  assert.equal(quotaGroupForModel('Orchestrator (Claude Opus 5.5)'), '3p');
   assert.equal(quotaGroupForModel('gpt-5-codex'), '3p');
 });
 
