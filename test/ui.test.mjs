@@ -3147,3 +3147,79 @@ test('when exporting, a canvas that cannot draw falls back to saving the SVG', a
   assert.equal(await app.hooks.exportCard('cache'), 'saved');
   assert.match(saved[0].filename, /^context-cache-survival-\d{8}-\d{4}\.svg$/);
 });
+
+test('under the Cache group, orchestrated models render as "{Model Name} (Orchestrator|Executor)"', async () => {
+  const prior = { ttlMs: 300_000, source: 'prior', regime: 'fixed', sampleCount: 0 };
+  const learned = (ms) => ({ ttlMs: ms, source: 'learned', regime: 'fixed', sampleCount: 9, longestWarmMs: ms, coldCount: 1, shortestColdMs: ms + 1 });
+  const entry = (name, ttl) => ({
+    modelName: name,
+    cachedPrefix: 10_000,
+    newInput: 1_000,
+    cacheRate: 0.9,
+    lastTurnMs: Date.now() - 1_000,
+    turnCount: 3,
+    ttl,
+  });
+
+  // Orchestrated session with a planner, executor, and a third non-role model.
+  const orchSnap = snap({
+    plannerModelName: 'Orchestrator (Gemini 4 Carbon)',
+    executorModelName: 'Gemini Helium',
+    models: [
+      entry('Orchestrator (Gemini 4 Carbon)', prior),
+      entry('Gemini Helium', learned(600_000)),
+      entry('Claude Opus 4.6', prior),
+    ],
+  });
+  const app = await bootApp({ snapshot: orchSnap, search: `?conversationId=${CONV}&tab=cache` });
+  const names = app.$('cache-models').querySelectorAll('.cache-model-name').map((el) => el.textContent);
+  assert.deepEqual(names, ['Gemini 4 Carbon (Orchestrator)', 'Gemini Helium (Executor)', 'Claude Opus 4.6']);
+
+  // Per-row TTL tooltips use the formatted labels.
+  const ttlTips = app.$('cache-models').querySelectorAll('.ttl-val').map((el) => el.title);
+  assert.match(ttlTips[0], /^Gemini 4 Carbon \(Orchestrator\): /);
+  assert.match(ttlTips[1], /^Gemini Helium \(Executor\): /);
+  assert.match(ttlTips[2], /^Claude Opus 4\.6: /);
+
+  // Multi-line Auto TTL button tooltips use the formatted labels.
+  const ttlLines = app.$('ttl-multi-btn').querySelectorAll('.ttl-line');
+  assert.match(ttlLines[0].title, /^Gemini 4 Carbon \(Orchestrator\): /);
+  assert.match(ttlLines[1].title, /^Gemini Helium \(Executor\): /);
+  assert.match(ttlLines[2].title, /^Claude Opus 4\.6: /);
+
+  // Cache tab model pills display the formatted labels and keep selection keyed on raw modelName.
+  const tabBtns = app.$('curve-model-tabs').querySelectorAll('button');
+  assert.deepEqual(tabBtns.map((b) => b.textContent), ['Gemini 4 Carbon (Orchestrator)', 'Gemini Helium (Executor)', 'Claude Opus 4.6']);
+  tabBtns[1].click();
+  assert.equal(app.hooks.state.curveModelName, 'Gemini Helium');
+  assert.match(app.hooks.buildCacheCardSvg(orchSnap), /Gemini Helium \(Executor\) · Cache survival/);
+  tabBtns[0].click();
+  assert.equal(app.hooks.state.curveModelName, 'Orchestrator (Gemini 4 Carbon)');
+  assert.match(app.hooks.buildCacheCardSvg(orchSnap), /Gemini 4 Carbon \(Orchestrator\) · Cache survival/);
+
+  // Legacy unnamed Orchestrator does not double-wrap as "Orchestrator (Orchestrator)".
+  const legacyApp = await bootApp({
+    snapshot: snap({
+      plannerModelName: 'Orchestrator',
+      executorModelName: 'Gemini 4 Hydrogen',
+      models: [entry('Orchestrator', prior), entry('Gemini 4 Hydrogen', prior)],
+    }),
+  });
+  assert.deepEqual(
+    legacyApp.$('cache-models').querySelectorAll('.cache-model-name').map((el) => el.textContent),
+    ['Orchestrator', 'Gemini 4 Hydrogen (Executor)'],
+  );
+
+  // Non-orchestrated multi-model session keeps plain model names.
+  const plainApp = await bootApp({
+    snapshot: snap({
+      plannerModelName: 'Gemini 4 Neon',
+      executorModelName: '',
+      models: [entry('Gemini 4 Neon', prior), entry('Claude Sonnet 4.5', prior)],
+    }),
+  });
+  assert.deepEqual(
+    plainApp.$('cache-models').querySelectorAll('.cache-model-name').map((el) => el.textContent),
+    ['Gemini 4 Neon', 'Claude Sonnet 4.5'],
+  );
+});

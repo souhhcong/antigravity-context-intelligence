@@ -55,8 +55,13 @@ function sumBreakdown(bd) {
 
 test('formatModelName formats common model identifiers cleanly', () => {
   assert.equal(formatModelName('gemini-4-neon-high'), 'Gemini 4 Neon');
+  assert.equal(formatModelName('gemini-4-carbon-high'), 'Gemini 4 Carbon');
+  assert.equal(formatModelName('gemini-4-helium-high'), 'Gemini 4 Helium');
+  assert.equal(formatModelName('gemini-helium-high'), 'Gemini Helium');
   assert.equal(formatModelName('gemini-4-hydrogen-high'), 'Gemini 4 Hydrogen');
   assert.equal(formatModelName('gemini-2.5-pro'), 'Gemini 2.5 Pro');
+  assert.equal(formatModelName('claude-opus-5-5-high'), 'Claude Opus 5.5');
+  assert.equal(formatModelName('claude-sonnet-5-5-high'), 'Claude Sonnet 5.5');
   assert.equal(formatModelName('claude-sonnet-4-5'), 'Claude Sonnet 4.5');
   assert.equal(formatModelName('gpt-4o'), 'GPT 4o');
   assert.equal(formatModelName(''), '');
@@ -68,8 +73,40 @@ test('formatHeaderModelName handles single-model and orchestrator pairs', () => 
     'Orchestrator (Gemini 4 Neon) · Gemini 4 Hydrogen',
   );
   assert.equal(
+    formatHeaderModelName('gemini-4-neon-high', 'gemini-helium-high'),
+    'Orchestrator (Gemini 4 Neon) · Gemini Helium',
+  );
+  assert.equal(
+    formatHeaderModelName('gemini-4-carbon-high', 'gemini-4-neon-high'),
+    'Orchestrator (Gemini 4 Carbon) · Gemini 4 Neon',
+  );
+  assert.equal(
+    formatHeaderModelName('gemini-4-carbon-high', 'gemini-4-helium-high'),
+    'Orchestrator (Gemini 4 Carbon) · Gemini 4 Helium',
+  );
+  assert.equal(
     formatHeaderModelName('gemini-4-carbon-high', 'gemini-4-hydrogen-high'),
     'Orchestrator (Gemini 4 Carbon) · Gemini 4 Hydrogen',
+  );
+  assert.equal(
+    formatHeaderModelName('gemini-4-carbon-high', 'claude-sonnet-5-5-high'),
+    'Orchestrator (Gemini 4 Carbon) · Claude Sonnet 5.5',
+  );
+  assert.equal(
+    formatHeaderModelName('claude-opus-5-5-high', 'gemini-4-neon-high'),
+    'Orchestrator (Claude Opus 5.5) · Gemini 4 Neon',
+  );
+  assert.equal(
+    formatHeaderModelName('claude-opus-5-5-high', 'gemini-helium-high'),
+    'Orchestrator (Claude Opus 5.5) · Gemini Helium',
+  );
+  assert.equal(
+    formatHeaderModelName('claude-opus-5-5-high', 'gemini-4-hydrogen-high'),
+    'Orchestrator (Claude Opus 5.5) · Gemini 4 Hydrogen',
+  );
+  assert.equal(
+    formatHeaderModelName('claude-opus-5-5-high', 'claude-sonnet-5-5-high'),
+    'Orchestrator (Claude Opus 5.5) · Claude Sonnet 5.5',
   );
   assert.equal(
     formatHeaderModelName('gemini-4-neon-high', 'claude-sonnet-4-5'),
@@ -258,8 +295,17 @@ test('parseTranscript does not flag minor cross-model drop as compaction', () =>
 
 test('inferModelContextLimit returns known model maximum windows', () => {
   assert.equal(inferModelContextLimit('gemini-4-neon-high'), 1_000_000);
+  assert.equal(inferModelContextLimit('gemini-4-carbon-high'), 1_000_000);
+  assert.equal(inferModelContextLimit('gemini-4-helium-high'), 1_000_000);
+  assert.equal(inferModelContextLimit('gemini-helium-high'), 1_000_000);
+  assert.equal(inferModelContextLimit('helium'), 1_000_000);
+  assert.equal(inferModelContextLimit('carbon'), 1_000_000);
   assert.equal(inferModelContextLimit('gemini-4-hydrogen-high'), 1_000_000);
   assert.equal(inferModelContextLimit('gemini-1.5-pro'), 2_000_000);
+  assert.equal(inferModelContextLimit('claude-opus-5-5'), 200_000);
+  assert.equal(inferModelContextLimit('claude-opus-5-5-1m'), 1_000_000);
+  assert.equal(inferModelContextLimit('claude-sonnet-5-5'), 200_000);
+  assert.equal(inferModelContextLimit('claude-sonnet-5-5-1m'), 1_000_000);
   assert.equal(inferModelContextLimit('claude-sonnet-4-5'), 200_000);
   assert.equal(inferModelContextLimit('claude-sonnet-4-5-1m'), 1_000_000);
   assert.equal(inferModelContextLimit('gpt-4o'), 128_000);
@@ -314,7 +360,14 @@ test('parseTranscript sets modelContextLimit for single and mixed orchestrator m
 
 test('auto-compact threshold: Gemini 4 defaults to 512K, AGY_CLI_AUTO_COMPACT_OVERRIDE wins', () => {
   assert.deepEqual(inferAutoCompactLimit('gemini-4-neon-high', { env: {} }), { tokens: 512_000, source: 'default' });
+  assert.deepEqual(inferAutoCompactLimit('gemini-4-carbon-high', { env: {} }), { tokens: 512_000, source: 'default' });
+  assert.deepEqual(inferAutoCompactLimit('gemini-4-helium-high', { env: {} }), { tokens: 512_000, source: 'default' });
+  assert.deepEqual(inferAutoCompactLimit('gemini-helium-high', { env: {} }), { tokens: 512_000, source: 'default' });
+  assert.deepEqual(inferAutoCompactLimit('helium', { env: {} }), { tokens: 512_000, source: 'default' });
+  assert.deepEqual(inferAutoCompactLimit('carbon', { env: {} }), { tokens: 512_000, source: 'default' });
   assert.deepEqual(inferAutoCompactLimit('gemini-4-hydrogen-high', { env: {} }), { tokens: 512_000, source: 'default' });
+  assert.equal(inferAutoCompactLimit('claude-opus-5-5', { env: {} }), null);
+  assert.equal(inferAutoCompactLimit('claude-sonnet-5-5', { env: {} }), null);
   assert.equal(inferAutoCompactLimit('claude-sonnet-4-5', { env: {} }), null);
   assert.equal(inferAutoCompactLimit('', { env: {} }), null);
   const env = (v) => ({ env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: v } });
@@ -1597,6 +1650,71 @@ test('delegation names one planner and one executor per model id across case and
   close(d.saved, 0.176);
   close(d.orchestratorCost, 0.12);
   close(res.cost.total, d.orchestratorCost + d.executorCost);
+});
+
+test('parseTranscript supports all orchestrator (neon, carbon, opus) and executor (neon, helium, hydrogen, sonnet) pairs', () => {
+  const user = (i) => JSON.stringify({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'go' });
+  const turn = (i, model, input, extra = {}) =>
+    JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', model, input_tokens: input, cache_read_tokens: 0, output_tokens: 0, ...extra });
+  const delegate = { tool_calls: [{ name: 'exit_plan_mode' }] };
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
+
+  const orchestrators = [
+    { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon', limit: 1_000_000, autoCompact: 512_000 },
+    { id: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon', limit: 1_000_000, autoCompact: 512_000 },
+    { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5', limit: 200_000, autoCompact: null },
+  ];
+  const executors = [
+    { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon', limit: 1_000_000, autoCompact: 512_000 },
+    { id: 'gemini-helium-high', name: 'Gemini Helium', limit: 1_000_000, autoCompact: 512_000 },
+    { id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen', limit: 1_000_000, autoCompact: 512_000 },
+    { id: 'claude-sonnet-5-5-high', name: 'Claude Sonnet 5.5', limit: 200_000, autoCompact: null },
+  ];
+
+  for (const orch of orchestrators) {
+    for (const exec of executors) {
+      if (orch.id === exec.id) continue;
+      const res = parseTranscript(
+        [
+          user(0),
+          turn(1, orch.id, 100_000, delegate),
+          turn(2, exec.id, 100_000),
+        ].join('\n'),
+      );
+      assert.equal(res.plannerModelName, `Orchestrator (${orch.name})`);
+      assert.equal(res.executorModelName, exec.name);
+      assert.equal(res.modelName, `Orchestrator (${orch.name}) · ${exec.name}`);
+      const expectedLimit = Math.min(orch.limit, exec.limit);
+      assert.equal(res.modelContextLimit, expectedLimit);
+      const expectedAutoCompact =
+        orch.autoCompact != null && exec.autoCompact != null
+          ? Math.min(orch.autoCompact, exec.autoCompact, expectedLimit)
+          : orch.autoCompact ?? exec.autoCompact;
+      assert.equal(
+        res.autoCompactLimit,
+        expectedAutoCompact != null ? Math.min(expectedAutoCompact, expectedLimit) : null,
+      );
+      assert.equal(res.cost.delegation?.executorTurns, 1);
+      assert.deepEqual(res.cost.delegation?.executors, [exec.name]);
+    }
+  }
+
+  // Helium has identical pricing to Hydrogen, and Carbon -> Neon yields positive delegation savings.
+  const carbonHelium = parseTranscript(
+    [user(0), turn(1, 'gemini-4-carbon-high', 1_000_000, delegate), turn(2, 'gemini-helium-high', 1_000_000)].join('\n'),
+  );
+  const carbonHydrogen = parseTranscript(
+    [user(0), turn(1, 'gemini-4-carbon-high', 1_000_000, delegate), turn(2, 'gemini-4-hydrogen-high', 1_000_000)].join('\n'),
+  );
+  close(carbonHelium.cost.total, carbonHydrogen.cost.total);
+  close(carbonHelium.cost.delegation.executorCost, carbonHydrogen.cost.delegation.executorCost);
+  close(carbonHelium.cost.delegation.saved, carbonHydrogen.cost.delegation.saved);
+
+  const carbonNeon = parseTranscript(
+    [user(0), turn(1, 'gemini-4-carbon-high', 1_000_000, delegate), turn(2, 'gemini-4-neon-high', 1_000_000)].join('\n'),
+  );
+  assert.ok(carbonNeon.cost.delegation.saved > 0, 'Carbon delegating to Neon saves money');
+  close(carbonNeon.cost.delegation.saved, 1);
 });
 
 test('delegation survives a compaction between exit_plan_mode and the executor turns', () => {

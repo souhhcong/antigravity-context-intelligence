@@ -273,6 +273,7 @@ function quotaGroupForTag(raw) {
   if (!tag) return '';
   if (/claude|anthropic|opus|sonnet|haiku/.test(tag)) return '3p';
   if (/gemini|google/.test(tag)) return 'gemini';
+  if (/(?:^|[^a-z0-9])(?:neon|carbon|helium|hydrogen|argon)(?:[^a-z0-9]|$)/.test(tag)) return 'gemini';
   if (/openai|gpt|codex|(?:^|[^a-z0-9])(?:3p|o[134])(?:[^a-z0-9]|$)/.test(tag)) return '3p';
   // quotaGroupForModel puts every non-third-party model, including a plain
   // 'Orchestrator', in Gemini's group. Third-party names are checked first, so

@@ -316,16 +316,48 @@ test('resolveModelPricing: list prices for Claude, estimates for internal models
   assert.equal(resolveModelPricing('claude-fable-5-2').input, 8);
   assert.equal(resolveModelPricing('gemini-4-neon-high').estimated, true);
   assert.equal(resolveModelPricing('gemini-4-hydrogen-high').input, 1.25);
+  for (const id of ['gemini-4-helium-high', 'gemini-helium-high', 'gemini-helium', 'helium']) {
+    assert.deepEqual(
+      resolveModelPricing(id),
+      resolveModelPricing('gemini-4-hydrogen-high'),
+      `${id} has the same pricing as hydrogen`,
+    );
+  }
+  for (const id of ['gemini-4-carbon-high', 'gemini-carbon-high', 'carbon']) {
+    assert.deepEqual(
+      resolveModelPricing(id),
+      { input: 5, cachedInput: 0.5, output: 25, source: 'default', estimated: true },
+      `${id} resolves to Carbon pricing`,
+    );
+  }
+  assert.deepEqual(resolveModelPricing('opus-high'), { input: 5, cachedInput: 0.5, output: 25, source: 'default', estimated: true });
+  assert.deepEqual(resolveModelPricing('sonnet-high'), { input: 3, cachedInput: 0.3, output: 15, source: 'default', estimated: true });
   assert.equal(resolveModelPricing('mystery-model').estimated, true);
 
   const overrides = normalizePricingOverrides({
     hydrogen: { input: 1, output: 4 },
+    helium: { input: 1, output: 4 },
+    carbon: { input: 8, output: 40 },
     'gemini-4-hydrogen': { input: 0.5, cachedInput: 0.05, output: 2 },
     bad: { input: 'x', output: 1 },
     neg: { input: -1, output: 1 },
   });
-  assert.deepEqual(Object.keys(overrides).sort(), ['gemini-4-hydrogen', 'hydrogen']);
+  assert.deepEqual(Object.keys(overrides).sort(), ['carbon', 'gemini-4-hydrogen', 'helium', 'hydrogen']);
   assert.equal(overrides.hydrogen.cachedInput, 0.1, 'cached defaults to 10% of input');
+  assert.deepEqual(resolveModelPricing('gemini-helium-high', overrides), {
+    input: 1,
+    cachedInput: 0.1,
+    output: 4,
+    source: 'override',
+    estimated: false,
+  });
+  assert.deepEqual(resolveModelPricing('gemini-4-carbon-high', overrides), {
+    input: 8,
+    cachedInput: 0.8,
+    output: 40,
+    source: 'override',
+    estimated: false,
+  });
   // The longest matching key wins.
   assert.deepEqual(resolveModelPricing('gemini-4-hydrogen-high', overrides), {
     input: 0.5,

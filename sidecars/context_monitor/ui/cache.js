@@ -270,6 +270,27 @@ function autoTtlEstimateText(ttl) {
   return `Cache usually lasts ${est} after a turn. Reply within that to reuse it; ${after}${varies} Learned from ${pauses}.`;
 }
 
+/** Display label for a model under the Cache group: "{Model Name} (Orchestrator|Executor)" in orchestrated sessions. */
+function cacheModelLabel(m, snap) {
+  const rawName = String(m?.modelName || '').trim();
+  if (!rawName) return 'Model';
+  const orchMatch = /^Orchestrator \((.+)\)$/.exec(rawName);
+  const baseName = orchMatch ? orchMatch[1].trim() : rawName;
+  const planner = snap?.plannerModelName || '';
+  const executor = snap?.executorModelName || '';
+  const orchestrated = Boolean(planner && executor && planner !== executor);
+  if (orchestrated) {
+    if (rawName === planner) {
+      return baseName && baseName !== 'Orchestrator' ? `${baseName} (Orchestrator)` : rawName;
+    }
+    if (rawName === executor) {
+      return `${baseName} (Executor)`;
+    }
+  }
+  if (orchMatch && baseName) return `${baseName} (Orchestrator)`;
+  return rawName;
+}
+
 /**
  * The multi-model `TTL window` button on Auto: one label when the models'
  * estimates agree, otherwise one line per model, marked with its color.
@@ -289,7 +310,7 @@ function renderAutoTtlMulti(btn, snap) {
   models.forEach((m, i) => {
     const line = document.createElement('span');
     line.className = 'ttl-line';
-    line.title = `${m.modelName || 'Model'}: ${autoTtlEstimateText(m.ttl)}`;
+    line.title = `${cacheModelLabel(m, snap)}: ${autoTtlEstimateText(m.ttl)}`;
     const dot = document.createElement('span');
     dot.className = 'cache-model-dot';
     dot.style.background = colorMap.get(m.modelName) || fallback;
@@ -410,7 +431,7 @@ function renderCacheTTL(snap = state.snapshot) {
       textEl.textContent = text;
       const ttlWrap = textEl.parentElement;
       if (ttlWrap) {
-        ttlWrap.title = formatTtlTooltip(m.ttl, manualMs, m.modelName);
+        ttlWrap.title = formatTtlTooltip(m.ttl, manualMs, cacheModelLabel(m, snap));
       }
     }
     return;
@@ -474,7 +495,7 @@ function renderCacheSection(snap) {
       modelDot.style.background = colorMap.get(m.modelName) || fallbackColor;
 
       const nameText = document.createElement('span');
-      nameText.textContent = m.modelName || 'Model';
+      nameText.textContent = cacheModelLabel(m, snap);
       nameWrap.append(modelDot, nameText);
 
       const ttlVal = document.createElement('span');

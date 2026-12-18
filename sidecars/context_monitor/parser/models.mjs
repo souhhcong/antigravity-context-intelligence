@@ -65,6 +65,8 @@ export function formatHeaderModelName(plannerModel, executorModel, fallbackModel
   return formatModelName(fallbackModel || plannerModel || executorModel);
 }
 
+const GEMINI_ELEMENT_RE = /(?:^|[-_])(?:neon|carbon|helium|hydrogen|argon)(?:[-_]|$)/;
+
 /**
  * Infer a model's maximum context window size (in tokens) from its identifier.
  * @param {unknown} rawModel
@@ -73,8 +75,8 @@ export function inferModelContextLimit(rawModel) {
   const m = String(rawModel || '').toLowerCase().trim();
   if (!m) return 200_000;
   if (/gemini-1\.5-pro/.test(m)) return 2_000_000;
-  if (/gemini-(?:1\.5|2|2\.5|3|4)/.test(m)) return 1_000_000;
-  if (/claude/.test(m)) return /-1m\b/.test(m) ? 1_000_000 : 200_000;
+  if (/gemini-(?:1\.5|2|2\.5|3|4)/.test(m) || GEMINI_ELEMENT_RE.test(m)) return 1_000_000;
+  if (/claude|(?:^|[-_])(?:opus|sonnet|haiku)(?:[-_]|$)/.test(m)) return /-1m\b/.test(m) ? 1_000_000 : 200_000;
   if (/gpt-4\.1/.test(m)) return 1_000_000;
   if (/gpt-5/.test(m)) return 400_000;
   if (/\bo[134](?:-|$)/.test(m)) return 200_000;
@@ -84,12 +86,12 @@ export function inferModelContextLimit(rawModel) {
 
 /**
  * Antigravity compacts a conversation on its own once context passes a
- * per-model threshold, well before some models' full window: Gemini 4 models
- * have a 1M window but compact at 512K. First match wins; models not listed
- * compact only near their window.
+ * per-model threshold, well before some models' full window: Gemini 4 and
+ * element-named Gemini models have a 1M window but compact at 512K. First
+ * match wins; models not listed compact only near their window.
  */
 /** @type {Array<[RegExp, number]>} */
-const AUTO_COMPACT_DEFAULTS = [[/gemini-4/, 512_000]];
+const AUTO_COMPACT_DEFAULTS = [[/gemini-4|(?:^|[-_])(?:neon|carbon|helium|hydrogen|argon)(?:[-_]|$)/, 512_000]];
 
 /**
  * `AGY_CLI_AUTO_COMPACT_OVERRIDE` as Antigravity reads it: a token count

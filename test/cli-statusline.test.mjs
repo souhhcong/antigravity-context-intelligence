@@ -835,6 +835,27 @@ test('normalizeIncomingQuota maps every Claude and GPT bucket tag to the shared 
   );
   assert.equal(gemini?.fiveHour?.remainingFraction, 0.8);
 
+  for (const tag of ['carbon-5h', 'helium-5h', 'neon-5h', 'hydrogen-5h']) {
+    const q = normalizeIncomingQuota(
+      [
+        { id: tag, remaining_fraction: 0.7 },
+        { id: '3p-5h', remaining_fraction: 0.1 },
+      ],
+      'gemini-helium-high',
+      now,
+    );
+    assert.equal(q?.fiveHour?.remainingFraction, 0.7, tag);
+  }
+  const orchOpus = normalizeIncomingQuota(
+    [
+      { id: 'gemini-5h', remaining_fraction: 0.9 },
+      { id: '3p-5h', remaining_fraction: 0.2 },
+    ],
+    'Orchestrator (Claude Opus 5.5)',
+    now,
+  );
+  assert.equal(orchOpus?.fiveHour?.remainingFraction, 0.2);
+
   // A recognizably tagged Gemini bucket next to an opaque-id third-party bucket
   // with a recognizable name/label: Claude and GPT must still find their 10%.
   for (const thirdParty of [

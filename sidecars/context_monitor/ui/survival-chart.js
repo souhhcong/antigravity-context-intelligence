@@ -21,7 +21,7 @@ function renderCurveModelTabs(snap, ctx) {
     dot.className = 'legend-dot';
     dot.style.background = colorMap.get(m.modelName) || fallbackColor;
     const text = document.createElement('span');
-    text.textContent = m.modelName || 'Model';
+    text.textContent = cacheModelLabel(m, snap);
     btn.append(dot, text);
     btn.addEventListener('click', () => {
       state.curveModelName = m.modelName;

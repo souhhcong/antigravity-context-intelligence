@@ -421,7 +421,7 @@ function buildCacheCardSvg(snap, { theme = currentTheme() } = {}) {
   return cardFrame({
     height,
     pal,
-    title: `${ctx.modelName || 'Model'} · Cache survival`,
+    title: `${cacheModelLabel({ modelName: ctx.modelName }, snap)} · Cache survival`,
     subtitle,
     footer: observed.length ? `Observed ${observed.join(' · ')}` : 'Minutes idle since previous call',
     defs,
