@@ -2,6 +2,7 @@
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": [
     "cli/*.mjs!",
+    "site/page.js!",
     "sidecars/context_monitor/ui/*.js!",
     "hooks/*.mjs!",
     "skills/*/scripts/*.mjs!",
