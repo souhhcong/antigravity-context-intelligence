@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>
+      Antigravity Context Intelligence | Token, quota and cost monitor
+    </title>
+    <meta
+      name="description"
+      content="See what fills your Google Antigravity context window, investigate prompt cache misses and track quota and estimated costs. Free, open source plugin and CLI."
+    />
+    <link
+      rel="canonical"
+      href="https://souhhcong.github.io/antigravity-context-intelligence/"
+    />
+    <link
+      rel="alternate"
+      type="text/plain"
+      href="llms.txt"
+      title="Agent guide"
+    />
+    <link rel="icon" href="assets/logo.svg" />
+    <link rel="stylesheet" href="style.css" />
+    <meta property="og:title" content="Antigravity Context Intelligence" />
+    <meta
+      property="og:description"
+      content="See where your tokens go in Google Antigravity."
+    />
+    <meta
+      property="og:image"
+      content="https://souhhcong.github.io/antigravity-context-intelligence/assets/preview.png"
+    />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Antigravity Context Intelligence",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Cross-platform",
+        "url": "https://souhhcong.github.io/antigravity-context-intelligence/",
+        "license": "https://github.com/souhhcong/antigravity-context-intelligence/blob/main/LICENSE",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+      }
+    </script>
+    <script defer src="page.js"></script>
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="./"
+        ><img width="40" height="40" src="assets/logo.svg" alt="" />Context
+        Intelligence</a
+      >
+      <nav>
+        <a href="#install">Install</a
+        ><a
+          href="https://github.com/souhhcong/antigravity-context-intelligence/blob/main/docs/MANUAL.md"
+          >Docs</a
+        ><a href="llms.txt">For agents</a
+        ><a
+          class="repo"
+          href="https://github.com/souhhcong/antigravity-context-intelligence"
+          >GitHub
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M5 15 15 5M5 5h10v10" /></svg
+        ></a>
+      </nav>
+    </header>
+    <main>
+      <section class="hero">
+        <div class="intro">
+          <h1>See where your<br /><span>tokens go.</span></h1>
+          <p>
+            Track context usage, spot prompt cache misses and monitor estimated
+            costs in Google Antigravity.
+          </p>
+          <a class="primary" href="#install"
+            ><svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M10 2v10m-4-4 4 4 4-4M3 13v4h14v-4" /></svg
+            >Install for Antigravity</a
+          >
+          <small>Free and open source · Zero extra LLM tokens by default</small>
+        </div>
+        <figure>
+          <svg class="orbit" viewBox="-500 -400 1000 800" aria-hidden="true">
+            <g transform="rotate(-31)" fill="none" stroke="#629cff">
+              <ellipse rx="465" ry="132" opacity=".32" />
+              <ellipse rx="420" ry="109" opacity=".68" />
+              <ellipse rx="385" ry="91" opacity=".4" />
+              <ellipse rx="356" ry="76" opacity=".25" />
+              <circle cx="-420" r="6" fill="#72aaff" />
+              <circle cx="420" r="5" fill="#98c6ff" />
+              <circle cx="305" cy="100" r="4" fill="#72aaff" />
+              <circle cx="-340" cy="-90" r="3" fill="white" />
+            </g>
+          </svg>
+          <a id="shot" href="assets/preview.png"
+            ><img
+              src="assets/preview.png"
+              alt="Context overview showing 35% used and a breakdown by token category"
+          /></a>
+          <figcaption aria-label="Monitor screenshots">
+            <a href="assets/preview.png" aria-current="true">Overview</a>
+            <a
+              href="assets/preview-history.png"
+              data-alt="Turn history and context growth"
+              >History</a
+            >
+            <a
+              href="assets/preview-cache.png"
+              data-alt="Prompt cache hit rate and survival chart"
+              >Cache</a
+            >
+          </figcaption>
+        </figure>
+      </section>
+      <section id="install">
+        <h2>Install Context Intelligence</h2>
+        <div class="row">
+          <h3>Antigravity plugin</h3>
+          <div>
+            <p>
+              Run this in your terminal, then open
+              <strong>Plugins → Context</strong> in Antigravity.
+            </p>
+            <div class="command">
+              <!-- prettier-ignore -->
+              <code>agy plugin install https://github.com/souhhcong/antigravity-context-intelligence</code>
+              <button hidden>Copy</button>
+            </div>
+            <p>
+              Prefer the terminal? After installation, run
+              <code>/context-intelligence:tui</code> inside <code>agy</code>.
+              <a
+                href="https://github.com/souhhcong/antigravity-context-intelligence/blob/main/docs/MANUAL.md#cli-statusline--tui"
+                >CLI guide</a
+              >
+            </p>
+          </div>
+        </div>
+        <div class="row">
+          <h3>Antigravity IDE or VS Code</h3>
+          <p>
+            Get the extension from
+            <a
+              href="https://open-vsx.org/extension/souhhcong/antigravity-context-monitor"
+              >Open VSX</a
+            >
+            or the
+            <a
+              href="https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor"
+              >VS Code Marketplace</a
+            >.
+          </p>
+        </div>
+      </section>
+      <section>
+        <h2>Inside the monitor</h2>
+        <div class="row">
+          <h3>What fills my context window?</h3>
+          <p>
+            Overview breaks down tokens by source. Compare files, assistant
+            replies and tool output, then check History to find the turn that
+            caused a jump.
+          </p>
+        </div>
+        <div class="row">
+          <h3>Why did my cache miss?</h3>
+          <p>
+            Check the cache hit rate and estimated lifetime for each model. A
+            model switch or a long pause can explain why a prompt needed fresh
+            processing.
+          </p>
+        </div>
+        <div class="row">
+          <h3>When should I compact?</h3>
+          <p>
+            Use the suggested threshold or set your own alert. After compaction,
+            check how much context you recovered and track session costs and
+            quota usage.
+          </p>
+        </div>
+        <div class="row">
+          <h3>Where does my data go?</h3>
+          <p>
+            The plugin reads session transcripts locally. Monitoring makes no
+            LLM calls. Automatic release checks contact GitHub and can be
+            disabled in Settings. Agent guardrails are opt-in.
+          </p>
+        </div>
+      </section>
+    </main>
+    <footer>
+      Antigravity Context Intelligence · MIT <a href="llms.txt">Agent guide</a
+      ><a
+        href="https://github.com/souhhcong/antigravity-context-intelligence/issues"
+        >Report an issue</a
+      >
+    </footer>
+  </body>
+</html>

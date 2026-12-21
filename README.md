@@ -4,6 +4,8 @@
 
 # Antigravity Context Intelligence
 
+[Website](https://souhhcong.github.io/antigravity-context-intelligence/) · [Agent guide](https://souhhcong.github.io/antigravity-context-intelligence/llms.txt)
+
 **See what fills your Google Antigravity context window, why your prompt cache missed, when to compact, and what each session costs. 0 extra LLM tokens by default.**
 
 [![Tests](https://github.com/souhhcong/antigravity-context-intelligence/actions/workflows/test.yml/badge.svg)](https://github.com/souhhcong/antigravity-context-intelligence/actions/workflows/test.yml)
