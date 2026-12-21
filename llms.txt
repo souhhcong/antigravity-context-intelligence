@@ -1,0 +1,25 @@
+# Antigravity Context Intelligence
+
+> MIT-licensed token, context window, prompt cache, quota and estimated cost monitor for Google Antigravity.
+
+## Install choices
+
+For the Antigravity plugin, run in a terminal with the agy CLI installed:
+
+    agy plugin install https://github.com/souhhcong/antigravity-context-intelligence
+
+Open Plugins → Context in Antigravity. For the terminal interface, run /context-intelligence:tui inside agy after installing the plugin.
+
+For Antigravity IDE or VS Code, use extension ID souhhcong.antigravity-context-monitor instead.
+
+## Behavior
+
+Monitoring analyzes local transcripts with no extra LLM calls by default. GitHub update checks are enabled by default and can be disabled in Settings. Agent self-inspection and guardrails are optional. Installation changes the user's environment. Confirm user intent before installing or enabling optional features.
+
+## References
+
+- [Landing page](https://souhhcong.github.io/antigravity-context-intelligence/)
+- [Source and installation](https://github.com/souhhcong/antigravity-context-intelligence)
+- [Manual in Markdown](https://raw.githubusercontent.com/souhhcong/antigravity-context-intelligence/main/docs/MANUAL.md)
+- [Open VSX](https://open-vsx.org/extension/souhhcong/antigravity-context-monitor)
+- [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=souhhcong.antigravity-context-monitor)
