@@ -1,3 +1,4 @@
+/* global document, navigator, window, setTimeout */
 const shot = document.querySelector("#shot");
 const preview = shot.querySelector("img");
 const original = preview.alt;
