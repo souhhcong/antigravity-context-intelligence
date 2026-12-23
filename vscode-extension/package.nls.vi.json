@@ -1,0 +1,13 @@
+{
+  "view.container": "Context Intelligence",
+  "view.name": "Context",
+  "command.open": "Antigravity Context Intelligence: Mở",
+  "command.selectSession": "Chọn phiên Antigravity",
+  "command.refresh": "Làm mới Context Intelligence",
+  "config.showStatusBar": "Hiện % sử dụng context Antigravity trên thanh trạng thái VS Code.",
+  "config.pollIntervalMs": "Chu kỳ đọc transcript Antigravity trên máy, tính bằng mili giây.",
+  "config.showCacheIndicator": "Hiện thời gian còn lại của prompt cache hoặc khả năng cache còn hiệu lực bên cạnh mức sử dụng context.",
+  "config.statusBarWarnings": "Làm nổi bật thanh trạng thái khi context đạt ngưỡng cảnh báo hoặc dự kiến đầy sau khoảng ba lượt.",
+  "config.warnAtPercent": "Ngưỡng % sử dụng context để làm nổi bật thanh trạng thái khi bật cảnh báo.",
+  "config.modelPricing": "Ghi đè giá theo mô hình (USD/triệu token) để ước tính chi phí. Khóa khớp toàn bộ hoặc một phần ID mô hình, ví dụ: `{ \"hydrogen\": { \"input\": 1.25, \"cachedInput\": 0.125, \"output\": 10 } }`. Mặc định, `cachedInput` bằng 10% của `input`. Giá này được ưu tiên hơn cấu hình trong `~/.gemini/context-monitor-pricing.json`."
+}

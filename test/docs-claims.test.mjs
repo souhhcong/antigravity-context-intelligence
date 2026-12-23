@@ -91,7 +91,10 @@ test('settings and commands named in the extension README are contributed by pac
   for (const key of mentioned) assert.ok(props.includes(key), `README mentions unknown setting ${key}`);
 
   const select = extPkg.contributes.commands.find((c) => c.command === 'antigravityContextMonitor.selectSession');
-  assert.ok(extReadme.includes(`**${select.title}** (\`${select.icon}\`)`), 'session switcher title/icon drifted');
+  const titleKey = /^%(.+)%$/.exec(select.title)?.[1];
+  const title = titleKey ? json('vscode-extension/package.nls.json')[titleKey] : select.title;
+  assert.ok(title, `missing English label for ${select.title}`);
+  assert.ok(extReadme.includes(`**${title}** (\`${select.icon}\`)`), 'session switcher title/icon drifted');
   assert.ok(readme.includes(`**${extPkg.displayName}**`), 'root README search name != extension displayName');
   assert.ok(extReadme.includes(`# ${extPkg.displayName}`));
   const id = `${extPkg.publisher}.${extPkg.name}`;
