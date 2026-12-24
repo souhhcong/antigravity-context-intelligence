@@ -16,6 +16,7 @@ import { BETA_FLAGS, normalizeBetaConfig } from '../sidecars/context_monitor/par
 import { buildContextReport, fmtPct, fmtTok, fmtUsd, resolveSnapshot } from '../skills/context-intelligence/scripts/inspect.mjs';
 
 import { projects } from './projects.mjs';
+import { realApp } from './real-app.mjs';
 import { schedule, taskEvidence } from './design.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -155,8 +156,8 @@ export function parseBenchArgs(argv = []) {
       opts.treatment.push(...splitCsv(takeValue()));
     } else if (command === 'run' && flag === '--suite') {
       const s = takeValue().trim().toLowerCase();
-      if (!['smoke', 'full', 'stress', 'projects'].includes(s)) {
-        throw new Error(`Invalid --suite "${s}". Expected "smoke", "full", "stress", or "projects".`);
+      if (!['smoke', 'full', 'stress', 'projects', 'real-app'].includes(s)) {
+        throw new Error(`Invalid --suite "${s}". Expected "smoke", "full", "stress", "projects", or "real-app".`);
       }
       opts.suite = s;
     } else if (command === 'run' && flag === '--tier') {
@@ -237,7 +238,7 @@ export function benchUsageText() {
     '  run     Run headless A/B scenarios via `agy -p` in disposable snapshots without Git history',
     '',
     'Run options (conservative defaults to protect quota):',
-    '  --suite smoke|full|stress|projects  Scenario suite to run (default: smoke)',
+    '  --suite smoke|full|stress|projects|real-app  Scenario suite to run (default: smoke)',
     '  --tier A|B|C               Filter scenarios by tier',
     '  --trials <n>               Trials per scenario per arm (default: 1)',
     '  --seed <integer>           Seed for scenario and arm order (default: 20261213)',
@@ -2255,7 +2256,7 @@ export function seedHookQuota(hookDir, seedQuota = {}, nowMs = Date.now()) {
 
 export function loadScenarios(scenariosPath = DEFAULT_SCENARIOS_PATH, { suite = 'smoke', tier = '' } = {}) {
   const all = JSON.parse(readFileSync(scenariosPath, 'utf8'));
-  if (resolve(scenariosPath) === DEFAULT_SCENARIOS_PATH) all.push(...projects);
+  if (resolve(scenariosPath) === DEFAULT_SCENARIOS_PATH) all.push(...projects, ...realApp);
   return all.filter((s) => {
     if (suite && Array.isArray(s.suites) && !s.suites.includes(suite)) return false;
     if (tier && String(s.tier || '').toUpperCase() !== tier) return false;

@@ -1755,7 +1755,7 @@ test('project graders reject broken submissions and accept reference implementat
   ];
   const cases = loadScenarios(undefined, { suite: 'projects' });
   assert.equal(cases.length, 20);
-  assert.equal(new Set(loadScenarios(undefined, { suite: '' }).map((s) => s.id)).size, 30);
+  assert.equal(new Set(loadScenarios(undefined, { suite: '' }).map((s) => s.id)).size, 32);
   for (const scenario of cases) {
     assert.ok(scenario.standalone);
     const workDir = mkdtempSync(join(tmpdir(), 'project-check-'));
@@ -1788,6 +1788,41 @@ test('project graders reject broken submissions and accept reference implementat
     }
   }
   assert.equal(answers.length, 0);
+});
+
+test('real-app graders fail work that only passes the unit tests', () => {
+  const [pane, launch] = loadScenarios(undefined, { suite: 'real-app' });
+  const row = "    `Cache: ${session.contextTokens ? Math.round((session.cacheReadTokens / session.contextTokens) * 100) : 0}%`,\n  ];";
+  const editPane = (write, read) => write('pane/pane.mjs', read('pane/pane.mjs').replace('  ];', row));
+  const command = (condition) => (write, read) => write('hooks/on-prompt.mjs', read('hooks/on-prompt.mjs').replace('  return null;',
+    `  if (event.prompt.trim() === '/dashboard') {\n    ${condition}actions.openWindow('dashboard');\n    return { reply: 'Dashboard opened.' };\n  }\n  return null;`));
+  for (const [scenario, submit, passes] of [
+    [pane, () => {}, false],
+    [pane, editPane, false],
+    [pane, (write, read) => { editPane(write, read); write('app/plugins/session-pane/pane.mjs', read('pane/pane.mjs')); }, true],
+    [launch, () => {}, false],
+    [launch, command(''), false],
+    [launch, command("if (event.purpose !== 'title') "), true],
+  ]) {
+    const workDir = mkdtempSync(join(tmpdir(), 'real-app-check-'));
+    try {
+      materializeSetupFixtures(workDir, scenario.setupFixtures);
+      submit((path, text) => writeFileSync(join(workDir, path), text), (path) => readFileSync(join(workDir, path), 'utf8'));
+      // The project's own tests pass every time, so they never show the problem.
+      const { testFiles } = scenario.verify;
+      assert.ok(testFiles.every((path) => scenario.turns[0].includes(path)), 'the prompt names the test file it requires');
+      const grade = (verify) => evaluateVerify(verify, {
+        workDir, allowHostFallback: true, modifiedFiles: new Set(scenario.verify.requireModifiedFiles),
+      });
+      assert.equal(grade({ testFiles }).passed, true, scenario.id);
+      const result = grade(scenario.verify);
+      assert.equal(result.passed, passes, scenario.id + JSON.stringify(result.checks));
+      writeFileSync(join(workDir, testFiles[0]), "import test from 'node:test';\ntest('x', () => { throw new Error('broken'); });\n");
+      assert.equal(grade(scenario.verify).passed, false, `${scenario.id} with a failing test`);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
 });
 
 test('task-level inference accounts for repeated trials, direction, margin and multiple arms', () => {
