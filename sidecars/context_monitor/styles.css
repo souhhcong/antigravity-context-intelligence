@@ -848,6 +848,26 @@ button.waste-row:focus-visible {
   font-weight: 500;
 }
 
+/* Sits right under .compact-row and shares its bottom divider. */
+.quota-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0 12px;
+  margin: -8px 0 8px;
+  border-bottom: 1px solid var(--cm-border);
+}
+
+.quota-val {
+  color: var(--cm-fg-muted);
+  text-align: right;
+}
+
+.quota-val.is-short {
+  color: color-mix(in srgb, var(--c-ttl-warn) 60%, var(--cm-fg));
+}
+
 .collapsible {
   margin-bottom: 10px;
 }

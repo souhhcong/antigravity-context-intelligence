@@ -379,8 +379,7 @@ function formatTTLState({ compacted, turnCount, cachedPrefix, lastTurnMs, allowW
     if (elapsedMs < 60_000) {
       return { dotClass: 'ttl-dot cold', text: 'Likely cold' };
     }
-    const agoMin = Math.max(1, Math.floor(elapsedMs / 60_000));
-    return { dotClass: 'ttl-dot cold', text: `Cold · ${agoMin}m ago` };
+    return { dotClass: 'ttl-dot cold', text: `Cold · ${fmtAgo(ts)}` };
   }
 
   const ttlMs = manualMs || ttlProfile?.ttlMs || DEFAULT_TTL_MS;
@@ -404,8 +403,7 @@ function formatTTLState({ compacted, turnCount, cachedPrefix, lastTurnMs, allowW
       text,
     };
   }
-  const agoMin = Math.max(1, Math.floor(elapsedMs / 60_000));
-  return { dotClass: 'ttl-dot cold', text: `Cold · ${agoMin}m ago` };
+  return { dotClass: 'ttl-dot cold', text: `Cold · ${fmtAgo(ts)}` };
 }
 
 function renderCacheTTL(snap = state.snapshot) {

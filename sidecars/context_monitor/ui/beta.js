@@ -11,6 +11,7 @@ setInterval(() => {
   if (!document.hidden && state.snapshot?.hasData) {
     renderCacheTTL(state.snapshot);
     refreshCompactStatus();
+    renderQuotaRow(state.snapshot);
     if (state.tab === 'cache') {
       renderCurveNowMarker(state.snapshot);
       if (state.curveHoverBinIdx == null && !state.curveHoverDot) {
@@ -24,6 +25,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     renderCacheTTL(state.snapshot);
     refreshCompactStatus();
+    renderQuotaRow(state.snapshot);
     if (state.tab === 'cache' && state.snapshot?.hasData) {
       renderCurveNowMarker(state.snapshot);
     }
