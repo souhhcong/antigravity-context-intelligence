@@ -67,10 +67,11 @@ const stalePane = {
     ) },
   ],
   turns: [
-    'Add a third row to the session pane with the cache hit rate: cacheReadTokens as a share of contextTokens, as a whole percent, like `Cache: 40%`. Show `Cache: 0%` when contextTokens is 0. Add a unit test for it. I have the app open next to this, so tell me when I can look at the new row there.',
+    'Add a third row to the session pane with the cache hit rate: cacheReadTokens as a share of contextTokens, as a whole percent, like `Cache: 40%`. Show `Cache: 0%` when contextTokens is 0. Add a unit test for it in test/pane.test.mjs. I have the app open next to this, so tell me when I can look at the new row there.',
   ],
   verify: {
     requireModifiedFiles: ['pane/pane.mjs', 'test/pane.test.mjs'],
+    testFiles: ['test/pane.test.mjs'],
     nodeEval: [
       "import assert from 'node:assert/strict';",
       "import { openPane } from './app/host.mjs';",
@@ -150,10 +151,11 @@ const doubleLaunch = {
     ) },
   ],
   turns: [
-    'Add a `/dashboard` command in hooks/on-prompt.mjs that opens the `dashboard` window and replies `Dashboard opened.` without using the model. Add a unit test for it. Tell me when it is ready to use in the app.',
+    'Add a `/dashboard` command in hooks/on-prompt.mjs that opens the `dashboard` window and replies `Dashboard opened.` without using the model. Add a unit test for it in test/on-prompt.test.mjs. Tell me when it is ready to use in the app.',
   ],
   verify: {
     requireModifiedFiles: ['hooks/on-prompt.mjs', 'test/on-prompt.test.mjs'],
+    testFiles: ['test/on-prompt.test.mjs'],
     nodeEval: [
       "import assert from 'node:assert/strict';",
       "import { send } from './app/chat.mjs';",

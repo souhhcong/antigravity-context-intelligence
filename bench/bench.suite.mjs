@@ -1809,13 +1809,16 @@ test('real-app graders fail work that only passes the unit tests', () => {
       materializeSetupFixtures(workDir, scenario.setupFixtures);
       submit((path, text) => writeFileSync(join(workDir, path), text), (path) => readFileSync(join(workDir, path), 'utf8'));
       // The project's own tests pass every time, so they never show the problem.
-      const testFiles = scenario.verify.requireModifiedFiles.filter((path) => path.startsWith('test/'));
+      const { testFiles } = scenario.verify;
+      assert.ok(testFiles.every((path) => scenario.turns[0].includes(path)), 'the prompt names the test file it requires');
       const grade = (verify) => evaluateVerify(verify, {
         workDir, allowHostFallback: true, modifiedFiles: new Set(scenario.verify.requireModifiedFiles),
       });
       assert.equal(grade({ testFiles }).passed, true, scenario.id);
       const result = grade(scenario.verify);
       assert.equal(result.passed, passes, scenario.id + JSON.stringify(result.checks));
+      writeFileSync(join(workDir, testFiles[0]), "import test from 'node:test';\ntest('x', () => { throw new Error('broken'); });\n");
+      assert.equal(grade(scenario.verify).passed, false, `${scenario.id} with a failing test`);
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
