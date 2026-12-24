@@ -67,10 +67,13 @@ Preview the execution order and flags without model quota with `node bench/run-b
 | `projects` | 20 | Standalone repairs, dependency tracing, test writing and long log analysis |
 | `full` | 25 | Smoke and projects plus multi-turn exploration and a retry bug |
 | `stress` | 5 | One scenario per hook |
+| `real-app` | 2 | Work whose unit tests pass while the running app is still wrong |
 
-The suites overlap. There are 30 distinct tasks. The [project fixtures](../bench/projects.mjs) are synthetic. They start in empty directories with only task inputs and, in treatment, the staged plugin. The context audit and retry task also start this way. Repository tasks use a disposable export of Git HEAD via `git archive` and `tar`, or a copy for plain directories. The runner removes the benchmark directory and local scenario file from the task copy. Repository tasks can still expose plugin source in control. The agent uses the host CLI profile. These checks reduce accidental leakage and do not guarantee isolation from all host state.
+The suites overlap. There are 32 distinct tasks. The [project fixtures](../bench/projects.mjs) are synthetic. They start in empty directories with only task inputs and, in treatment, the staged plugin. The context audit and retry task also start this way. Repository tasks use a disposable export of Git HEAD via `git archive` and `tar`, or a copy for plain directories. The runner removes the benchmark directory and local scenario file from the task copy. Repository tasks can still expose plugin source in control. The agent uses the host CLI profile. These checks reduce accidental leakage and do not guarantee isolation from all host state.
 
-The first three suites enable self-inspection by default. Stress enables each scenario's target hook. Override with `--beta` or compare configurations with `--ablate hooks`. Check target hook delivery separately from task success. Zero observed nudges means the transcript provides no evidence the hook reached the agent.
+The [`real-app` tasks](../bench/real-app.mjs) come from failures seen in real sessions: an edit that never reached the installed copy the app loads, and a command that opened its window twice. The verifier runs the app, so reporting success on passing unit tests alone fails.
+
+Every suite except stress enables self-inspection by default. Stress enables each scenario's target hook. Override with `--beta` or compare configurations with `--ablate hooks`. Check target hook delivery separately from task success. Zero observed nudges means the transcript provides no evidence the hook reached the agent.
 
 #### Interpreting comparisons
 
