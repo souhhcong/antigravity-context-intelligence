@@ -1404,13 +1404,13 @@ test('Cache drops opens a list of the costliest drops, each leading to its turn 
   const cell = (r, cls) => r.querySelector(`.${cls}`).textContent;
   const rows = list.querySelectorAll('.waste-row');
   assert.deepEqual(
-    rows.map((r) => [cell(r, 'waste-name'), cell(r, 'waste-tag'), cell(r, 'waste-tok'), cell(r, 'waste-where')]),
+    rows.map((r) => [cell(r, 'waste-name'), cell(r, 'waste-tag'), cell(r, 'waste-tok')]),
     [
-      ['Skill loaded: deploy/SKILL.md', 'T6', '50.0K', 'after 3s idle · Gemini 4 Hydrogen'],
-      ['TTL expired', 'T4', '30.0K', 'after 25m idle · Gemini 4 Hydrogen'],
+      ['Skill loaded: deploy/SKILL.md', 'T6', '50.0K'],
+      ['TTL expired', 'T4', '30.0K'],
     ],
   );
-  assert.match(rows[1].title, /^TTL expired \(25m ≥ learned TTL ~5m\) · Show T4 in History$/);
+  assert.match(rows[1].title, /^TTL expired \(25m ≥ learned TTL ~5m\) · Gemini 4 Hydrogen · Show T4 in History$/);
 
   // Orchestrator is isolated by default; T4 is an executor turn, so the filter is lifted.
   rows[1].click();

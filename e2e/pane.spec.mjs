@@ -259,7 +259,7 @@ test('Cache drops lists each drop, and picking one opens its turn in History', a
   const drops = page.locator('#drops-list button');
   await expect(drops).toHaveCount(1);
   await expect(drops.first()).toContainText('TTL expired');
-  await expect(drops.first()).toContainText('after 25m idle');
+  await expect(drops.first()).toHaveAttribute('title', /^TTL expired \(25m.*Show T5 in History$/);
   const overflow = await horizontalOverflow(page);
   expect(overflow.offenders).toEqual([]);
 

@@ -162,7 +162,8 @@ function renderDropsList(snap) {
     row.className = 'waste-row';
     row.dataset.turn = String(t.turn);
     const mutated = t.cacheEvent === 'prefix_mutated';
-    row.title = `${(mutated ? cacheBreakTitle(t.cacheBreak) : cacheDropTag(t)) || DROP_NAMES[t.cacheEvent]} · Show T${t.turn} in History`;
+    const cause = (mutated ? cacheBreakTitle(t.cacheBreak) : cacheDropTag(t)) || DROP_NAMES[t.cacheEvent];
+    row.title = [cause, manyModels ? t.modelName : '', `Show T${t.turn} in History`].filter(Boolean).join(' · ');
 
     const dot = document.createElement('span');
     dot.className = 'waste-dot';
@@ -181,13 +182,6 @@ function renderDropsList(snap) {
     tok.textContent = t.missedCacheTokens > 0 ? fmtTok(t.missedCacheTokens) : '—';
 
     row.append(dot, name, tag, tok);
-    const where = [t.gapMs != null ? `after ${fmtDurationShort(t.gapMs)} idle` : '', manyModels ? t.modelName : ''].filter(Boolean);
-    if (where.length) {
-      const whereEl = document.createElement('span');
-      whereEl.className = 'waste-where num';
-      whereEl.textContent = where.join(' · ');
-      row.append(whereEl);
-    }
     row.addEventListener('click', () => jumpToTurn(t.turn));
     listEl.appendChild(row);
   }
