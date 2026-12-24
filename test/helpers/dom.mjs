@@ -72,7 +72,7 @@ export class Element {
     this.childNodes = [];
     this.parentNode = null;
     this.listeners = new Map();
-    this.style = {};
+    this.style = { setProperty(name, value) { this[name] = value; } };
     this.classList = new ClassList(this);
     this.clientWidth = 0;
     this.clientHeight = 0;

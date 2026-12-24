@@ -3245,7 +3245,11 @@ test('under the Cache group, orchestrated models render as "{Model Name} (Orches
   assert.deepEqual(tabBtns.map((b) => b.textContent), ['Gemini 4 Carbon (Orchestrator)', 'Gemini Helium (Executor)', 'Claude Opus 4.6']);
   tabBtns[1].click();
   assert.equal(app.hooks.state.curveModelName, 'Gemini Helium');
+  const curveColor = () => app.$('sec-survival-body').style['--c-curve'];
+  assert.equal(curveColor(), app.$('curve-model-tabs').querySelectorAll('.legend-dot')[1].style.background);
   assert.match(app.hooks.buildCacheCardSvg(orchSnap), /Gemini Helium \(Executor\) · Cache survival/);
+  const { models } = app.hooks.CARD_PALETTES.dark;
+  assert.ok(app.hooks.buildCacheCardSvg(orchSnap, { theme: 'dark' }).includes(models[1]), 'the second model keeps its colour');
   tabBtns[0].click();
   assert.equal(app.hooks.state.curveModelName, 'Orchestrator (Gemini 4 Carbon)');
   assert.match(app.hooks.buildCacheCardSvg(orchSnap), /Gemini 4 Carbon \(Orchestrator\) · Cache survival/);

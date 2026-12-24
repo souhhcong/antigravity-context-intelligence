@@ -1440,16 +1440,16 @@ button.waste-row:focus-visible {
 }
 
 .curve-bin-active {
-  fill: color-mix(in srgb, var(--c-files) 9%, transparent);
+  fill: color-mix(in srgb, var(--c-curve, var(--c-files)) 9%, transparent);
 }
 
 .curve-grad-top {
-  stop-color: var(--c-files);
+  stop-color: var(--c-curve, var(--c-files));
   stop-opacity: 0.22;
 }
 
 .curve-grad-bottom {
-  stop-color: var(--c-files);
+  stop-color: var(--c-curve, var(--c-files));
   stop-opacity: 0.02;
 }
 
@@ -1459,7 +1459,7 @@ button.waste-row:focus-visible {
 
 .curve-line {
   fill: none;
-  stroke: var(--c-files);
+  stroke: var(--c-curve, var(--c-files));
   stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -1512,7 +1512,7 @@ button.waste-row:focus-visible {
 }
 
 .curve-obs-warm {
-  fill: var(--c-files);
+  fill: var(--c-curve, var(--c-files));
 }
 
 .curve-obs-cold {
