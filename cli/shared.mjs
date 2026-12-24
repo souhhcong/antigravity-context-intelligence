@@ -345,6 +345,7 @@ export function fmtDuration(ms) {
   const remSec = sec % 60;
   if (mins < 60) return remSec > 0 ? `${mins}m${String(remSec).padStart(2, '0')}s` : `${mins}m`;
   const hrs = Math.floor(mins / 60);
+  if (hrs >= 24) return hrs % 24 > 0 ? `${Math.floor(hrs / 24)}d${hrs % 24}h` : `${hrs / 24}d`;
   const remMin = mins % 60;
   return remMin > 0 ? `${hrs}h${remMin}m` : `${hrs}h`;
 }
