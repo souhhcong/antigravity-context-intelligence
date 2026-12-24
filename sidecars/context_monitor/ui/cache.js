@@ -429,7 +429,7 @@ function renderCacheTTL(snap = state.snapshot) {
       textEl.textContent = text;
       const ttlWrap = textEl.parentElement;
       if (ttlWrap) {
-        ttlWrap.title = formatTtlTooltip(m.ttl, manualMs, cacheModelLabel(m, snap));
+        ttlWrap.title = m.compacted ? 'Cache reset after compact' : formatTtlTooltip(m.ttl, manualMs, cacheModelLabel(m, snap));
       }
     }
     return;
@@ -512,10 +512,8 @@ function renderCacheSection(snap) {
       head.append(nameWrap, ttlVal);
 
       block.append(head);
-      if (m.compacted) {
-        // The row already reads "Reset".
-        block.title = 'Cache reset after compact';
-      } else {
+      // A compacted model's row already reads "Reset".
+      if (!m.compacted) {
         const sub = document.createElement('div');
         sub.className = 'cache-model-sub';
         sub.textContent = `${fmtTok(m.cachedPrefix)} cached (${Math.round((m.cacheRate || 0) * 100)}%) · ${fmtTok(m.newInput)} new`;

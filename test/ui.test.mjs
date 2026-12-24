@@ -2967,7 +2967,8 @@ test('a model reset by compaction says so in the per-model cache rows', async ()
   const app = await bootApp({ snapshot: { ...orchestratorSnap(), cache: { ...orchestratorSnap().cache, models } } });
   const [reset, warm] = app.$('cache-models').querySelectorAll('.cache-model');
   assert.match(reset.textContent, /Reset$/);
-  assert.equal(reset.title, 'Cache reset after compact');
+  assert.equal(reset.querySelector('.ttl-val').title, 'Cache reset after compact');
+  assert.equal(reset.querySelector('.cache-model-sub'), null);
   assert.match(warm.querySelector('.cache-model-sub').textContent, /^30\.0K cached/);
 });
 
