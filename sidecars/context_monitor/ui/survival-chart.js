@@ -71,7 +71,7 @@ function renderCurveDetailBox(snap) {
         .filter(Boolean)
         .join(' · ');
     } else {
-      dotEl.style.background = d.warm ? 'var(--c-files)' : 'var(--c-ttl-bust)';
+      dotEl.style.background = d.warm ? 'var(--c-curve, var(--c-files))' : 'var(--c-ttl-bust)';
       titleEl.textContent = `${d.warm ? 'Cache hit' : 'Cache miss'} · ${fmtDurationShort(d.gapMs)}`;
       const retPct = Math.min(100, Math.max(0, Math.round((d.retention || 0) * 100)));
       subEl.textContent = `${retPct}% prefix retained${d.runMs ? ` · prev ran ${fmtDurationShort(d.runMs)}` : ''}`;
@@ -147,6 +147,8 @@ function renderSurvivalChart(snap) {
   if (!svg) return;
   const ctx = resolveCurveContext(snap);
   const { survival, ttlProfile, manualMs } = ctx;
+  // The curve and its detail dot take the selected model's legend colour.
+  $('sec-survival-body')?.style.setProperty('--c-curve', buildModelColorMap(snap).get(ctx.modelName) || 'var(--c-files)');
 
   const callsEl = $('curve-stat-calls');
   if (callsEl) {
@@ -336,7 +338,7 @@ function renderSurvivalChart(snap) {
         y1: padTop - 4,
         x2: xL.toFixed(1),
         y2: padTop + 3,
-        stroke: 'var(--c-files)',
+        stroke: 'var(--c-curve, var(--c-files))',
         'stroke-width': '1.25',
       }),
     );
