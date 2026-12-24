@@ -250,7 +250,7 @@ test('hovering a breakdown row highlights its slice of the usage bar, and leavin
   expect(await opacity('system')).toBe('1');
 });
 
-test('Cache drops lists each drop, and picking one opens its turn in History', async ({ page }) => {
+test('Cache drops lists each drop, and picking one opens its turn in History', async ({ page, sidecar }) => {
   await openSession(page, SESSIONS.multiModel);
   const row = page.locator('#kv-drops-row');
   await expect(row).toHaveAttribute('aria-expanded', 'false');
@@ -264,6 +264,14 @@ test('Cache drops lists each drop, and picking one opens its turn in History', a
   expect(overflow.offenders).toEqual([]);
   // WCAG 2.2 minimum target size; the axe run never opens this list.
   expect((await drops.first().boundingBox())?.height).toBeGreaterThanOrEqual(24);
+
+  // A new turn rebuilds the list; the row in use keeps keyboard focus.
+  await drops.first().focus();
+  const title = page.locator('#output-meta');
+  const before = await title.textContent();
+  appendSteps(sidecar.appData, SESSIONS.multiModel, [planner(6, Date.now(), 43_000, { model: 'claude-sonnet-4-5', cached: 40_000 })]);
+  await expect(title).not.toHaveText(before ?? '', { timeout: 15_000 });
+  await expect(drops.first()).toBeFocused();
 
   await drops.first().click();
   await expect(page.locator('#tab-history')).toBeVisible();

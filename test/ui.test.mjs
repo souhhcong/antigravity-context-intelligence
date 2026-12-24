@@ -1290,6 +1290,34 @@ test('a reclaimable file row opens History at the turn that read it', async () =
   assert.equal(app.$('turn-detail-title').textContent, 'Turn 4 · Gemini 4 Hydrogen');
 });
 
+test('a focused list row keeps keyboard focus when new data rebuilds the list', async () => {
+  const s = snap({ deadWeight: wasteItems() });
+  const app = await bootApp({ snapshot: s });
+  const hint = app.$('waste-hint');
+  hint.click();
+  app.$('waste-list').querySelectorAll('.waste-row')[1].focus();
+
+  // The row moves up the list: focus follows the file, not the position.
+  const next = wasteItems();
+  next.topItems.shift();
+  app.setSnapshot(snap({ deadWeight: next }));
+  await app.pollNow();
+  assert.equal(app.doc.activeElement, app.$('waste-list').querySelectorAll('.waste-row')[0]);
+  assert.match(app.doc.activeElement.textContent, /^parser\.mjs/);
+
+  // The row is gone: focus goes to the button that opens the list.
+  next.topItems.shift();
+  app.setSnapshot(snap({ deadWeight: { ...next } }));
+  await app.pollNow();
+  assert.equal(app.doc.activeElement, hint);
+
+  // Focus elsewhere is left alone.
+  app.$('tabbtn-overview').focus();
+  app.setSnapshot(snap({ deadWeight: wasteItems() }));
+  await app.pollNow();
+  assert.equal(app.doc.activeElement, app.$('tabbtn-overview'));
+});
+
 test('the reclaimable list hides with its hint', async () => {
   const app = await bootApp({ snapshot: snap({ deadWeight: wasteItems() }) });
   app.$('waste-hint').click();

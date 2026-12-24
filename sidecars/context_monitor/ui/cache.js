@@ -79,6 +79,20 @@ function wasteWhereText(item) {
   return `${read} · ${verb} ${when}`;
 }
 
+/**
+ * Call before rebuilding a list: the returned function gives keyboard focus
+ * back to the rebuilt row with the same `data-key`, or to `toggle` if that
+ * row is gone. It does nothing unless a row had focus.
+ */
+function keepRowFocus(listEl, toggle) {
+  const key = listEl.contains(document.activeElement) ? document.activeElement.dataset.key : undefined;
+  return () => {
+    if (key === undefined) return;
+    const row = [...listEl.querySelectorAll('.waste-row')].find((r) => r.type === 'button' && r.dataset.key === key);
+    (row || toggle).focus({ preventScroll: true });
+  };
+}
+
 function renderWasteHint(snap) {
   const el = $('waste-hint');
   const listEl = $('waste-list');
@@ -89,6 +103,7 @@ function renderWasteHint(snap) {
   el.classList.toggle('hidden', !hint);
   const open = Boolean(hint && state.wasteOpen);
   el.setAttribute('aria-expanded', String(open));
+  const restoreFocus = keepRowFocus(listEl, el);
   listEl.innerHTML = '';
   listEl.classList.toggle('hidden', !open);
   if (!open) return;
@@ -98,6 +113,7 @@ function renderWasteHint(snap) {
     const target = (item.turns || []).find((n) => turnNumbers.has(n));
     const row = document.createElement(target != null ? 'button' : 'div');
     row.className = 'waste-row';
+    row.dataset.key = `${item.reason}:${item.detail || item.label}`;
     if (target != null) {
       row.type = 'button';
       row.dataset.turn = String(target);
@@ -128,6 +144,7 @@ function renderWasteHint(snap) {
     if (target != null) row.addEventListener('click', () => jumpToTurn(target));
     listEl.appendChild(row);
   }
+  restoreFocus();
 }
 
 const DROP_NAMES = {
@@ -151,6 +168,7 @@ function renderDropsList(snap) {
   rowEl.disabled = !drops.length;
   const open = drops.length > 0 && state.dropsOpen;
   rowEl.setAttribute('aria-expanded', String(open));
+  const restoreFocus = keepRowFocus(listEl, rowEl);
   listEl.innerHTML = '';
   listEl.classList.toggle('hidden', !open);
   if (!open) return;
@@ -161,6 +179,7 @@ function renderDropsList(snap) {
     row.type = 'button';
     row.className = 'waste-row';
     row.dataset.turn = String(t.turn);
+    row.dataset.key = String(t.turn);
     const mutated = t.cacheEvent === 'prefix_mutated';
     const cause = (mutated ? cacheBreakTitle(t.cacheBreak) : cacheDropTag(t)) || DROP_NAMES[t.cacheEvent];
     row.title = [cause, manyModels ? t.modelName : '', `Show T${t.turn} in History`].filter(Boolean).join(' · ');
@@ -191,6 +210,7 @@ function renderDropsList(snap) {
     more.textContent = `+${drops.length - DROPS_SHOWN} smaller, marked in History`;
     listEl.appendChild(more);
   }
+  restoreFocus();
 }
 
 /** Open History with turn number `n` selected, so its detail names what it added. */
