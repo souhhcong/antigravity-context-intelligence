@@ -1072,6 +1072,11 @@ button.waste-row:focus-visible {
   margin: 0 -4px 4px 16px;
 }
 
+/* One-line rows: keep them at the 24px minimum click target. */
+.drops-list .waste-row {
+  min-height: 24px;
+}
+
 .waste-dot[data-reason="drop"] {
   background: var(--c-ttl-bust);
 }

@@ -262,6 +262,8 @@ test('Cache drops lists each drop, and picking one opens its turn in History', a
   await expect(drops.first()).toHaveAttribute('title', /^TTL expired \(25m.*Show T5 in History$/);
   const overflow = await horizontalOverflow(page);
   expect(overflow.offenders).toEqual([]);
+  // WCAG 2.2 minimum target size; the axe run never opens this list.
+  expect((await drops.first().boundingBox())?.height).toBeGreaterThanOrEqual(24);
 
   await drops.first().click();
   await expect(page.locator('#tab-history')).toBeVisible();
