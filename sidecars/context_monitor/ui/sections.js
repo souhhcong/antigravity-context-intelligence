@@ -270,6 +270,7 @@ function renderSubagents(snap) {
   const sub = snap?.subagents;
   const items = Array.isArray(sub?.items) ? sub.items : [];
   sec.classList.toggle('hidden', !items.length);
+  const restoreFocus = keepRowFocus(listEl, sec.querySelector('.sec-toggle'));
   listEl.innerHTML = '';
   if (!items.length) return;
   // Totals only cover the children read when the rollup was capped: mark them as lower bounds.
@@ -291,6 +292,7 @@ function renderSubagents(snap) {
     const target = it.turn != null && turnNumbers.has(it.turn) ? it.turn : null;
     const row = document.createElement(target != null ? 'button' : 'div');
     row.className = 'waste-row sub-row';
+    row.dataset.key = it.id;
     if (target != null) {
       row.type = 'button';
       row.dataset.turn = String(target);
@@ -338,6 +340,7 @@ function renderSubagents(snap) {
     if (target != null) row.addEventListener('click', () => jumpToTurn(target));
     listEl.appendChild(row);
   }
+  restoreFocus();
 }
 
 function renderHogs(snap) {
