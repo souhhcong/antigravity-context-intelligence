@@ -1,6 +1,6 @@
 // What a user sees and does in the Context pane, driven in a real browser.
 import { appendSteps, planner, SESSIONS, TITLES } from './fixtures.mjs';
-import { expect, openSession, settle, test } from './harness.mjs';
+import { expect, horizontalOverflow, openSession, settle, test } from './harness.mjs';
 
 test.describe('a session with model turns', () => {
   test('Overview shows usage, the breakdown and the session it tracks', async ({ page }) => {
@@ -256,6 +256,26 @@ test('hovering a breakdown row highlights its slice of the usage bar, and leavin
   await expect(bar).not.toHaveAttribute('data-hover');
   await settle(page);
   expect(await opacity('system')).toBe('1');
+});
+
+test('Cache drops lists each drop, and picking one opens its turn in History', async ({ page }) => {
+  await openSession(page, SESSIONS.multiModel);
+  const row = page.locator('#kv-drops-row');
+  await expect(row).toHaveAttribute('aria-expanded', 'false');
+  await row.press('Enter');
+  await expect(row).toHaveAttribute('aria-expanded', 'true');
+  const drops = page.locator('#drops-list button');
+  await expect(drops).toHaveCount(1);
+  await expect(drops.first()).toContainText('TTL expired');
+  await expect(drops.first()).toHaveAttribute('title', /^TTL expired \(25m.*Show T5 in History$/);
+  const overflow = await horizontalOverflow(page);
+  expect(overflow.offenders).toEqual([]);
+  // WCAG 2.2 minimum target size; the axe run never opens this list.
+  expect((await drops.first().boundingBox())?.height).toBeGreaterThanOrEqual(24);
+
+  await drops.first().click();
+  await expect(page.locator('#tab-history')).toBeVisible();
+  await expect(page.locator('#turn-detail-title')).toContainText('Turn 5');
 });
 
 test('a section header collapses and expands its section', async ({ page }) => {

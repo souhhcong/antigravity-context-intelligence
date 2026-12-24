@@ -54,7 +54,9 @@ test('agy plugin validate --strict accepts the view as a plugin with one sidecar
   assert.equal(probe.status, 0, probe.stdout + probe.stderr);
   const report = JSON.parse(probe.stdout);
   assert.equal(report.name, LEGACY_PLUGIN_NAME);
-  assert.deepEqual(report.components, { agents: 0, hooks: 0, mcpServers: 0, rules: 0, sidecars: 1, skills: 0 });
+  // Only what it has: agy adds component kinds (themes, for one) over time.
+  const present = Object.fromEntries(Object.entries(report.components).filter(([, count]) => count !== 0));
+  assert.deepEqual(present, { sidecars: 1 });
 });
 
 const SDK_STUB = `

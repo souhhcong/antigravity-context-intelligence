@@ -570,6 +570,11 @@ $('waste-hint')?.addEventListener('click', () => {
   renderWasteHint(state.snapshot);
 });
 
+$('kv-drops-row')?.addEventListener('click', () => {
+  state.dropsOpen = !state.dropsOpen;
+  renderDropsList(state.snapshot);
+});
+
 for (const btn of document.querySelectorAll('.sec-toggle')) {
   btn.addEventListener('click', () => {
     const section = btn.closest('.collapsible');
