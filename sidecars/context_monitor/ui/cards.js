@@ -101,13 +101,7 @@ function buildHistoryCardSvg(snap, { theme = currentTheme(), modelFilter = state
   const pal = CARD_PALETTES[theme] || CARD_PALETTES.dark;
   const turns = Array.isArray(snap?.turns) ? snap.turns : [];
   const W = CARD_WIDTH;
-  const colorMap = new Map();
-  const assign = (name) => {
-    if (name && !colorMap.has(name)) colorMap.set(name, pal.models[colorMap.size % pal.models.length]);
-  };
-  assign(snap?.plannerModelName);
-  assign(snap?.executorModelName);
-  for (const t of turns) assign(t.modelName);
+  const colorMap = buildModelColorMap(snap, pal.models);
   const fallback = pal.models[0];
   const colorOf = (t) => (t?.isCheckpoint ? pal.warn : (t?.modelName && colorMap.get(t.modelName)) || fallback);
   const activeFilter = typeof modelFilter === 'string' && colorMap.has(modelFilter) ? modelFilter : null;
@@ -252,6 +246,7 @@ function buildCacheCardSvg(snap, { theme = currentTheme() } = {}) {
   const pal = CARD_PALETTES[theme] || CARD_PALETTES.dark;
   const ctx = resolveCurveContext(snap);
   const { survival, ttlProfile, manualMs, effectiveTtlMs } = ctx;
+  const curveColor = buildModelColorMap(snap, pal.models).get(ctx.modelName) || pal.accent;
   const W = CARD_WIDTH;
   const calls = survival.totalCalls || 0;
   const ttlText =
@@ -316,11 +311,11 @@ function buildCacheCardSvg(snap, { theme = currentTheme() } = {}) {
     labels.push(cardText(cx, ly + 11, `n=${b.total}`, { 'font-size': 9.5, fill: pal.muted, 'text-anchor': 'middle' }));
   }
   flush();
-  const defs = cardGradient('card-curve-grad', pal.accent, 0.22, 0.02);
+  const defs = cardGradient('card-curve-grad', curveColor, 0.22, 0.02);
   if (areas.length) parts.push(svgStr('path', { d: areas.join(' '), fill: 'url(#card-curve-grad)' }));
   if (step.length) {
     parts.push(
-      svgStr('path', { d: step.join(' '), fill: 'none', stroke: pal.accent, 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
+      svgStr('path', { d: step.join(' '), fill: 'none', stroke: curveColor, 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
     );
   }
   parts.push(...labels);
@@ -330,7 +325,7 @@ function buildCacheCardSvg(snap, { theme = currentTheme() } = {}) {
   parts.push(cardText(x5m, padTop - 5, '5m', { 'font-size': 10.5, fill: pal.muted, 'text-anchor': 'middle' }));
   if (survival.longestHit && survival.longestHit.gapMs <= 900_000) {
     const xL = mapGapToX(survival.longestHit.gapMs, plotLeft, plotW);
-    parts.push(svgStr('line', { x1: xL, y1: padTop - 5, x2: xL, y2: padTop + 4, stroke: pal.accent, 'stroke-width': 1.5 }));
+    parts.push(svgStr('line', { x1: xL, y1: padTop - 5, x2: xL, y2: padTop + 4, stroke: curveColor, 'stroke-width': 1.5 }));
   }
 
   const ovHits = [];
@@ -347,7 +342,7 @@ function buildCacheCardSvg(snap, { theme = currentTheme() } = {}) {
     const y = d.warm
       ? Math.max(padTop - 2, Math.min(padTop + 8, padTop + 2 + jitter))
       : Math.max(baseY - 8, Math.min(baseY + 2, baseY - 2 + jitter));
-    parts.push(svgStr('circle', { cx: x, cy: y, r: 2.6, fill: d.warm ? pal.accent : pal.bust }));
+    parts.push(svgStr('circle', { cx: x, cy: y, r: 2.6, fill: d.warm ? curveColor : pal.bust }));
   }
   const ovCols = 5;
   const colStep = Math.max(12, ovRight - ovLeft - 10) / (ovCols - 1);
@@ -357,7 +352,7 @@ function buildCacheCardSvg(snap, { theme = currentTheme() } = {}) {
       const row = Math.floor(i / ovCols);
       const y = fromTop ? padTop + 5 + row * 7 : baseY - 5 - row * 7;
       if (y < padTop + 2 || y > baseY - 2) continue;
-      parts.push(svgStr('circle', { cx: x, cy: y, r: 2.4, fill: list[i].warm ? pal.accent : pal.bust }));
+      parts.push(svgStr('circle', { cx: x, cy: y, r: 2.4, fill: list[i].warm ? curveColor : pal.bust }));
     }
   };
   ovGrid(ovHits, true);

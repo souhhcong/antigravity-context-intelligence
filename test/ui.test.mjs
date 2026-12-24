@@ -402,7 +402,7 @@ test('survival chart: prior and compacted states', async () => {
   assert.equal(app.$('curve-stat-ttl').textContent, 'Default 5m');
   assert.equal(app.$('curve-stat-range').textContent, '—');
   assert.equal(app.$('curve-detail-title').textContent, 'Cache reset after compact');
-  assert.equal(app.$('curve-detail-secondary').textContent, '0 recorded calls');
+  assert.equal(app.$('curve-detail-secondary').textContent, '');
   assert.equal(app.$('curve-step-line').getAttribute('d'), '');
   assert.equal(app.$('curve-now-line').classList.contains('hidden'), true);
   assert.equal(app.$('curve-callouts').classList.contains('hidden'), true);
@@ -1852,7 +1852,7 @@ test('the compact marker and band are labelled on the usage bar and in Turn hist
 
   const chartLabel = app.$('chart-compact-label');
   assert.equal(chartLabel.classList.contains('hidden'), false);
-  assert.equal(chartLabel.textContent, 'compact 243K (cheapest range shaded)');
+  assert.equal(chartLabel.textContent, 'compact 243K');
 
   // A fixed alert names just the threshold; Off removes the label row.
   const fixed = await bootApp({ snapshot: autoSnap(230_000), storage: { 'agy-ctx-compact-at': '200000' }, search: historyQuery });
@@ -3041,7 +3041,11 @@ test('a model reset by compaction says so in the per-model cache rows', async ()
     { modelName: 'Gemini 4 Hydrogen', model: 'gemini-4-hydrogen-high', cachedPrefix: 30_000, newInput: 2_000, cacheRate: 0.9, compacted: false, lastTurnMs: Date.now() - 5_000, turnCount: 3 },
   ];
   const app = await bootApp({ snapshot: { ...orchestratorSnap(), cache: { ...orchestratorSnap().cache, models } } });
-  assert.match(app.$('cache-models').textContent, /Reset after compact/);
+  const [reset, warm] = app.$('cache-models').querySelectorAll('.cache-model');
+  assert.match(reset.textContent, /Reset$/);
+  assert.equal(reset.querySelector('.ttl-val').title, 'Cache reset after compact');
+  assert.equal(reset.querySelector('.cache-model-sub'), null);
+  assert.match(warm.querySelector('.cache-model-sub').textContent, /^30\.0K cached/);
 });
 
 test('Auto picks the largest window tier when context outgrows them all', async () => {
@@ -3321,7 +3325,11 @@ test('under the Cache group, orchestrated models render as "{Model Name} (Orches
   assert.deepEqual(tabBtns.map((b) => b.textContent), ['Gemini 4 Carbon (Orchestrator)', 'Gemini Helium (Executor)', 'Claude Opus 4.6']);
   tabBtns[1].click();
   assert.equal(app.hooks.state.curveModelName, 'Gemini Helium');
+  const curveColor = () => app.$('sec-survival-body').style['--c-curve'];
+  assert.equal(curveColor(), app.$('curve-model-tabs').querySelectorAll('.legend-dot')[1].style.background);
   assert.match(app.hooks.buildCacheCardSvg(orchSnap), /Gemini Helium \(Executor\) · Cache survival/);
+  const { models } = app.hooks.CARD_PALETTES.dark;
+  assert.ok(app.hooks.buildCacheCardSvg(orchSnap, { theme: 'dark' }).includes(models[1]), 'the second model keeps its colour');
   tabBtns[0].click();
   assert.equal(app.hooks.state.curveModelName, 'Orchestrator (Gemini 4 Carbon)');
   assert.match(app.hooks.buildCacheCardSvg(orchSnap), /Gemini 4 Carbon \(Orchestrator\) · Cache survival/);

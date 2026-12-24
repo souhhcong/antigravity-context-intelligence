@@ -170,6 +170,14 @@ test('Cache: a session with two models gets a survival curve per model', async (
   await expect(gemini).toHaveAttribute('aria-pressed', 'true');
   await expect(claude).toHaveAttribute('aria-pressed', 'false');
   await expect(page.locator('#curve-stat-calls')).not.toHaveText(claudeCalls);
+
+  // The curve is drawn in the colour of the picked model's legend dot.
+  const curve = page.locator('#curve-step-line');
+  for (const tab of [gemini, claude]) {
+    await tab.click();
+    const dot = await tab.locator('.legend-dot').evaluate((el) => getComputedStyle(el).backgroundColor);
+    await expect(curve).toHaveCSS('stroke', dot);
+  }
 });
 
 test.describe('exporting a chart as an image', () => {
