@@ -1040,6 +1040,57 @@ button.waste-row:focus-visible {
   white-space: nowrap;
 }
 
+.kv-toggle {
+  appearance: none;
+  width: 100%;
+  border: 0;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.kv-toggle:disabled {
+  cursor: default;
+}
+
+.kv-toggle:disabled .waste-chev {
+  display: none;
+}
+
+.kv-toggle[aria-expanded="true"] .waste-chev {
+  transform: none;
+}
+
+.kv-toggle:focus-visible {
+  outline: 1px solid var(--cm-ring);
+  outline-offset: -1px;
+  border-radius: 3px;
+}
+
+.drops-list {
+  margin: 0 -4px 4px 16px;
+}
+
+/* One-line rows: keep them at the 24px minimum click target. */
+.drops-list .waste-row {
+  min-height: 24px;
+}
+
+.waste-dot[data-reason="drop"] {
+  background: var(--c-ttl-bust);
+}
+
+.waste-dot[data-reason="drop-mutated"] {
+  background: var(--c-ttl-mutated);
+}
+
+.waste-more {
+  padding: 3px 4px 3px 17px;
+  font-size: 11px;
+  color: var(--cm-fg-muted);
+}
+
 .kv-val {
   color: var(--cm-fg);
   font-weight: 500;

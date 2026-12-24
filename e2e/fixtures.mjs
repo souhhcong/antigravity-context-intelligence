@@ -70,7 +70,7 @@ function multiModelSteps(now) {
     planner(2, start + 2 * MIN, 24_000),
     planner(3, start + 4 * MIN, 30_000, { model: 'claude-sonnet-4-5', cached: 0 }),
     planner(4, start + 5 * MIN, 36_000, { model: 'claude-sonnet-4-5' }),
-    planner(5, start + 30 * MIN, 41_000, { model: 'claude-sonnet-4-5' }),
+    planner(5, start + 30 * MIN, 41_000, { model: 'claude-sonnet-4-5', cached: 0 }),
   ];
 }
 

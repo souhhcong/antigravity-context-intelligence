@@ -27,7 +27,7 @@ Back to [README](../README.md).
 ## Cache & Compaction
 
 - **Cache telemetry** — Hit rate, cached prefix, a learned per-model cache TTL (or a manual `5m`–`1h` override), and saved vs. wasted re-prefill tokens per cache bust.
-- **Why did my cache break?** — Misses name their likely cause on hover: a loaded `SKILL.md`, a tool-set change, a harness message, a rewind, a model switch, compaction, or TTL expiry judged against the model's effective TTL.
+- **Why did my cache break?** — Misses name their likely cause on hover: a loaded `SKILL.md`, a tool-set change, a harness message, a rewind, a model switch, compaction, or TTL expiry judged against the model's effective TTL. Click **Cache drops** in Overview to list the costliest ones, and one of those to open its turn in History.
 - **`Compact alert`** — A token (`128K`–`512K`) or percentage (`75%`–`85%`) threshold that marks the usage bar and Turn history and shows `Compact ready` when reached.
 - **`Auto` compaction point** — Learns your post-compaction base, growth per turn and recovery cost from your own transcripts, then picks the cheapest point to compact using the cycle-cost model from LangWatch's *Context Tax* study (price-weighted when model prices are known). It shows a near-optimal band, is capped at 85% of the window, and says `Cheap to compact` when the cache is cold or much of the context is reclaimable. Hover the button for the numbers behind it.
 - **Compaction ROI** — Hover a compaction to see `412K → 18K (−96%) · 3 files re-read (+19K)`, counting files re-read in the 10 turns after compacting. Many re-reads mean you compacted too early.
