@@ -511,13 +511,16 @@ function renderCacheSection(snap) {
       ttlVal.append(ttlDot, ttlText);
       head.append(nameWrap, ttlVal);
 
-      const sub = document.createElement('div');
-      sub.className = 'cache-model-sub';
-      sub.textContent = m.compacted
-        ? 'Reset after compact'
-        : `${fmtTok(m.cachedPrefix)} cached (${Math.round((m.cacheRate || 0) * 100)}%) · ${fmtTok(m.newInput)} new`;
-
-      block.append(head, sub);
+      block.append(head);
+      if (m.compacted) {
+        // The row already reads "Reset".
+        block.title = 'Cache reset after compact';
+      } else {
+        const sub = document.createElement('div');
+        sub.className = 'cache-model-sub';
+        sub.textContent = `${fmtTok(m.cachedPrefix)} cached (${Math.round((m.cacheRate || 0) * 100)}%) · ${fmtTok(m.newInput)} new`;
+        block.append(sub);
+      }
       modelsEl.appendChild(block);
     });
   } else {
