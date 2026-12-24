@@ -365,8 +365,11 @@ test('/api/sessions continues past 200 sessions written between pages, reporting
     limit: '20',
     between: (n) => {
       if (n !== 1) return;
+      // Read the clock now: creating the files above can take seconds on a
+      // slow disk, and these writes come after the first page.
+      const wroteAt = Date.now();
       for (let i = 100; i <= 300; i++) {
-        const at = new Date(now + (i - 100) * 10);
+        const at = new Date(wroteAt + (i - 100) * 10);
         appendFileSync(file(ids[i]), JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'more' }) + '\n');
         utimesSync(file(ids[i]), at, at);
       }
