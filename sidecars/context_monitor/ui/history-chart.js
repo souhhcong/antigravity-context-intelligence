@@ -194,8 +194,7 @@ function renderChart(snap) {
     compactLineEl.classList.remove('hidden');
     const lineLabel = $('chart-compact-label');
     if (lineLabel) {
-      const banded = bandEl && !bandEl.classList.contains('hidden');
-      lineLabel.textContent = `compact ${fmtAxisTok(compactTarget)}${banded ? ' (cheapest range shaded)' : ''}`;
+      lineLabel.textContent = `compact ${fmtAxisTok(compactTarget)}`;
       // Left end: context usually starts low, so the curve rarely crosses here.
       lineLabel.setAttribute('x', String(plotLeft + 4));
       // Above the line, or below it when the line hugs the top of the plot.

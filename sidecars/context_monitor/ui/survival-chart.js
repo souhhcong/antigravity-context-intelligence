@@ -107,7 +107,7 @@ function renderCurveDetailBox(snap) {
 
   dotEl.classList.add('hidden');
   titleEl.textContent = ctx.compacted ? 'Cache reset after compact' : 'Hover a bin or call for details';
-  subEl.textContent = `${ctx.survival.totalCalls} recorded calls`;
+  subEl.textContent = '';
   box.classList.remove('active');
 }
 
