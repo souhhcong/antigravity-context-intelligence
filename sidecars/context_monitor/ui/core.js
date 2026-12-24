@@ -71,6 +71,7 @@ const SURVIVAL_BANDS = [
 
 const state = {
   wasteOpen: false,
+  dropsOpen: false,
   convId: '',
   resolvedConvId: '',
   // Session picker: the id the user chose ('' = follow the current session),

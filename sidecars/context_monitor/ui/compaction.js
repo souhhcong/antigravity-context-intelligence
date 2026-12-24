@@ -141,7 +141,8 @@ function renderCompactLabel(pct, target, plan = null) {
     ? `compact ~${fmtLimit(target)} · best ${fmtLimit(plan.lo)}–${fmtLimit(plan.hi)}`
     : `compact at ${fmtLimit(target)}`;
   label.style.left = `${pct.toFixed(2)}%`;
-  label.style.transform = pct < 20 ? 'translateX(-4px)' : pct > 80 ? 'translateX(calc(-100% + 4px))' : 'translateX(-50%)';
+  // Shifted by the same share of its own width, so it never leaves the bar.
+  label.style.transform = `translateX(-${pct.toFixed(2)}%)`;
   scale.classList.remove('hidden');
 }
 

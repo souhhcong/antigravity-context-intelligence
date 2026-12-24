@@ -422,9 +422,7 @@ function syncHogHighlight(snap) {
   }
 }
 
-function buildModelColorMap(snap) {
-  const palette =
-    document.documentElement.dataset.theme === 'light' ? MODEL_PALETTE_LIGHT : MODEL_PALETTE_DARK;
+function buildModelColorMap(snap, palette = document.documentElement.dataset.theme === 'light' ? MODEL_PALETTE_LIGHT : MODEL_PALETTE_DARK) {
   const map = new Map();
   const assign = (name) => {
     if (!name || map.has(name)) return;

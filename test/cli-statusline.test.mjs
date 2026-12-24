@@ -339,6 +339,9 @@ test('single-turn session shows Warming only until the effective TTL runs out', 
   assert.equal(evaluateCacheWarmth(firstTurn(60_000), now).state, 'warming');
   assert.equal(evaluateCacheWarmth(firstTurn(270_000), now).state, 'expiring');
   assert.equal(evaluateCacheWarmth(firstTurn(20 * 60_000), now).label, 'Cold (15m past TTL)');
+  // Past a day, days and hours: not "435h33m".
+  assert.equal(evaluateCacheWarmth(firstTurn(5 * 60_000 + (435 * 60 + 33) * 60_000), now).label, 'Cold (18d3h past TTL)');
+  assert.equal(evaluateCacheWarmth(firstTurn(5 * 60_000 + 48 * 3_600_000), now).label, 'Cold (2d past TTL)');
 });
 
 test('session beacon disambiguates two terminals sharing the same cwd via terminal key', (t) => {

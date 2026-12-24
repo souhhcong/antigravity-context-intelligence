@@ -1387,6 +1387,54 @@ test('cache drops tooltip breaks prefix mutations down by cause', async () => {
   assert.equal(app.$('kv-drops-row').title, app.$('kv-drops').title);
 });
 
+test('Cache drops opens a list of the costliest drops, each leading to its turn in History', async () => {
+  const s = orchestratorSnap(14);
+  const drop = (i, extra) => Object.assign(s.turns[i - 1], { gapMs: 1_500_000, missTtlMs: 300_000, missTtlSource: 'learned', ...extra });
+  drop(4, { cacheEvent: 'ttl_expired', missedCacheTokens: 30_000 });
+  drop(6, { cacheEvent: 'prefix_mutated', missedCacheTokens: 50_000, gapMs: 3_000, cacheBreak: { kind: 'skill', label: 'Skill loaded: deploy/SKILL.md', detail: '/u/deploy/SKILL.md', others: [], missedTokens: 50_000 } });
+  s.cache.busts = { ttlExpired: 1, prefixMutated: 1, wastedTokens: 80_000, causes: { skill: 1 } };
+  const app = await bootApp({ snapshot: s });
+  const row = app.$('kv-drops-row');
+  const list = app.$('drops-list');
+  assert.equal(row.getAttribute('aria-expanded'), 'false');
+  assert.ok(list.classList.contains('hidden'));
+
+  row.click();
+  assert.equal(row.getAttribute('aria-expanded'), 'true');
+  const cell = (r, cls) => r.querySelector(`.${cls}`).textContent;
+  const rows = list.querySelectorAll('.waste-row');
+  assert.deepEqual(
+    rows.map((r) => [cell(r, 'waste-name'), cell(r, 'waste-tag'), cell(r, 'waste-tok')]),
+    [
+      ['Skill loaded: deploy/SKILL.md', 'T6', '50.0K'],
+      ['TTL expired', 'T4', '30.0K'],
+    ],
+  );
+  assert.match(rows[1].title, /^TTL expired \(25m ≥ learned TTL ~5m\) · Gemini 4 Hydrogen · Show T4 in History$/);
+
+  // Orchestrator is isolated by default; T4 is an executor turn, so the filter is lifted.
+  rows[1].click();
+  assert.equal(app.hooks.state.tab, 'history');
+  assert.equal(app.hooks.state.hoverTurnIdx, 3);
+  assert.equal(app.hooks.state.chartModelFilter, null);
+
+  // Stays open across polls, and a long list keeps to the costliest eight.
+  for (let i = 1; i <= 10; i++) drop(i, { cacheEvent: 'ttl_expired', missedCacheTokens: i * 1_000 });
+  app.setSnapshot({ ...s });
+  await app.pollNow();
+  assert.equal(list.querySelectorAll('.waste-row').length, 8);
+  assert.equal(list.querySelector('.waste-more').textContent, '+2 smaller, marked in History');
+
+  // Counts without their turns: the row stays, with nothing to open.
+  const bare = snap();
+  bare.cache.busts = { ttlExpired: 1, prefixMutated: 0, wastedTokens: 5_000 };
+  app.setSnapshot(bare);
+  await app.pollNow();
+  assert.equal(row.disabled, true);
+  assert.ok(list.classList.contains('hidden'));
+  assert.equal(row.classList.contains('hidden'), false);
+});
+
 test('uncertain cache misses are labelled as uncertain and follow a manual TTL override', async () => {
   const turns = [
     turn(1, 10_000),
@@ -3249,7 +3297,11 @@ test('under the Cache group, orchestrated models render as "{Model Name} (Orches
   assert.deepEqual(tabBtns.map((b) => b.textContent), ['Gemini 4 Carbon (Orchestrator)', 'Gemini Helium (Executor)', 'Claude Opus 4.6']);
   tabBtns[1].click();
   assert.equal(app.hooks.state.curveModelName, 'Gemini Helium');
+  const curveColor = () => app.$('sec-survival-body').style['--c-curve'];
+  assert.equal(curveColor(), app.$('curve-model-tabs').querySelectorAll('.legend-dot')[1].style.background);
   assert.match(app.hooks.buildCacheCardSvg(orchSnap), /Gemini Helium \(Executor\) · Cache survival/);
+  const { models } = app.hooks.CARD_PALETTES.dark;
+  assert.ok(app.hooks.buildCacheCardSvg(orchSnap, { theme: 'dark' }).includes(models[1]), 'the second model keeps its colour');
   tabBtns[0].click();
   assert.equal(app.hooks.state.curveModelName, 'Orchestrator (Gemini 4 Carbon)');
   assert.match(app.hooks.buildCacheCardSvg(orchSnap), /Gemini 4 Carbon \(Orchestrator\) · Cache survival/);
