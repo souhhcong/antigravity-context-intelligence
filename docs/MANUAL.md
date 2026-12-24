@@ -16,11 +16,12 @@ Back to [README](../README.md).
 
 ## Telemetry & Tabs
 
-- **Tabs** — **Overview** (active context and cache), **History** (**Turn history** and **Top context hogs**), **Cache** (an empirical **Cache survival** chart with self-eviction and effort-switch detection) and **Settings** (**Updates**, and **Beta** opt-in agent features).
+- **Tabs** — **Overview** (active context and cache), **History** (**Turn history** and **Top context hogs**), **Cache** (an empirical **Cache survival** chart with self-eviction and effort-switch detection) and **Settings** (**Updates**, **Past sessions**, and **Beta** opt-in agent features).
 - **Session picker** — The dropdown under the title lists the 20 most recent sessions, newest first, with title, last activity and a subagent tag. **Show older sessions** lists the next 20, and the search box finds any session by title or ID. Pick one to track an older or parallel conversation without switching to it, and pick **Follow current session** to go back. The pane starts on the current session each time it opens. In VS Code the choice is the same pin the status bar uses.
 - **Category breakdown** — Sorted largest-first across **Assistant**, **Thinking**, **Files**, **Terminal**, **Skills**, **Web**, **MCP tools**, **System prompt**, **Summary** (after `/compact`), **User messages**, and **Free space** with linked hover highlighting.
 - **Turn history** — Per-model sparkline with a clickable legend for Orchestrator sessions.
 - **Top context hogs** — Up to 8 largest file reads, shell outputs, web searches, edits and plans; hover one to find its turn.
+- **Recurring failures** — Turn on **Find recurring failures** under **Settings** to list tool calls that failed the same way at least 3 times across 2 or more sessions in the last 30 days, with how often and when each last happened. It looks for git blocked by the sandbox, broken quotes in inline Python, commands that aren't installed, edits that didn't match the file, and reads of missing files. Click one to copy a suggested rule for `GEMINI.md` or `AGENTS.md`. It reads transcripts on your machine, uses no tokens, and is off by default. Antigravity pane only.
 - **Context ceiling** — Click the window limit to choose **Auto** (where Antigravity compacts on its own, honoring `AGY_CLI_AUTO_COMPACT_OVERRIDE`) or fixed ceilings (`128K`, `200K`, `256K`, `400K`, `512K`, `1M`, `2M`).
 - **Native theme** — Follows Antigravity's light/dark tokens and typography.
 

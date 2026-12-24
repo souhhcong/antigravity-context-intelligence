@@ -115,7 +115,7 @@ test('main.mjs registers the page, static assets and the context API, then runs'
   const { app, dir } = await loadSidecar(t);
   assert.equal(app.running, true);
   assert.deepEqual([...app.pages.keys()], ['/']);
-  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/api/sessions', '/api/update-status', '/styles.css', '/ui'].sort());
+  assert.deepEqual([...app.apis.keys()].sort(), ['/api/beta-config', '/api/context', '/api/failures', '/api/sessions', '/api/update-status', '/styles.css', '/ui'].sort());
   assert.deepEqual([...(app.posts?.keys() || [])], ['/api/beta-config', '/api/update']);
   for (const { method } of app.apis.values()) assert.equal(method, 'GET');
 

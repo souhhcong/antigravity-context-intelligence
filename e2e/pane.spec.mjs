@@ -1,4 +1,5 @@
 // What a user sees and does in the Context pane, driven in a real browser.
+import AxeBuilder from '@axe-core/playwright';
 import { appendSteps, planner, SESSIONS, TITLES } from './fixtures.mjs';
 import { expect, horizontalOverflow, openSession, settle, test } from './harness.mjs';
 
@@ -103,6 +104,31 @@ test.describe('Settings → Beta', () => {
     await page.reload();
     await page.getByRole('tab', { name: 'Settings' }).click();
     await expect(page.getByRole('checkbox', { name: 'Compaction nudge' })).toBeChecked();
+  });
+});
+
+test.describe('Settings → Past sessions', () => {
+  test('a failure repeated across sessions is listed once the check is on, and still after a reload', async ({ page, sidecar }) => {
+    for (const id of [SESSIONS.refactor, SESSIONS.multiModel]) {
+      appendSteps(sidecar.appData, id, [1, 2].flatMap(() => [
+        planner(90, Date.now(), 39_000, { calls: [{ name: 'run_command', args: { CommandLine: 'rg -n total src' } }] }),
+        { step_index: 91, type: 'GENERIC', status: 'DONE', content: 'Command exited with code 127.\nzsh:1: command not found: rg' },
+      ]));
+    }
+    await openSession(page, SESSIONS.refactor);
+    await page.getByRole('tab', { name: 'Settings' }).click();
+    const box = page.getByRole('checkbox', { name: 'Find recurring failures' });
+    const row = page.getByRole('list', { name: 'Recurring failures' }).getByRole('button', { name: 'rg is not installed' });
+    await expect(box).not.toBeChecked();
+    await box.check();
+    await expect(row).toContainText('4× · last');
+
+    await page.reload();
+    await page.getByRole('tab', { name: 'Settings' }).click();
+    await expect(row).toBeVisible();
+    await page.setViewportSize({ width: 300, height: 700 });
+    expect((await horizontalOverflow(page)).offenders).toEqual([]);
+    expect((await new AxeBuilder({ page }).include('#sec-failures').analyze()).violations).toEqual([]);
   });
 });
 
