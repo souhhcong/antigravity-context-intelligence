@@ -56,6 +56,7 @@ function render(rawSnap) {
 
   renderBreakdown(bd, limit, free);
   renderCompactControl(ctx, limit);
+  renderQuotaRow(snap);
   renderBurnHint(snap, limit);
   renderWasteHint(snap);
   renderCacheSection(snap);

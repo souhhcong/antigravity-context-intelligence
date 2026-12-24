@@ -151,6 +151,12 @@ test('computeQuotaSummary self-calibrates budgets and is invariant to uniform pr
   assert.ok(quota.weekly.sessionShare > 0 && quota.weekly.sessionShare < quota.fiveHour.sessionShare);
   assert.ok(nextCalibration?.gemini?.fiveHour?.budgetUsd === quota.fiveHour.budgetUsd);
 
+  // A two-day session can't be measured against one 5h window; the balance stays.
+  const long = computeQuotaSummary({ cost, turnUsages, accountUsage: usage, nowMs: NOW, sessionSpanMs: 2 * 86_400_000 }).quota;
+  assert.equal(long.fiveHour.sessionShare, null);
+  assert.equal(long.fiveHour.remainingFraction, quota.fiveHour.remainingFraction);
+  assert.equal(long.weekly.sessionShare, quota.weekly.sessionShare);
+
   // Doubling all token prices must leave sessionShare identical (pricing scale invariance).
   const doubledPrices = { 'gemini-4-neon-high': { input: 8, cachedInput: 0.8, output: 40 } };
   const cost2 = computeCostSummary(turnUsages.slice(0, 4), { overrides: doubledPrices });

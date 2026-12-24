@@ -24,6 +24,12 @@ function fmtQuotaPct(share) {
   return `${Math.round(pct)}%`;
 }
 
+// "<1%" already reads as approximate, so it takes no tilde.
+function fmtQuotaShare(w) {
+  const pct = fmtQuotaPct(w.sessionShare);
+  return w.source === 'override' || pct.startsWith('<') ? pct : `~${pct}`;
+}
+
 function fmtResetIn(resetTimeMs, nowMs = Date.now()) {
   if (!Number.isFinite(resetTimeMs)) return '';
   const diff = resetTimeMs - nowMs;
@@ -60,12 +66,10 @@ function quotaTooltipLines(quota) {
 
   const sParts = [];
   if (h5?.sessionShare > 0) {
-    const tilde = h5.source === 'override' ? '' : '~';
-    sParts.push(`${tilde}${fmtQuotaPct(h5.sessionShare)} of 5h limit`);
+    sParts.push(`${fmtQuotaShare(h5)} of 5h limit`);
   }
   if (wk?.sessionShare > 0) {
-    const tilde = wk.source === 'override' ? '' : '~';
-    sParts.push(`${tilde}${fmtQuotaPct(wk.sessionShare)} of weekly limit`);
+    sParts.push(`${fmtQuotaShare(wk)} of weekly limit`);
   }
   if (sParts.length) lines.push(`  This session: ${sParts.join(' · ')}`);
 
@@ -99,6 +103,73 @@ function quotaTooltipLines(quota) {
   return lines;
 }
 
+const QUOTA_WINDOWS = [
+  { key: 'fiveHour', label: '5h quota', durationMs: 5 * 3_600_000 },
+  { key: 'weekly', label: 'Weekly quota', durationMs: 7 * 86_400_000 },
+];
+// Too early in a window, or too little used, a pace is mostly noise.
+const PACE_MIN_ELAPSED = 0.1;
+const PACE_MIN_USED = 0.02;
+
+/**
+ * Where a quota window is heading if use goes on at its average rate since the
+ * window opened: the share used by its reset, and when it runs out if that
+ * comes first. Null when it is too early to tell. Measured at the reading's
+ * own time, so an old reading doesn't look like a slower pace.
+ */
+function quotaPace(w, durationMs, fetchedAtMs) {
+  const used = 1 - w.remainingFraction;
+  const startMs = w.resetTimeMs - durationMs;
+  const elapsedMs = fetchedAtMs - startMs;
+  if (!Number.isFinite(elapsedMs) || elapsedMs > durationMs) return null;
+  if (elapsedMs < durationMs * PACE_MIN_ELAPSED || used < PACE_MIN_USED) return null;
+  const projected = (used * durationMs) / elapsedMs;
+  return { projected, runsOutMs: projected > 1 ? startMs + elapsedMs / used : null };
+}
+
+/** Shows the account window closest to running out; the tooltip has both. */
+function renderQuotaRow(snap, nowMs = Date.now()) {
+  const row = $('quota-row');
+  if (!row) return;
+  const quota = snap?.cost?.quota;
+  let pick = null;
+  for (const def of QUOTA_WINDOWS) {
+    const w = quota?.[def.key];
+    // Past its reset, a reading no longer says what is left.
+    if (!w || w.expired || !Number.isFinite(w.remainingFraction)) continue;
+    if (Number.isFinite(w.resetTimeMs) && w.resetTimeMs <= nowMs) continue;
+    const pace = Number.isFinite(w.resetTimeMs) ? quotaPace(w, def.durationMs, quota.fetchedAtMs) : null;
+    const empty = w.remainingFraction <= 0;
+    // Used up beats running out, which beats the fuller window.
+    const rank = empty ? 3 : pace?.runsOutMs != null ? 2 : 1 - w.remainingFraction;
+    if (!pick || rank > pick.rank) pick = { def, w, pace, empty, rank };
+  }
+  row.classList.toggle('hidden', !pick);
+  if (!pick) {
+    row.title = '';
+    return;
+  }
+  const { def, w, pace, empty } = pick;
+  const left = Math.round(w.remainingFraction * 100);
+  const parts = [`${left === 0 && !empty ? '<1' : left}% left`];
+  if (Number.isFinite(w.resetTimeMs)) parts.push(`resets in ${fmtResetIn(w.resetTimeMs, nowMs)}`);
+  const runsOut = !empty && pace?.runsOutMs != null;
+  if (runsOut) {
+    parts.push(pace.runsOutMs > nowMs ? `runs out in ~${fmtResetIn(pace.runsOutMs, nowMs)}` : 'about to run out');
+  } else if (!empty && pace) {
+    parts.push(`on pace for ~${Math.round(pace.projected * 100)}%`);
+  }
+  $('quota-label').textContent = def.label;
+  const val = $('quota-val');
+  // In a narrow pane the line may only break after a separator.
+  val.textContent = parts.map((p) => p.replaceAll(' ', '\u00a0')).join('\u00a0· ');
+  val.classList.toggle('is-short', empty || runsOut);
+  row.title = [
+    ...quotaTooltipLines(quota),
+    ...(pace && !empty ? ['Pace assumes you keep using it at the average rate since this window opened.'] : []),
+  ].join('\n');
+}
+
 function renderCost(snap) {
   const cost = snap?.cost;
   const costSec = $('sec-cost');
@@ -130,12 +201,10 @@ function renderCost(snap) {
   if (quota) {
     const qParts = [];
     if (quota.fiveHour?.sessionShare > 0) {
-      const tilde = quota.fiveHour.source === 'override' ? '' : '~';
-      qParts.push(`${tilde}${fmtQuotaPct(quota.fiveHour.sessionShare)} 5h`);
+      qParts.push(`${fmtQuotaShare(quota.fiveHour)} 5h`);
     }
     if (quota.weekly?.sessionShare > 0) {
-      const tilde = quota.weekly.source === 'override' ? '' : '~';
-      qParts.push(`${tilde}${fmtQuotaPct(quota.weekly.sessionShare)} wk`);
+      qParts.push(`${fmtQuotaShare(quota.weekly)} wk`);
     }
     if (qParts.length) {
       const qSpan = document.createElement('span');

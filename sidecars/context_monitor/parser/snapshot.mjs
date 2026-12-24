@@ -18,6 +18,22 @@ import { subagentSignature, summarizeSubagents } from './subagents.mjs';
 /** @typedef {import('./types.mjs').PricingOverrides} PricingOverrides */
 
 /**
+ * Time from the first dated turn to the last, or 0.
+ * @param {{ createdAt?: string | null }[] | null | undefined} turns
+ */
+function turnSpanMs(turns) {
+  let first = Infinity;
+  let last = -Infinity;
+  for (const t of turns || []) {
+    const ms = Date.parse(t?.createdAt || '');
+    if (!Number.isFinite(ms)) continue;
+    first = Math.min(first, ms);
+    last = Math.max(last, ms);
+  }
+  return last > first ? last - first : 0;
+}
+
+/**
  * Read and cache a conversation's context snapshot, returning `{ unchanged: true }`
  * when the client's `etag` matches the current file stat key (plus the stat of
  * every linked subagent transcript, the pricing in use, and a revision of the
@@ -128,6 +144,7 @@ export function readContextSnapshot(
     calibration: loadQuotaCalibration(calPath),
     nowMs,
     learningPending: pending,
+    sessionSpanMs: turnSpanMs(snapshot.turns),
   });
   if (nextCalibration) saveQuotaCalibration(calPath, nextCalibration);
   const costWithQuota = cost && quota ? { ...cost, quota } : cost;

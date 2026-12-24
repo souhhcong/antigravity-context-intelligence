@@ -364,14 +364,15 @@ export function quotaBalanceForModel(accountUsage, model, nowMs = Date.now()) {
  * and weekly quota limits by pairing `agy usage --json` remaining fractions
  * with cross-session transcript spend over each active window. A window that
  * reset since the reading comes back `expired`, with its balance unknown
- * (null) until a fresh reading arrives. The summary covers the group this
- * session spent most in; for the balance of the model in use now, see
- * `quotaBalanceForModel`.
+ * (null) until a fresh reading arrives. A session longer than a window gets no
+ * share of it (null): its whole cost was never spent inside one such window.
+ * The summary covers the group this session spent most in; for the balance of
+ * the model in use now, see `quotaBalanceForModel`.
  * @param {{
  *   cost?: (CostSummary & { quota?: unknown }) | null, turnUsages?: TurnUsage[], prices?: PricingOverrides,
  *   accountUsage?: AccountUsage | null, quotaOverrides?: QuotaOverrides,
- *   calibration?: { [key: string]: any } | null, nowMs?: number, learningPending?: number,
- * }} [options] `calibration` is the saved quota-calibration.json.
+ *   calibration?: { [key: string]: any } | null, nowMs?: number, learningPending?: number, sessionSpanMs?: number,
+ * }} [options] `calibration` is the saved quota-calibration.json; `sessionSpanMs` is the time from the session's first turn to its last.
  */
 export function computeQuotaSummary({
   cost,
@@ -382,6 +383,7 @@ export function computeQuotaSummary({
   calibration = null,
   nowMs = Date.now(),
   learningPending = 0,
+  sessionSpanMs = 0,
 } = {}) {
   if (!cost || !(cost.total > 0) || !Array.isArray(cost.models) || !cost.models.length) {
     return { quota: null, nextCalibration: null };
@@ -469,7 +471,7 @@ export function computeQuotaSummary({
       }
     }
 
-    const sessionShare = budgetUsd > 0 ? sessionCost / budgetUsd : null;
+    const sessionShare = budgetUsd > 0 && sessionSpanMs <= durationMs ? sessionCost / budgetUsd : null;
     return {
       budgetUsd,
       sessionShare,

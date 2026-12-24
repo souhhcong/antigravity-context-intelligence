@@ -391,6 +391,9 @@ test('Overview: a single uncached turn shows Warming only until its TTL runs out
   const stale = await bootApp({ snapshot: firstTurn(20 * 60_000) });
   assert.equal(stale.$('ttl-btn').textContent, 'Cold · 20m ago');
   assert.equal(stale.$('kv-ttl-dot').className, 'ttl-dot cold');
+
+  const old = await bootApp({ snapshot: firstTurn(26_425 * 60_000) });
+  assert.equal(old.$('ttl-btn').textContent, 'Cold · 18d ago');
 });
 
 test('survival chart: prior and compacted states', async () => {
@@ -1901,6 +1904,14 @@ test('Est. cost shows inline 5h/weekly quota percentages and rolling window deta
   assert.match(app.$('kv-cost').title, /Weekly window: 68% used \(33% left\) · resets in 5d 2[23]h · \$104 rolling spend · ~\$154 cap/);
 });
 
+test('Est. cost quota shares under 1% read "<1%", without a doubled "~"', async () => {
+  const win = (sessionShare) => ({ budgetUsd: 50, sessionShare, source: 'cached', windowSpend: 1, expired: false, remainingFraction: 0.5, usedFraction: 0.5, resetTimeMs: Date.now() + 3_600_000 });
+  const quota = { group: 'gemini', groupName: 'Gemini Models', sessionCost: 0.23, totalSessionCost: 0.23, fetchedAtMs: Date.now(), fiveHour: win(0.0051), weekly: win(0.001) };
+  const app = await bootApp({ snapshot: snap({ cost: costSummary({ total: 0.23, quota }) }) });
+  assert.equal(app.$('kv-cost').textContent, '~$0.23 (~0.5% 5h · <1% wk)');
+  assert.match(app.$('kv-cost').title, /This session: ~0\.5% of 5h limit · <1% of weekly limit/);
+});
+
 test('Est. cost tooltip marks a window that reset since the last reading as unavailable, not its old balance', async () => {
   const now = Date.now();
   const app = await bootApp({
@@ -1921,6 +1932,48 @@ test('Est. cost tooltip marks a window that reset since the last reading as unav
   assert.match(tip, /5h window: balance unavailable \(reset since the last reading\) · ~\$42\.0 cap/);
   assert.match(tip, /Weekly window: 68% used \(33% left\) · resets in 1d/);
   assert.doesNotMatch(tip, /5h window: \d+% used/);
+});
+
+test('the quota row shows the window closest to running out, with its pace', async () => {
+  const HOUR = 3_600_000;
+  const boot = async (fiveHour, weekly, fetchedAgoMs = 0) => {
+    const now = Date.now();
+    const win = ([left, resetInMs, extra]) => ({ budgetUsd: 50, sessionShare: 0.1, source: 'cached', windowSpend: 1, expired: false, remainingFraction: left, usedFraction: left == null ? null : 1 - left, resetTimeMs: resetInMs == null ? null : now + resetInMs + 1_000, ...extra });
+    const quota = { group: 'gemini', groupName: 'Gemini Models', fetchedAtMs: now - fetchedAgoMs, fiveHour: win(fiveHour), weekly: win(weekly) };
+    const app = await bootApp({ snapshot: snap({ cost: costSummary({ total: 5, quota }) }) });
+    const val = app.$('quota-val');
+    return { app, hidden: app.$('quota-row').classList.contains('hidden'), text: `${app.$('quota-label').textContent}: ${val.textContent.replaceAll('\u00a0', ' ')}`, short: val.classList.contains('is-short'), tip: app.$('quota-row').title };
+  };
+
+  // 69% used with 51.5h of 168h left: 0.69 / (116.5 / 168) = 99.5%.
+  const onPace = await boot([1, 5 * HOUR], [0.31, 51.5 * HOUR]);
+  assert.equal(onPace.text, 'Weekly quota: 31% left · resets in 2d 3h · on pace for ~100%');
+  assert.equal(onPace.short, false);
+  assert.match(onPace.tip, /5h window: 0% used \(100% left\)/);
+  assert.match(onPace.tip, /average rate/);
+
+  // 60% used after 2h: the rest lasts 1h 20m, though the weekly window has less left.
+  const runsOut = await boot([0.4, 3 * HOUR], [0.35, 24 * HOUR]);
+  assert.equal(runsOut.text, '5h quota: 40% left · resets in 3h · runs out in ~1h 20m');
+  assert.equal(runsOut.short, true);
+
+  // Too early in the window to give a pace.
+  const early = await boot([0.95, 4.8 * HOUR], [1, 160 * HOUR]);
+  assert.equal(early.text, '5h quota: 95% left · resets in 4h 48m');
+  assert.doesNotMatch(early.tip, /average rate/);
+
+  // Used up: no pace, and it wins over a window that is only running out.
+  const empty = await boot([0.4, 3 * HOUR], [0, 24 * HOUR]);
+  assert.equal(empty.text, 'Weekly quota: 0% left · resets in 1d');
+  assert.equal(empty.short, true);
+
+  // A reading from before a reset says nothing about that window.
+  const stale = await boot([0.01, -60_000], [0.8, 84 * HOUR]);
+  assert.equal(stale.text, 'Weekly quota: 80% left · resets in 3d 12h · on pace for ~40%');
+  assert.equal((await boot([null, null, { expired: true }], [null, null])).hidden, true);
+
+  const none = await bootApp({ snapshot: snap({ cost: costSummary({ total: 5 }) }) });
+  assert.equal(none.$('quota-row').classList.contains('hidden'), true);
 });
 
 // ---- Follow-ups: TTL estimate on Auto, hog ↔ chart link, export label ----------
