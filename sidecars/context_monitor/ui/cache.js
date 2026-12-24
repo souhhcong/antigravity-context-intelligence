@@ -130,6 +130,69 @@ function renderWasteHint(snap) {
   }
 }
 
+const DROP_NAMES = {
+  ttl_expired: 'TTL expired',
+  likely_ttl_expired: 'Likely TTL expired',
+  cache_evicted: 'Evicted early?',
+  cache_miss: 'Cause unknown',
+  prefix_mutated: 'Prefix changed',
+};
+const DROPS_SHOWN = 8;
+
+/** The Cache drops row's list: the costliest drops, each opening its turn in History. */
+function renderDropsList(snap) {
+  const rowEl = $('kv-drops-row');
+  const listEl = $('drops-list');
+  if (!rowEl || !listEl) return;
+  const drops = (snap?.turns || [])
+    .filter((t) => isCacheDrop(t) && !t.isCheckpoint)
+    .sort((a, b) => (b.missedCacheTokens || 0) - (a.missedCacheTokens || 0) || b.turn - a.turn);
+  // Counts can come without their turns: nothing to list then.
+  rowEl.disabled = !drops.length;
+  const open = drops.length > 0 && state.dropsOpen;
+  rowEl.setAttribute('aria-expanded', String(open));
+  listEl.innerHTML = '';
+  listEl.classList.toggle('hidden', !open);
+  if (!open) return;
+
+  const manyModels = new Set((snap.turns || []).map((t) => t.modelName).filter(Boolean)).size > 1;
+  for (const t of drops.slice(0, DROPS_SHOWN)) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'waste-row';
+    row.dataset.turn = String(t.turn);
+    const mutated = t.cacheEvent === 'prefix_mutated';
+    const cause = (mutated ? cacheBreakTitle(t.cacheBreak) : cacheDropTag(t)) || DROP_NAMES[t.cacheEvent];
+    row.title = [cause, manyModels ? t.modelName : '', `Show T${t.turn} in History`].filter(Boolean).join(' · ');
+
+    const dot = document.createElement('span');
+    dot.className = 'waste-dot';
+    dot.dataset.reason = mutated ? 'drop-mutated' : 'drop';
+
+    const name = document.createElement('span');
+    name.className = 'waste-name';
+    name.textContent = (mutated && t.cacheBreak?.label) || DROP_NAMES[t.cacheEvent];
+
+    const tag = document.createElement('span');
+    tag.className = 'waste-tag num';
+    tag.textContent = `T${t.turn}`;
+
+    const tok = document.createElement('span');
+    tok.className = 'waste-tok num';
+    tok.textContent = t.missedCacheTokens > 0 ? fmtTok(t.missedCacheTokens) : '—';
+
+    row.append(dot, name, tag, tok);
+    row.addEventListener('click', () => jumpToTurn(t.turn));
+    listEl.appendChild(row);
+  }
+  if (drops.length > DROPS_SHOWN) {
+    const more = document.createElement('div');
+    more.className = 'waste-more num';
+    more.textContent = `+${drops.length - DROPS_SHOWN} smaller, marked in History`;
+    listEl.appendChild(more);
+  }
+}
+
 /** Open History with turn number `n` selected, so its detail names what it added. */
 function jumpToTurn(n) {
   const snap = state.snapshot;
@@ -429,7 +492,7 @@ function renderCacheTTL(snap = state.snapshot) {
       textEl.textContent = text;
       const ttlWrap = textEl.parentElement;
       if (ttlWrap) {
-        ttlWrap.title = formatTtlTooltip(m.ttl, manualMs, cacheModelLabel(m, snap));
+        ttlWrap.title = m.compacted ? 'Cache reset after compact' : formatTtlTooltip(m.ttl, manualMs, cacheModelLabel(m, snap));
       }
     }
     return;
@@ -511,13 +574,14 @@ function renderCacheSection(snap) {
       ttlVal.append(ttlDot, ttlText);
       head.append(nameWrap, ttlVal);
 
-      const sub = document.createElement('div');
-      sub.className = 'cache-model-sub';
-      sub.textContent = m.compacted
-        ? 'Reset after compact'
-        : `${fmtTok(m.cachedPrefix)} cached (${Math.round((m.cacheRate || 0) * 100)}%) · ${fmtTok(m.newInput)} new`;
-
-      block.append(head, sub);
+      block.append(head);
+      // A compacted model's row already reads "Reset".
+      if (!m.compacted) {
+        const sub = document.createElement('div');
+        sub.className = 'cache-model-sub';
+        sub.textContent = `${fmtTok(m.cachedPrefix)} cached (${Math.round((m.cacheRate || 0) * 100)}%) · ${fmtTok(m.newInput)} new`;
+        block.append(sub);
+      }
       modelsEl.appendChild(block);
     });
   } else {
@@ -578,6 +642,7 @@ function renderCacheSection(snap) {
     dropsRow.classList.add('hidden');
     dropsRow.title = '';
   }
+  renderDropsList(totalDrops > 0 ? snap : null);
 
   updateTtlMenuUI(snap);
   renderCacheTTL(snap);
