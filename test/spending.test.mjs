@@ -57,12 +57,15 @@ test('a small budget reads a session per call until none are pending', (t) => {
 });
 
 test('a transcript that cannot be read is tried again on the next call', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, (t) => {
-  const appDataDirs = fixture(t, [[turn(at(0), 1_000_000)]]);
+  const appDataDirs = fixture(t, [[turn(at(0), 1_000_000)], [turn(at(1), 1_000_000)], [turn(at(2), 1_000_000)]]);
   const file = join(appDataDirs[0], 'brain', '00000000-aaaa-bbbb-cccc-dddddddddddd', '.system_generated', 'logs', 'transcript_full.jsonl');
   chmodSync(file, 0o000);
-  assert.equal(readDailySpending({ appDataDirs, nowMs: NOW, pricing }).total, 0);
+  // It does not use up the one read a call always makes.
+  const pending = [1, 2].map(() => readDailySpending({ appDataDirs, nowMs: NOW, pricing, budgetMs: 0 }).pending);
+  assert.deepEqual(pending, [1, 0]);
+  assert.equal(readDailySpending({ appDataDirs, nowMs: NOW, pricing }).total, 2);
   chmodSync(file, 0o644);
-  assert.equal(readDailySpending({ appDataDirs, nowMs: NOW, pricing }).total, 1);
+  assert.equal(readDailySpending({ appDataDirs, nowMs: NOW, pricing }).total, 3);
 });
 
 test('new prices apply to sessions already read', (t) => {
@@ -115,7 +118,8 @@ test('the pane reads batches once opened, and stops when the tab is left', async
   assert.equal(app.$('spending-days').children[0].children[0].getAttribute('aria-label'), 'Sat, Jun 20: $2.00, Gemini 4 Hydrogen: $2.00');
 });
 
-test('VS Code hides the section', async () => {
-  const { app } = await bootWith([], 'vscode');
-  assert.ok(app.$('sec-spending').classList.contains('hidden'));
+test('the tooltip says whose sessions count: the app in Antigravity, every app in VS Code', async () => {
+  const title = async (host) => (await bootWith([], host)).app.$('spending-toggle').getAttribute('title');
+  assert.match(await title(), /in this app.*CLI sessions are not included/);
+  assert.match(await title('vscode'), /all Antigravity sessions on this computer/);
 });

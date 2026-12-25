@@ -82,7 +82,6 @@ export function readDailySpending({ appDataDirs = findAppDataDirs(), budgetMs = 
         pending += 1;
         continue;
       }
-      read += 1;
       let text = '';
       try {
         text = readFileSync(c.path, 'utf-8');
@@ -90,6 +89,7 @@ export function readDailySpending({ appDataDirs = findAppDataDirs(), budgetMs = 
         // Deleted, or locked for a moment: not remembered, so the next call tries again.
         continue;
       }
+      read += 1;
       entry = { key, days: costByDay(parseTranscript(text, c.size, c.mtimeMs).turns || [], c.mtimeMs, { overrides }) };
       spendingCache.set(c.path, entry);
     }

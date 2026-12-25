@@ -355,7 +355,7 @@ function buildBridgeScript() {
         if (!entry) return;
         pending.delete(msg.reqId);
         entry.resolve(msg.result || { error: 'No result' });
-      } else if (msg.type === 'fetchContextResult' || msg.type === 'betaConfigResult' || msg.type === 'sessionsResult') {
+      } else if (msg.type === 'fetchContextResult' || msg.type === 'betaConfigResult' || msg.type === 'sessionsResult' || msg.type === 'pastSessionsResult') {
         const entry = pending.get(msg.reqId);
         if (!entry) return;
         pending.delete(msg.reqId);
@@ -445,6 +445,10 @@ function buildBridgeScript() {
             else vscode.postMessage({ type: 'betaConfig', reqId, method, body });
             return;
           }
+          if (pathname === '/api/failures' || pathname === '/api/spending') {
+            vscode.postMessage({ type: 'pastSessions', reqId, path: pathname });
+            return;
+          }
           vscode.postMessage({ type: 'fetchContext', reqId, etag });
         });
       },
@@ -501,6 +505,10 @@ let usageAbort = null;
 // cross-session learning. The active session is served right away; the rest
 // are read a batch per poll instead of blocking a cold load.
 const SIBLING_BUDGET_MS = 25;
+// How long one request of the recurring failures check or the cost chart may
+// read. The page asks again until all sessions are read, so other extensions
+// on this host get their turn in between.
+const PAST_SESSIONS_BUDGET_MS = 50;
 const EMPTY_SNAPSHOT = Object.freeze({ conversationId: '', etag: 'empty', hasData: false });
 
 function activate(context) {
@@ -751,6 +759,24 @@ function activate(context) {
           } catch (err) {
             webviewView.webview.postMessage({
               type: 'sessionsResult',
+              reqId: msg.reqId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+          return;
+        }
+        if (msg && msg.type === 'pastSessions') {
+          try {
+            const parser = await parserReady;
+            const budgetMs = PAST_SESSIONS_BUDGET_MS;
+            const data =
+              msg.path === '/api/spending'
+                ? parser.readDailySpending({ budgetMs, pricing: snapshotPricing(parser) })
+                : parser.findRecurringFailures({ budgetMs });
+            webviewView.webview.postMessage({ type: 'pastSessionsResult', reqId: msg.reqId, data });
+          } catch (err) {
+            webviewView.webview.postMessage({
+              type: 'pastSessionsResult',
               reqId: msg.reqId,
               error: err instanceof Error ? err.message : String(err),
             });
