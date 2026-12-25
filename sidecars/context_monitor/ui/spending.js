@@ -1,7 +1,7 @@
-// The History tab's All-session cost chart (Antigravity only).
+// The History tab's All-session cost chart.
 
 // Read when the section is opened: it needs every recent transcript, which
-// the rest of the pane does not. The sidecar reads a batch per request, so
+// the rest of the pane does not. The host reads a batch per request, so
 // the pane asks again until none are pending.
 const SPENDING_NEXT_MS = 50;
 const SPENDING_MODELS = 3;
@@ -77,9 +77,10 @@ async function readSpending() {
   await ask();
 }
 
-if (window.sidecar?.host !== 'vscode') {
-  $('sec-spending').classList.remove('hidden');
-  spendingToggle.addEventListener('click', readSpending);
-  // Coming back to the tab reads again: sessions grow while the pane is open.
-  $('tabbtn-history').addEventListener('click', readSpending);
+// The extension reads every Antigravity app's sessions; the sidecar only its own app's.
+if (window.sidecar?.host === 'vscode') {
+  spendingToggle.title = 'Estimated cost of all Antigravity sessions on this computer, subagents included, at the prices the Cost section uses.';
 }
+spendingToggle.addEventListener('click', readSpending);
+// Coming back to the tab reads again: sessions grow while the pane is open.
+$('tabbtn-history').addEventListener('click', readSpending);

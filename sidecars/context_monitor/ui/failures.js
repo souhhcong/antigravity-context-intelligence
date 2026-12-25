@@ -1,7 +1,7 @@
-// The recurring failures check under Settings (Antigravity only).
+// The recurring failures check under Settings.
 
 // Off until the user turns it on: it reads every recent transcript, which
-// nothing else in the pane does. The sidecar reads a batch per request, so
+// nothing else in the pane does. The host reads a batch per request, so
 // the pane asks again until none are pending.
 const FAILURE_CHECK_KEY = 'agy-ctx-failure-check';
 const FAILURE_NEXT_MS = 100;
@@ -12,7 +12,7 @@ let failureTimer = 0;
 let failureGen = 0;
 
 function failureCheckOn() {
-  return window.sidecar?.host !== 'vscode' && storageGet(FAILURE_CHECK_KEY) === '1';
+  return storageGet(FAILURE_CHECK_KEY) === '1';
 }
 
 function setFailureStatus(text, failed = false) {
@@ -85,15 +85,12 @@ async function checkFailures() {
   await ask();
 }
 
-if (window.sidecar?.host !== 'vscode') {
-  $('sec-failures').classList.remove('hidden');
-  failureCheckBox.checked = failureCheckOn();
-  failureCheckBox.addEventListener('change', () => {
-    storageSet(FAILURE_CHECK_KEY, failureCheckBox.checked ? '1' : '0');
-    $('failure-list').textContent = '';
-    setFailureStatus(failureCheckBox.checked ? 'Checking…' : '');
-    checkFailures();
-  });
-  // Opening Settings looks again: sessions grow while the pane is open.
-  for (const id of ['tabbtn-settings', 'empty-settings']) $(id).addEventListener('click', checkFailures);
-}
+failureCheckBox.checked = failureCheckOn();
+failureCheckBox.addEventListener('change', () => {
+  storageSet(FAILURE_CHECK_KEY, failureCheckBox.checked ? '1' : '0');
+  $('failure-list').textContent = '';
+  setFailureStatus(failureCheckBox.checked ? 'Checking…' : '');
+  checkFailures();
+});
+// Opening Settings looks again: sessions grow while the pane is open.
+for (const id of ['tabbtn-settings', 'empty-settings']) $(id).addEventListener('click', checkFailures);

@@ -235,6 +235,20 @@ test('installed extension activates and shows the latest session on this OS', as
   onPage({ data: { type: 'sessionsResult', reqId: sessionsOut.reqId, data: { current: ID, pinned: ID, sessions: [] } } });
   assert.deepEqual(await (await sessionsPending).json(), { current: ID, pinned: ID, sessions: [] });
 
+  // ...and the recurring failures check and the cost chart to theirs.
+  for (const path of ['/api/failures', '/api/spending']) {
+    const asked = page.sidecar.fetch(path, { method: 'GET' });
+    const request = toHost.at(-1);
+    assert.deepEqual({ ...request, reqId: 0 }, { type: 'pastSessions', reqId: 0, path });
+    await send(request);
+    const answer = await waitFor(() => posted.find((m) => m.type === 'pastSessionsResult' && m.reqId === request.reqId), path);
+    assert.equal(answer.error, undefined);
+    onPage({ data: answer });
+    assert.equal((await (await asked).json()).pending, 0);
+  }
+  const { days } = posted.findLast((m) => m.type === 'pastSessionsResult').data;
+  assert.equal(days.length, 14);
+
   // 6. The open command focuses the view.
   await calls.commands.get('antigravityContextMonitor.open')();
   assert.deepEqual(calls.executed, ['antigravityContextMonitor.view.focus']);

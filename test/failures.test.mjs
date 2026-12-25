@@ -106,7 +106,7 @@ const FOUND = {
 };
 
 /** Boots the pane on a host whose /api/failures gives `replies` in turn (the last one repeats). */
-async function bootWith(replies, { storage, host } = {}) {
+async function bootWith(replies, { storage } = {}) {
   let asked = 0;
   const copied = [];
   const fetch = async (url) => {
@@ -115,7 +115,7 @@ async function bootWith(replies, { storage, host } = {}) {
     asked += 1;
     return { ok: Boolean(reply), status: reply ? 200 : 500, json: async () => structuredClone(reply) };
   };
-  const app = await bootApp({ storage, extraWindow: { sidecar: { fetch, host }, navigator: { clipboard: { writeText: async (s) => copied.push(s) } } } });
+  const app = await bootApp({ storage, extraWindow: { sidecar: { fetch }, navigator: { clipboard: { writeText: async (s) => copied.push(s) } } } });
   const turn = async (on) => {
     app.$('failure-check').checked = on;
     app.$('failure-check').dispatchEvent({ type: 'change' });
@@ -129,7 +129,6 @@ test('Settings reads past sessions only once turned on, follows the batches, and
   app.$('tabbtn-settings').click();
   await flush();
   assert.equal(asked(), 0, 'off by default');
-  assert.ok(!app.$('sec-failures').classList.contains('hidden'));
 
   await turn(true);
   assert.equal(app.store.get('agy-ctx-failure-check'), '1');
@@ -150,7 +149,7 @@ test('Settings reads past sessions only once turned on, follows the batches, and
   assert.equal(asked(), 2);
 });
 
-test('Settings says when nothing recurs or the check fails, and hides it in VS Code', async () => {
+test('Settings says when nothing recurs or the check fails', async () => {
   const storage = { 'agy-ctx-failure-check': '1' };
   const open = async (replies, opts) => {
     const booted = await bootWith(replies, opts);
@@ -160,7 +159,4 @@ test('Settings says when nothing recurs or the check fails, and hides it in VS C
   };
   assert.equal((await open([{ ...FOUND, failures: [] }], { storage })).app.$('failure-status').textContent, 'Nothing recurring in the last 30 days.');
   assert.equal((await open([null], { storage })).app.$('failure-status').textContent, 'Couldn’t check past sessions.');
-  const vscode = await open([FOUND], { storage, host: 'vscode' });
-  assert.ok(vscode.app.$('sec-failures').classList.contains('hidden'));
-  assert.equal(vscode.asked(), 0);
 });

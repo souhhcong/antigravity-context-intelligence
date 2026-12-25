@@ -115,7 +115,8 @@ test('the pane reads batches once opened, and stops when the tab is left', async
   assert.equal(app.$('spending-days').children[0].children[0].getAttribute('aria-label'), 'Sat, Jun 20: $2.00, Gemini 4 Hydrogen: $2.00');
 });
 
-test('VS Code hides the section', async () => {
-  const { app } = await bootWith([], 'vscode');
-  assert.ok(app.$('sec-spending').classList.contains('hidden'));
+test('the tooltip says whose sessions count: the app in Antigravity, every app in VS Code', async () => {
+  const title = async (host) => (await bootWith([], host)).app.$('spending-toggle').getAttribute('title');
+  assert.match(await title(), /in this app.*CLI sessions are not included/);
+  assert.match(await title('vscode'), /all Antigravity sessions on this computer/);
 });
