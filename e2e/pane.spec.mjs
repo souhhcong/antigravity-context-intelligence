@@ -59,14 +59,23 @@ test('All-session cost adds up every session once its section is opened', async 
 
   await page.locator('#spending-toggle').click();
   await expect(page.locator('#spending-meta')).toHaveText(/^~?\$\d.* · 14d$/);
-  await expect(page.locator('.spend-day')).toHaveCount(14);
-  await expect(page.getByRole('img', { name: /: ~?\$/ }).first()).toBeAttached();
+  await expect(page.locator('.spend-col')).toHaveCount(14);
+  await expect(page.locator('#spending-picked')).toHaveText('Most expensive sessions');
 
   await page.locator('.spend-col').last().hover();
   await expect(page.locator('#cm-tip')).toContainText(/\w{3}, \w{3} \d+: /);
 
+  await page.locator('#spending-days').press('ArrowRight');
+  await expect(page.locator('#spending-picked')).toHaveText(/: nothing spent$/);
+  await page.locator('#spending-days').press('Escape');
+
   await page.locator('#spending-toggle').click();
   await expect(page.locator('#sec-spending-body')).toBeHidden();
+
+  await page.locator('#spending-toggle').click();
+  await page.locator('#spending-sessions').getByRole('button', { name: new RegExp(TITLES.multiModel.slice(0, 20)) }).click();
+  await expect(page.locator('#tab-overview')).toBeVisible();
+  await expect(page.locator('#session-label')).toHaveText(TITLES.multiModel);
 });
 
 /** The picker entry whose title line is `title` ("Follow current session" shows it as a subtitle). */

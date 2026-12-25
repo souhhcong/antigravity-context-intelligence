@@ -44,6 +44,35 @@ test('each turn is priced on the local day it ran, across sessions', (t) => {
   assert.equal(r.days[13].models.length, 1);
 });
 
+const idOf = (i) => `${String(i).padStart(8, '0')}-aaaa-bbbb-cccc-dddddddddddd`;
+const prompt = (ms, content) => ({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: new Date(ms).toISOString(), content });
+const sentBy = (ms, id) => ({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM', created_at: new Date(ms).toISOString(), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=${id} priority=high content=Go\n</SYSTEM_MESSAGE>` });
+
+test('the most expensive sessions are named, with subagents counted under the session that started them', (t) => {
+  const appDataDirs = fixture(t, [
+    [prompt(at(1), 'Main task'), turn(at(1), 1_000_000), turn(at(0), 1_000_000)],
+    [sentBy(at(1), idOf(0)), turn(at(1), 2_000_000)],
+    [sentBy(at(1), idOf(1)), turn(at(1), 4_000_000)],
+    [prompt(at(1), 'Other task'), turn(at(1), 3_000_000)],
+    // Its parent was last active before these days, and the next one's is gone.
+    [sentBy(at(0), idOf(6)), turn(at(0), 500_000)],
+    [sentBy(at(0), idOf(99)), turn(at(0), 250_000)],
+    [prompt(at(30), 'Old task'), turn(at(30), 9_000_000)],
+  ]);
+  const r = readDailySpending({ appDataDirs, nowMs: NOW, pricing });
+  const names = (list) => list.map((s) => [s.title || s.id, s.cost]);
+  assert.deepEqual(names(r.sessions), [['Main task', 8], ['Other task', 3], ['Old task', 0.5], [idOf(5), 0.25]]);
+  assert.deepEqual(names(r.days[12].sessions), [['Main task', 7], ['Other task', 3]]);
+  assert.deepEqual(names(r.days[13].sessions), [['Main task', 1], ['Old task', 0.5], [idOf(5), 0.25]]);
+  assert.equal(r.sessions[0].id, idOf(0));
+});
+
+test('sessions that name each other as sender are still counted once', (t) => {
+  const appDataDirs = fixture(t, [[sentBy(at(0), idOf(1)), turn(at(0), 1_000_000)], [sentBy(at(0), idOf(0)), turn(at(0), 1_000_000)]]);
+  const { sessions } = readDailySpending({ appDataDirs, nowMs: NOW, pricing });
+  assert.equal(sessions.reduce((sum, s) => sum + s.cost, 0), 2);
+});
+
 test('the total matches what each session shows as its own cost', (t) => {
   const appDataDirs = fixture(t, [[turn(at(3), 120_000, 900), turn(at(2), 150_000, 400)], [turn(at(2), 40_000, 7_000)]]);
   const own = [0, 1].map((i) => readContextSnapshot(`${String(i).padStart(8, '0')}-aaaa-bbbb-cccc-dddddddddddd`, { appDataDirs, pricing }).cost.total);
@@ -95,9 +124,9 @@ async function bootWith(replies, host) {
 }
 
 test('the pane reads batches once opened, and stops when the tab is left', async () => {
-  const day = { date: '2026-06-20', cost: 2, models: [{ name: 'Gemini 4 Hydrogen', cost: 2 }] };
+  const day = { date: '2026-06-20', cost: 2, models: [{ name: 'Gemini 4 Hydrogen', cost: 2 }], sessions: [{ id: idOf(1), title: 'Today only', cost: 2 }] };
   const batch = { pending: 3, days: [] };
-  const replies = [null, batch, batch, { pending: 0, estimated: false, total: 2, days: [day] }];
+  const replies = [null, batch, batch, { pending: 0, estimated: false, total: 2, days: [day], sessions: [{ id: idOf(1), title: 'Main task', cost: 2 }] }];
   const { app, click, next, status } = await bootWith(replies);
   assert.equal(replies.length, 4, 'nothing is read while closed');
   await click('spending-toggle');
@@ -115,7 +144,19 @@ test('the pane reads batches once opened, and stops when the tab is left', async
   await click('tabbtn-history');
   assert.equal(app.$('spending-meta').textContent, '$2.00 · 1d');
   assert.equal(status(), '');
-  assert.equal(app.$('spending-days').children[0].children[0].getAttribute('aria-label'), 'Sat, Jun 20: $2.00, Gemini 4 Hydrogen: $2.00');
+  const chart = app.$('spending-days');
+  const listed = () => app.$('spending-sessions').children.map((row) => row.children.map((c) => c.textContent).join(' '));
+  assert.equal(chart.getAttribute('aria-valuetext'), 'All 1 days');
+  assert.deepEqual(listed(), ['Main task $2.00']);
+
+  const press = (key) => chart.dispatchEvent({ type: 'keydown', key, preventDefault() {} });
+  press('ArrowRight');
+  assert.equal(chart.getAttribute('aria-valuetext'), 'Sat, Jun 20: $2.00, Gemini 4 Hydrogen: $2.00');
+  assert.deepEqual(listed(), ['Today only $2.00']);
+  press('Escape');
+  assert.deepEqual(listed(), ['Main task $2.00']);
+  chart.children[0].click();
+  assert.equal(app.$('spending-picked').textContent, 'Sat, Jun 20: $2.00');
 });
 
 test('the tooltip says whose sessions count: the app in Antigravity, every app in VS Code', async () => {

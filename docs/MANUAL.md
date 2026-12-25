@@ -21,6 +21,7 @@ Back to [README](../README.md).
 - **Category breakdown** — Sorted largest-first across **Assistant**, **Thinking**, **Files**, **Terminal**, **Skills**, **Web**, **MCP tools**, **System prompt**, **Summary** (after `/compact`), **User messages**, and **Free space** with linked hover highlighting.
 - **Turn history** — Per-model sparkline with a clickable legend for Orchestrator sessions.
 - **Top context hogs** — Up to 8 largest file reads, shell outputs, web searches, edits and plans; hover one to find its turn.
+- **All-session cost** — Pick a day to list the five sessions that cost the most on it (without a pick, over all 14 days), and click one to open it. A subagent's cost counts under the session that started it.
 - **Recurring failures** — Turn on **Find recurring failures** under **Settings** to list tool calls that failed the same way at least 3 times across 2 or more sessions in the last 30 days, with how often and when each last happened. It looks for git blocked by the sandbox, broken quotes in inline Python, commands that aren't installed, edits that didn't match the file, and reads of missing files. Click one to copy a suggested rule for `GEMINI.md` or `AGENTS.md`. It reads transcripts on your machine, uses no tokens, and is off by default.
 - **Context ceiling** — Click the window limit to choose **Auto** (where Antigravity compacts on its own, honoring `AGY_CLI_AUTO_COMPACT_OVERRIDE`) or fixed ceilings (`128K`, `200K`, `256K`, `400K`, `512K`, `1M`, `2M`).
 - **Native theme** — Follows Antigravity's light/dark tokens and typography.
