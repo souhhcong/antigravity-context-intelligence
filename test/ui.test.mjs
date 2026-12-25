@@ -1519,6 +1519,12 @@ function costSummary(extra = {}) {
   };
 }
 
+test('the cost tooltip says when the price file could not be used', async () => {
+  const pricingProblem = 'The price file is not valid JSON.';
+  const app = await bootApp({ snapshot: snap({ cost: costSummary({ pricingProblem }) }) });
+  assert.ok(app.$('kv-cost-row').title.endsWith(`\n${pricingProblem}`));
+});
+
 test('the cost section shows estimated cost, cache savings and the delegation split', async () => {
   const app = await bootApp({ snapshot: snap({ cost: costSummary() }) });
   assert.equal(app.$('sec-cost').classList.contains('hidden'), false);

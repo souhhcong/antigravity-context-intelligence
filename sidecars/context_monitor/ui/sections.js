@@ -218,6 +218,7 @@ function renderCost(snap) {
     ...models.map(pricingLine),
     ...qLines,
     cost.estimated ? 'Some rates are estimates. ' + overrideHint : overrideHint,
+    ...(cost.pricingProblem ? [cost.pricingProblem] : []),
   ].join('\n');
   costRow.title = costEl.title;
   if (costMeta) {

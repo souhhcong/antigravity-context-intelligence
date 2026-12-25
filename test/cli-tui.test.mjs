@@ -542,6 +542,9 @@ test('Codex round 2 regressions: beacon transcript fallback, Overview scrolling,
   assert.ok(bottomFrame.includes('Cost & Output'), bottomFrame);
   assert.ok(bottomFrame.includes('above'), bottomFrame);
 
+  scrollState.snapshot = { ...rich, cost: { ...rich.cost, pricingProblem: 'The price file is not valid JSON.' } };
+  assert.ok(renderFrame(scrollState, 80, 60).join('\n').includes('The price file is not valid JSON.'));
+
   handleKey(scrollState, 'home');
   assert.equal(scrollState.overviewScroll, 0);
 

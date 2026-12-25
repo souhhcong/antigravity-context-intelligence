@@ -62,12 +62,22 @@ function pricingRegex(pattern) {
  * @returns {number | null}
  */
 function priceNumber(v) {
+  if (v == null || v === '') return null;
   const n = Number(v);
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 /**
- * Clean a user pricing override: `{ "<model id or fragment>": { input, cachedInput, output } }`
+ * A model id or a name as the pane shows it, in one form: "Gemini 4.5 Pro" and
+ * `gemini-4-5-pro-high` are the same model.
+ * @param {unknown} name
+ */
+function priceKey(name) {
+  return normalizeModelKey(typeof name === 'string' ? name.trim().replace(/[\s._]+/g, '-') : '');
+}
+
+/**
+ * Clean a user pricing override: `{ "<model id, name or fragment>": { input, cachedInput, output } }`
  * ($ per million tokens). Entries without a valid `input` and `output` are dropped;
  * `cachedInput` defaults to 10% of `input`.
  * @param {any} raw The parsed pricing.json.
@@ -78,7 +88,7 @@ export function normalizePricingOverrides(raw) {
   const out = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   for (const [name, val] of Object.entries(raw)) {
-    const key = normalizeModelKey(name);
+    const key = priceKey(name);
     if (!key || !val || typeof val !== 'object') continue;
     const input = priceNumber(val.input);
     const output = priceNumber(val.output);
@@ -99,8 +109,9 @@ export function normalizePricingOverrides(raw) {
 export function resolveModelPricing(rawModel, overrides = {}) {
   const key = normalizeModelKey(rawModel);
   const keys = Object.keys(overrides || {}).sort((a, b) => b.length - a.length);
+  const named = priceKey(rawModel);
   for (const k of keys) {
-    if (key && (key === k || key.includes(k))) return { ...overrides[k], source: 'override', estimated: false };
+    if (named && named.includes(priceKey(k) || k)) return { ...overrides[k], source: 'override', estimated: false };
   }
   for (const row of DEFAULT_MODEL_PRICING) {
     if (pricingRegex(row.match).test(key)) {
@@ -265,13 +276,20 @@ export function computeCostSummary(turns = [], { overrides = {} } = {}) {
   };
 }
 
-let pricingFileCache = { path: '', sig: '', overrides: {} };
+/** @typedef {{ path: string, sig: string, data: any, overrides: PricingOverrides, problem: string }} PricingFile */
+
+/** @returns {PricingFile} */
+const noPricingFile = () => ({ path: '', sig: '', data: null, overrides: {}, problem: '' });
+let pricingFileCache = noPricingFile();
 
 /**
- * Pricing overrides from `$AGY_CTX_PRICING_FILE`, else
+ * The user's price file: `$AGY_CTX_PRICING_FILE`, else
  * `~/.gemini/context-monitor-pricing.json` (re-read only when it changes).
+ * People edit it by hand, so `problem` says what in it could not be used.
+ * @param {{ env?: NodeJS.ProcessEnv, home?: string }} [opts]
+ * @returns {PricingFile}
  */
-export function loadPricingOverrides({ env = process.env, home = homedir() } = {}) {
+export function readPricingFile({ env = process.env, home = homedir() } = {}) {
   const path = env.AGY_CTX_PRICING_FILE || join(home, '.gemini', 'context-monitor-pricing.json');
   let sig = '';
   try {
@@ -279,17 +297,51 @@ export function loadPricingOverrides({ env = process.env, home = homedir() } = {
     // mtime alone can stay the same across a quick rewrite (coarse timestamps on Windows).
     sig = `${st.mtimeMs}:${st.size}:${st.ctimeMs}`;
   } catch {
-    return {};
+    return noPricingFile();
   }
-  if (pricingFileCache.path === path && pricingFileCache.sig === sig) return pricingFileCache.overrides;
-  let overrides = {};
+  if (pricingFileCache.path === path && pricingFileCache.sig === sig) return pricingFileCache;
+  let text = '';
   try {
-    overrides = normalizePricingOverrides(JSON.parse(readFileSync(path, 'utf-8')));
+    // Some Windows editors start the file with a byte order mark.
+    text = readFileSync(path, 'utf-8').replace(/^\ufeff/, '').trim();
   } catch {
-    overrides = {};
+    // Not remembered: it may only be locked for a moment.
+    return { ...noPricingFile(), problem: "The price file can't be read, so its prices are not used." };
   }
-  pricingFileCache = { path, sig, overrides };
-  return overrides;
+  let data = null;
+  let problem = '';
+  try {
+    data = text ? JSON.parse(text) : null;
+    problem = unusablePrices(data);
+  } catch {
+    problem = 'The price file is not valid JSON (often a comment or an extra comma), so its prices are not used.';
+  }
+  pricingFileCache = { path, sig, data, overrides: normalizePricingOverrides(data), problem };
+  return pricingFileCache;
+}
+
+/**
+ * Which prices in the file were dropped, '' if none.
+ * @param {any} data
+ */
+function unusablePrices(data) {
+  if (data == null) return '';
+  if (typeof data !== 'object' || Array.isArray(data)) return 'The price file must be a JSON object, so its prices are not used.';
+  // `quota` holds budgets, and text is a note rather than a price.
+  const dropped = Object.keys(data).filter(
+    (name) => name !== 'quota' && typeof data[name] !== 'string' && !Object.keys(normalizePricingOverrides({ [name]: data[name] })).length,
+  );
+  if (!dropped.length) return '';
+  const more = dropped.length > 1 ? ` and ${dropped.length - 1} more` : '';
+  return `The price file has no usable price for "${dropped[0].slice(0, 40)}"${more}: input and output must both be numbers.`;
+}
+
+/**
+ * Pricing overrides from the user's price file.
+ * @param {{ env?: NodeJS.ProcessEnv, home?: string }} [opts]
+ */
+export function loadPricingOverrides(opts) {
+  return readPricingFile(opts).overrides;
 }
 
 /**
@@ -302,5 +354,5 @@ export function pricingSignature(pricing) {
 }
 
 onClearParserCaches(() => {
-  pricingFileCache = { path: '', sig: '', overrides: {} };
+  pricingFileCache = noPricingFile();
 });

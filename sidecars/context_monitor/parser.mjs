@@ -42,7 +42,7 @@ export { extractConversationTitle, iterateRecentConversations, listRecentConvers
 export { findRecurringFailures } from './parser/failures.mjs';
 export { COMPACTION_ROI_WINDOW } from './parser/trackers.mjs';
 export { BEHAVIORAL_MULTIPLIER, buildCompactionLearning, clampCompactionPlan, classifyTaskMix, computeContextGrowth, computeReadAmplification, cycleCost, estimateTurnsToTarget, learnCompactionParams, planCompaction } from './parser/compaction.mjs';
-export { computeCostSummary, loadPricingOverrides, normalizePricingOverrides, resolveModelPricing } from './parser/pricing.mjs';
+export { computeCostSummary, loadPricingOverrides, normalizePricingOverrides, readPricingFile, resolveModelPricing } from './parser/pricing.mjs';
 export { analyzeTranscriptSteps, parseTranscript } from './parser/analyze.mjs';
 export { readDailySpending } from './parser/spending.mjs';
 export { selectLearningCandidates } from './parser/learning.mjs';

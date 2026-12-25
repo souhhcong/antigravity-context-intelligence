@@ -36,7 +36,16 @@ Back to [README](../README.md).
 
 ## Cost & Subagents
 
-- **Cost & savings** — Estimated session cost, cache savings, and Orchestrator delegation savings. Override rates (USD per million tokens) in `~/.gemini/context-monitor-pricing.json` or the file named by `AGY_CTX_PRICING_FILE`.
+- **Cost & savings** — Estimated session cost, cache savings, and Orchestrator delegation savings. Override rates (USD per million tokens) in `~/.gemini/context-monitor-pricing.json` or the file named by `AGY_CTX_PRICING_FILE`. Name each model by its id, by the name the pane shows, or by a part of either; `cachedInput` is optional (10% of `input`):
+
+  ```json
+  {
+    "Gemini 4 Hydrogen": { "input": 1.5, "cachedInput": 0.15, "output": 9 },
+    "opus": { "input": 5, "output": 25 }
+  }
+  ```
+
+  If a price can't be used, hovering **Est. cost** says why.
 - **Quota** — Overview shows the 5h or weekly window closest to running out: what is left, when it resets, and where your average pace since the window opened leads (`on pace for ~80%`, or `runs out in ~3h` if that comes before the reset). Hover it for both windows. **Est. cost** also gives the session's share of each window, except for a window the session outlasted.
 - **Subagents** — A rollup of `invoke_subagent` children (tokens, cache %, cost) kept apart from the parent's context bar. Rollups past 24 children say which totals are partial; children that start on an inherited context of 150K+ or run 72+ turns are flagged.
 

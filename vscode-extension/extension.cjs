@@ -645,6 +645,7 @@ function activate(context) {
       const snap = parser.readContextSnapshot(session.id, {
         etag,
         pricing: snapshotPricing(parser),
+        pricingProblem: parser.readPricingFile?.().problem || '',
         siblingBudgetMs: Math.max(0, SIBLING_BUDGET_MS - (performance.now() - startMs)),
       });
       if (snap.unchanged && sameSession) {
