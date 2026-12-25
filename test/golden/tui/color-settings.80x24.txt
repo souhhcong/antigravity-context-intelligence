@@ -21,4 +21,4 @@
       ⎋[2mUnlock the context-intelligence skill local CLI.⎋[0m
 
 ⎋[90m────────────────────────────────────────────────────────────────────────────────⎋[0m
-⎋[2m1-4 tabs · ↑↓ select · Space toggle · s sessions · c cost · ? help · r refresh …⎋[0m
+⎋[2m1-4 tabs · ↑↓ select · Space toggle · s sessions · c cost · ? help · q quit⎋[0m

@@ -21,4 +21,4 @@ Status                                                       ● Warm · ~4:15 l
 TTL                                                         ~5m learned (6 gaps)
 ↓ 12 more · j/k or ↑↓ scroll
 ────────────────────────────────────────────────────────────────────────────────
-1-4 tabs · ↑↓ scroll · w waste · u subagents · s sessions · c cost · ? help · r…
+1-4 tabs · w waste · u subagents · s sessions · c cost · ? help · q quit

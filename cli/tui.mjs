@@ -1445,6 +1445,30 @@ function renderCostItems(state) {
   return { items, activeIdx: firstSession + state.costCursor };
 }
 
+/** @type {Record<string, string[]>} */
+const TAB_HINTS = {
+  overview: ['↑↓ scroll', 'w waste', 'u subagents'],
+  history: ['←→ scrub', '↑↓ scroll', 'm model'],
+  cache: ['←→ bin', '↑↓ scroll', 'm model'],
+  settings: ['↑↓ select', 'Space toggle'],
+};
+
+/**
+ * The keys in the footer. In a narrow terminal the least needed go first, so
+ * the way to help and out of the view stays on screen.
+ * @param {string} tab
+ * @param {number} width
+ */
+function footerHints(tab, width) {
+  const own = TAB_HINTS[tab] || [];
+  let hints = ['1-4 tabs', ...own, 's sessions', 'c cost', '? help', 'r refresh', 'q quit'];
+  for (const drop of ['r refresh', '↑↓ scroll', 'c cost', 's sessions', ...[...own].reverse()]) {
+    if (visibleLen(hints.join(' · ')) <= width) break;
+    hints = hints.filter((h) => h !== drop);
+  }
+  return hints.join(' · ');
+}
+
 /**
  * @param {TuiState} state
  * @param {number} [cols]
@@ -1487,7 +1511,7 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
 
   // Header row 1
   const modeBadge =
-    state.followSource === 'pinned'
+    state.followSource === 'pinned' || state.pinnedConvId
       ? paint('PIN', ANSI.yellow, c)
       : state.followSource === 'beacon-cwd' || state.followSource === 'beacon-recent'
         ? paint('AUTO·CLI', ANSI.green, c)
@@ -1550,6 +1574,12 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
       'tmux display-popup -E -w 85% -h 85% "node .../cli/tui.mjs"',
     ];
     bodyLines = renderOverlayBox('Keybindings (? or Esc to close)', helpItems, w, bodyHeight, c, 0);
+  } else if (state.pinnedConvId && !state.resolvedConvId && state.tab !== 'settings') {
+    bodyLines = [
+      '',
+      padVisible(paint(`Session ${sanitizeTerminalText(state.pinnedConvId)} was not found.`, ANSI.bold, c), w, 'center'),
+      padVisible(paint('Press [s] to select a session or go back to Auto.', ANSI.dim, c), w, 'center'),
+    ];
   } else if (!snap?.hasData && state.tab !== 'settings') {
     bodyLines = [
       '',
@@ -1571,21 +1601,9 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
     paddedBody.push(padVisible(bodyLines[i] || '', w));
   }
 
-  // Footer
-  const tabHint =
-    state.tab === 'overview'
-      ? '↑↓ scroll · w waste · u subagents'
-      : state.tab === 'history'
-        ? '←→ scrub · ↑↓ scroll · m model'
-        : state.tab === 'cache'
-          ? '←→ bin · ↑↓ scroll · m model'
-          : '↑↓ select · Space toggle';
   const cleanFlash = sanitizeTerminalText(state.statusFlash || '');
   const flash = cleanFlash ? `${paint(cleanFlash, ANSI.green, c)} · ` : '';
-  const footer = padVisible(
-    `${flash}${paint(`1-4 tabs · ${tabHint} · s sessions · c cost · ? help · r refresh · q quit`, ANSI.dim, c)}`,
-    w,
-  );
+  const footer = padVisible(`${flash}${paint(footerHints(state.tab, w - visibleLen(flash)), ANSI.dim, c)}`, w);
 
   return [header1, header2, divider, ...paddedBody, divider, footer];
 }

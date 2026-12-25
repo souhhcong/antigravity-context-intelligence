@@ -21,4 +21,4 @@ Term      25K  npm test
 
 
 ────────────────────────────────────────────────────────────────────────────────
-1-4 tabs · ←→ scrub · ↑↓ scroll · m model · s sessions · c cost · ? help · r re…
+1-4 tabs · ←→ scrub · m model · s sessions · c cost · ? help · q quit

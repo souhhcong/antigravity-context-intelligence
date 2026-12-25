@@ -21,4 +21,4 @@
 ⎋[2mCached / New⎋[0m                                                          210K / 50K
 ⎋[2m↓ 10 more · j/k or ↑↓ scroll⎋[0m
 ⎋[90m────────────────────────────────────────────────────────────────────────────────⎋[0m
-⎋[2m1-4 tabs · ↑↓ scroll · w waste · u subagents · s sessions · c cost · ? help · r…⎋[0m
+⎋[2m1-4 tabs · w waste · u subagents · s sessions · c cost · ? help · q quit⎋[0m

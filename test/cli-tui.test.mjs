@@ -749,3 +749,31 @@ test('Codex round 4 regressions: History independent scroll, --app beacon filter
   assert.ok(cpFrame.includes('(estimated)'), cpFrame);
   assert.ok(cpFrame.includes('150K -> 20K'), cpFrame);
 });
+
+test('the footer keeps help and quit on screen in narrow terminals', () => {
+  for (const tab of ['overview', 'history', 'cache', 'settings']) {
+    for (const cols of [30, 40, 60, 80, 90, 120]) {
+      const state = createInitialState({ color: false, tab });
+      const footer = renderFrame(state, cols, 16).at(-1) ?? '';
+      assert.match(footer, /^1-4 tabs · (?:.* · )?\? help · (?:r refresh · )?q quit *$/, `${tab} at ${cols}`);
+    }
+  }
+  const saved = createInitialState({ color: false, tab: 'settings' });
+  saved.statusFlash = 'Ceiling: 256K';
+  assert.match(renderFrame(saved, 60, 16).at(-1) ?? '', /^Ceiling: 256K · 1-4 tabs · .*q quit *$/);
+});
+
+test('a pinned session that does not exist says so instead of waiting', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-tui-missing-'));
+  try {
+    const id = 'deadbeef-0000-4000-8000-000000000000';
+    const state = createInitialState({ color: false, conversation: id });
+    pollSnapshot(state, { appDataDirs: [root], home: root, env: { AGY_CTX_DISABLE_USAGE: '1' } });
+    const frame = renderFrame(state, 80, 16).join('\n');
+    assert.match(frame, /\[PIN\]/);
+    assert.ok(frame.includes(`Session ${id} was not found.`), frame);
+    assert.ok(!frame.includes('Waiting for'), frame);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
