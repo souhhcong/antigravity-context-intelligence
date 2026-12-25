@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // @ts-check
 import { readFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ID_RE } from '../sidecars/context_monitor/parser/transcript.mjs';
 import {
@@ -33,6 +33,7 @@ import {
   fmtUsd,
   cliUsage,
   HELP_FLAG,
+  hookTempDir,
   nonEmpty,
   parseCliFlags,
   isDirectEntrypoint,
@@ -195,7 +196,7 @@ function loadPersistedAccountUsage(env = process.env) {
   if (env.AGY_CTX_USAGE_CACHE) candidates.push(env.AGY_CTX_USAGE_CACHE);
   if (env.AGY_CTX_HOOK_STATE_DIR) candidates.push(join(env.AGY_CTX_HOOK_STATE_DIR, 'account-usage.json'));
   if (env.PLUGIN_DATA) candidates.push(join(env.PLUGIN_DATA, 'hooks', 'account-usage.json'));
-  candidates.push(join(tmpdir(), 'agy-context-monitor-hooks', 'account-usage.json'));
+  candidates.push(join(hookTempDir(), 'account-usage.json'));
   for (const file of candidates) {
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8'));

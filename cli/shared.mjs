@@ -1,7 +1,7 @@
 // @ts-check
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { effectiveContextLimit } from '../sidecars/context_monitor/parser/models.mjs';
@@ -737,6 +737,15 @@ export function atomicWriteJson(filePath, data, { pretty = true } = {}) {
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${rand}.tmp`;
   writeFileSync(tmp, pretty ? `${JSON.stringify(data, null, 2)}\n` : JSON.stringify(data), 'utf8');
   renameSync(tmp, filePath);
+}
+
+/**
+ * Where the hooks keep their state without a plugin data folder. One per user:
+ * `/tmp` is shared on Linux, and a folder another user made can't be written.
+ */
+export function hookTempDir() {
+  const uid = process.getuid?.();
+  return join(tmpdir(), `agy-context-monitor-hooks${uid == null ? '' : `-${uid}`}`);
 }
 
 /**

@@ -6,7 +6,7 @@
 // any transcript, so the plugin costs no injected tokens and next to no time.
 import { spawn } from 'node:child_process';
 import { appendFileSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ID_RE, readTranscriptSteps } from '../sidecars/context_monitor/parser/transcript.mjs';
@@ -26,7 +26,7 @@ import { analyzeTranscriptSteps } from '../sidecars/context_monitor/parser/analy
 import { BETA_HOOK_FLAGS, loadBetaConfig } from '../sidecars/context_monitor/parser/beta.mjs';
 import { quotaBalanceForModel, refreshAccountUsage } from '../sidecars/context_monitor/parser/quota.mjs';
 import { readContextSnapshot } from '../sidecars/context_monitor/parser/snapshot.mjs';
-import { atomicWriteJson, fmtPct, fmtTok, isDirectEntrypoint } from '../cli/shared.mjs';
+import { atomicWriteJson, fmtPct, fmtTok, hookTempDir, isDirectEntrypoint } from '../cli/shared.mjs';
 import { evaluateCompactionStatus } from '../skills/context-intelligence/scripts/inspect.mjs';
 import { launchTui } from '../cli/launch-tui.mjs';
 import { startMigration } from '../sidecars/context_monitor/migrate.mjs';
@@ -91,7 +91,7 @@ const USAGE_RETRY_MS = 60_000;
 
 export function hookStateDir({ env = process.env } = {}) {
   if (env.AGY_CTX_HOOK_STATE_DIR) return env.AGY_CTX_HOOK_STATE_DIR;
-  return env.PLUGIN_DATA ? join(env.PLUGIN_DATA, 'hooks') : join(tmpdir(), 'agy-context-monitor-hooks');
+  return env.PLUGIN_DATA ? join(env.PLUGIN_DATA, 'hooks') : hookTempDir();
 }
 
 /**
@@ -128,12 +128,14 @@ export function loadHookState(conversationId, opts = {}) {
  * @param {string} conversationId
  * @param {HookState} state
  * @param {StateOptions} [opts]
+ * @returns {boolean} Whether it was saved.
  */
 export function saveHookState(conversationId, state, opts = {}) {
   try {
     atomicWriteJson(stateFile(conversationId, opts), state, { pretty: false });
+    return true;
   } catch {
-    // State is best effort: a lost write at worst repeats one advisory.
+    return false;
   }
 }
 
@@ -654,7 +656,8 @@ function runHookInner(
     const steps = readTranscriptSteps(found.path, st);
     const snap = analyzeTranscriptSteps(steps, st.size, st.mtimeMs);
     const { output, state: next } = evaluatePreToolUse({ cfg, toolCall: payload.toolCall, snapshot: snap, steps, state, nowMs });
-    if (JSON.stringify(next) !== JSON.stringify(state)) saveHookState(conv, next, stateOpts);
+    // A block that isn't remembered would also block the retry it promises to let through.
+    if (JSON.stringify(next) !== JSON.stringify(state) && !saveHookState(conv, next, stateOpts)) return {};
     return output;
   }
 
@@ -688,7 +691,8 @@ function runHookInner(
     model: activeModel(payload, snapshot),
     nowMs,
   });
-  if (JSON.stringify(next) !== JSON.stringify(state)) saveHookState(conv, next, stateOpts);
+  // Nudges that can't be remembered would come back on every turn.
+  if (JSON.stringify(next) !== JSON.stringify(state) && !saveHookState(conv, next, stateOpts)) return {};
   if (!messages.length) return {};
   const text = `${NUDGE_PREFIX} ${messages.map((m) => m.text).join(`\n\n${NUDGE_PREFIX} `)}`;
   return { injectSteps: [{ systemMessage: { systemMessage: text } }] };

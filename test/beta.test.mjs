@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { repoDir } from './helpers/zip.mjs';
 import { bootApp, flush } from './helpers/dom.mjs';
 import { normalizeFilePath } from '../sidecars/context_monitor/parser/tools.mjs';
@@ -430,6 +430,10 @@ test('PreInvocation end to end: a runaway tool output injects one prefixed syste
 
   const again = spawnSync(process.execPath, [HOOK_SCRIPT, 'PreInvocation'], { input: JSON.stringify(payload), env, encoding: 'utf8' });
   assert.deepEqual(JSON.parse(again.stdout), {});
+
+  // Without a place to remember it, it would come back on every turn: stay quiet.
+  writeFileSync(join(root, 'blocked'), '');
+  assert.deepEqual(runHook(payload, { env: { ...env, PLUGIN_DATA: join(root, 'blocked') } }), {});
 });
 
 // ---------------------------------------------------------------------------
@@ -696,6 +700,16 @@ test('PreToolUse end to end: re-reading a live range is denied once, the retry p
   // Other read tools and other events are untouched.
   const env = envFor(root, { duplicateReadGuard: true });
   assert.deepEqual(runHook({ conversationId: CONV, transcriptPath: path, hookEventName: 'PreToolUse', toolCall: { name: 'list_dir', args: {} } }, { env }), PASS_THROUGH);
+});
+
+test('PreToolUse: a read is not blocked when the block could not be remembered', (t) => {
+  const root = tempRoot(t);
+  const file = join(root, 'a.js');
+  writeFileSync(file, source('A'));
+  const path = readTranscript(root, [{ path: file, result: readResult(readFileSync(file, 'utf8'), { end: 50 }) }]);
+  // A file where the state folder should be: nothing can be saved, whoever runs the test.
+  writeFileSync(join(root, 'plugin-data'), '');
+  for (const attempt of [1, 2]) assert.deepEqual(preToolUse(root, path, file), PASS_THROUGH, `attempt ${attempt}`);
 });
 
 test('PreToolUse end to end: a file changed after the read but before the next turn reads fresh', (t) => {
@@ -996,4 +1010,7 @@ test('bench --beta picks the treatment arm flags; control always runs with all o
   const plan = runBenchmark(parseBenchArgs(['run', '--dry-run', '--beta', 'runawayOutputAlert'])).plan;
   for (const p of plan) assert.deepEqual(p.beta, p.arm === 'control' ? ALL_OFF : only('runawayOutputAlert'));
   assert.equal(hookStateDir({ env: { AGY_CTX_HOOK_STATE_DIR: '/custom', PLUGIN_DATA: '/other' } }), '/custom');
+  // /tmp is shared on Linux: another user's folder can't be written and holds their quota.
+  const uid = process.getuid?.();
+  assert.equal(basename(hookStateDir({ env: {} })), `agy-context-monitor-hooks${uid == null ? '' : `-${uid}`}`);
 });
