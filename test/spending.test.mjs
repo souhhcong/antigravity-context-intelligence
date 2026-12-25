@@ -58,12 +58,15 @@ test('the most expensive sessions are named, with subagents counted under the se
     [sentBy(at(0), idOf(6)), turn(at(0), 500_000)],
     [sentBy(at(0), idOf(99)), turn(at(0), 250_000)],
     [prompt(at(30), 'Old task'), turn(at(30), 9_000_000)],
+    // Started by a subagent of Old task that was last active before these days too.
+    [sentBy(at(0), idOf(8)), turn(at(0), 125_000)],
+    [sentBy(at(20), idOf(6)), turn(at(20), 9_000_000)],
   ]);
   const r = readDailySpending({ appDataDirs, nowMs: NOW, pricing });
   const names = (list) => list.map((s) => [s.title || s.id, s.cost]);
-  assert.deepEqual(names(r.sessions), [['Main task', 8], ['Other task', 3], ['Old task', 0.5], [idOf(5), 0.25]]);
+  assert.deepEqual(names(r.sessions), [['Main task', 8], ['Other task', 3], ['Old task', 0.625], [idOf(5), 0.25]]);
   assert.deepEqual(names(r.days[12].sessions), [['Main task', 7], ['Other task', 3]]);
-  assert.deepEqual(names(r.days[13].sessions), [['Main task', 1], ['Old task', 0.5], [idOf(5), 0.25]]);
+  assert.deepEqual(names(r.days[13].sessions), [['Main task', 1], ['Old task', 0.625], [idOf(5), 0.25]]);
   assert.equal(r.sessions[0].id, idOf(0));
 });
 
