@@ -217,7 +217,7 @@ const openerCache = new Map();
  * @param {TranscriptCandidate} c
  * @returns {string}
  */
-function openingSender(c) {
+export function openingSender(c) {
   const cached = openerCache.get(c.path);
   if (cached && cached.ino === c.ino) return cached.sender;
   let line = '';

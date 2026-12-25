@@ -1867,25 +1867,21 @@ button.waste-row:focus-visible {
   display: flex;
   gap: 2px;
   height: 72px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
   border-bottom: 1px solid var(--cm-border);
 }
 
-.spend-day {
+.spend-col {
   flex: 1 1 0;
   min-width: 0;
-}
-
-.spend-col {
+  cursor: pointer;
   display: flex;
   align-items: flex-end;
   justify-content: center;
   height: 100%;
 }
 
-.spend-col:hover {
+.spend-col:hover,
+.spend-col.is-picked {
   background: var(--cm-hover);
 }
 
@@ -1896,10 +1892,41 @@ button.waste-row:focus-visible {
   background: var(--c-files);
 }
 
+.spend-days.has-pick .spend-col:not(.is-picked) .spend-bar {
+  opacity: 0.45;
+}
+
 .spend-axis {
   display: flex;
   justify-content: space-between;
   padding-top: 3px;
+}
+
+.spend-picked {
+  padding-top: 8px;
+  color: var(--cm-fg-muted);
+  font-size: 12.5px;
+}
+
+.spend-session {
+  appearance: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 24px;
+  padding: 3px 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.spend-session:hover {
+  background: var(--cm-hover);
 }
 
 /* In-page hover tooltip: webview hosts don't reliably draw native `title` tooltips. */

@@ -360,8 +360,10 @@
             <div id="spending-status" class="spend-status" role="status">Reading past sessions…</div>
             <div id="spending-chart" class="spend-chart hidden">
               <span id="spending-max" class="spend-max num"></span>
-              <ol id="spending-days" class="spend-days" aria-label="Cost per day"></ol>
+              <div id="spending-days" class="spend-days" role="slider" tabindex="0" aria-orientation="horizontal" aria-valuemin="0" aria-valuenow="0" aria-label="Cost per day. Use arrow keys, Home and End to pick a day"></div>
               <div class="spend-axis num"><span id="spending-from"></span><span>Today</span></div>
+              <div id="spending-picked" class="spend-picked num"></div>
+              <div id="spending-sessions"></div>
             </div>
           </div>
         </section>
