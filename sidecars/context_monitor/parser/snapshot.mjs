@@ -4,11 +4,11 @@
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
-import { PARSER_VERSION, setLruCache, snapshotCache } from './state.mjs';
+import { hashString, PARSER_VERSION, setLruCache, snapshotCache } from './state.mjs';
 import { readTranscriptSteps } from './transcript.mjs';
 import { findSubagentLinks } from './tools.mjs';
 import { appDataDirFromTranscriptPath, findAppDataDirs, findTranscriptFile } from './platform.mjs';
-import { computeCostSummary, loadPricingOverrides, normalizePricingOverrides, pricingSignature } from './pricing.mjs';
+import { computeCostSummary, normalizePricingOverrides, pricingSignature, readPricingFile } from './pricing.mjs';
 import { analyzeTranscriptSteps } from './analyze.mjs';
 import { enrichSnapshotTtl, siblingRevision, warmSiblingLearning } from './learning.mjs';
 import { computeQuotaSummary, getCachedAccountUsage, lastPassedQuotaReset, loadQuotaCalibration, loadQuotaOverrides, normalizeQuotaOverrides, quotaCalibrationPath, quotaOverridesSignature, saveQuotaCalibration } from './quota.mjs';
@@ -42,7 +42,7 @@ function turnSpanMs(turns) {
  * `nowMs` is the clock for the sibling scan's freshness (for tests).
  *
  * `pricing`: $/MTok overrides (see `normalizePricingOverrides`); defaults to
- * `loadPricingOverrides()`.
+ * the user's price file, and `pricingProblem` what in that file could not be used.
  *
  * `siblingBudgetMs`: how long one call may spend parsing other recent
  * transcripts for cross-session learning (TTL, survival, compaction priors).
@@ -52,13 +52,13 @@ function turnSpanMs(turns) {
  * they land so a polling client picks up the refined numbers.
  * @param {string} conversationId
  * @param {{
- *   etag?: string, appDataDirs?: string[], pricing?: PricingOverrides, nowMs?: number,
+ *   etag?: string, appDataDirs?: string[], pricing?: PricingOverrides, pricingProblem?: string, nowMs?: number,
  *   siblingBudgetMs?: number, accountUsage?: any, quotaOverrides?: object,
  * }} [options]
  */
 export function readContextSnapshot(
   conversationId,
-  { etag = '', appDataDirs, pricing, nowMs = Date.now(), siblingBudgetMs = Infinity, accountUsage, quotaOverrides } = {},
+  { etag = '', appDataDirs, pricing, pricingProblem = pricing === undefined ? readPricingFile().problem : '', nowMs = Date.now(), siblingBudgetMs = Infinity, accountUsage, quotaOverrides } = {},
 ) {
   // The sibling budget counts from the start of the call, so time spent
   // parsing the active transcript uses it up first.
@@ -68,7 +68,7 @@ export function readContextSnapshot(
   if (!found) {
     return { conversationId, etag: 'empty', hasData: false };
   }
-  const prices = pricing === undefined ? loadPricingOverrides() : normalizePricingOverrides(pricing);
+  const prices = pricing === undefined ? readPricingFile().overrides : normalizePricingOverrides(pricing);
   const usage = accountUsage !== undefined ? accountUsage : getCachedAccountUsage();
   const qOverrides = quotaOverrides !== undefined ? normalizeQuotaOverrides(quotaOverrides) : loadQuotaOverrides();
 
@@ -100,6 +100,7 @@ export function readContextSnapshot(
   const fullEtag = (snap, pending) => {
     const extra = [
       pricingSignature(prices),
+      pricingProblem ? `p${hashString(pricingProblem)}` : '',
       usageSig,
       snap?.subagentLinks?.length ? subagentSignature(snap.subagentLinks, dirs) : '',
       // Other sessions' learning (TTL, compactions) changes this one's numbers.
@@ -147,7 +148,7 @@ export function readContextSnapshot(
     sessionSpanMs: turnSpanMs(snapshot.turns),
   });
   if (nextCalibration) saveQuotaCalibration(calPath, nextCalibration);
-  const costWithQuota = cost && quota ? { ...cost, quota } : cost;
+  const costWithQuota = cost && { ...cost, ...(quota ? { quota } : {}), ...(pricingProblem ? { pricingProblem } : {}) };
   const subagents = summarizeSubagents(subagentLinks, { appDataDirs: dirs, pricing: prices });
   return {
     conversationId,
@@ -183,10 +184,11 @@ export function readDirectTranscriptSnapshot(
   }
   const steps = readTranscriptSteps(resolved, stat);
   const snap = analyzeTranscriptSteps(steps, stat.size, stat.mtimeMs);
-  const prices = loadPricingOverrides({ env, home });
-  const cost = Object.keys(prices).length
+  const { overrides: prices, problem: pricingProblem } = readPricingFile({ env, home });
+  const priced = Object.keys(prices).length
     ? computeCostSummary(snap.turns, { overrides: prices })
     : snap.cost;
+  const cost = priced && pricingProblem ? { ...priced, pricingProblem } : priced;
   const inferredDir = appDataDirFromTranscriptPath(resolved);
   const subDirs = inferredDir ? [inferredDir, ...appDataDirs.filter((d) => d !== inferredDir)] : appDataDirs;
   const subagents = summarizeSubagents(snap.subagentLinks || findSubagentLinks(steps), {

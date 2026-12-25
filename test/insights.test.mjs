@@ -16,10 +16,12 @@ import {
   computeCostSummary,
   loadPricingOverrides,
   normalizePricingOverrides,
+  readPricingFile,
   resolveModelPricing,
 } from '../sidecars/context_monitor/parser/pricing.mjs';
 import { parseTranscript } from '../sidecars/context_monitor/parser/analyze.mjs';
-import { readContextSnapshot } from '../sidecars/context_monitor/parser/snapshot.mjs';
+import { loadQuotaOverrides } from '../sidecars/context_monitor/parser/quota.mjs';
+import { readContextSnapshot, readDirectTranscriptSnapshot } from '../sidecars/context_monitor/parser/snapshot.mjs';
 
 // Compaction ROI, cache-break attribution, cost and subagent rollups.
 
@@ -539,6 +541,74 @@ test('findSubagentLinks pairs invoke_subagent calls with the child conversation 
   assert.deepEqual(findSubagentLinks(steps), [
     { id: CHILD, role: 'Previewer', type: 'browser', model: 'flash', turn: 1, createdAt: null },
   ]);
+});
+
+test('a hand-edited price file is used where possible, and says what could not be', () => {
+  clearParserCaches();
+  const dir = mkdtempSync(join(tmpdir(), 'agy-pricing-'));
+  const file = join(dir, 'p.json');
+  const env = { AGY_CTX_PRICING_FILE: file };
+  const read = (text) => {
+    writeFileSync(file, text);
+    clearParserCaches();
+    const { overrides, problem } = readPricingFile({ env });
+    return { input: resolveModelPricing('gemini-4-hydrogen-high', overrides).input, problem };
+  };
+  try {
+    const price = '{ "input": 7, "output": 9 }';
+    for (const name of ['gemini-4-hydrogen', 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 'gemini_4_hydrogen', 'Hydrogen']) {
+      assert.deepEqual(read(`{ "${name}": ${price} }`), { input: 7, problem: '' }, name);
+    }
+    assert.deepEqual(read(`\ufeff{ "hydrogen": ${price}, "quota": { "weekly": 50 }, "note": "mine", "version": 1, "_comment": ["a"] }`), { input: 7, problem: '' });
+    assert.deepEqual(loadQuotaOverrides({ env }), { '*': { weekly: 50 } });
+    assert.deepEqual(read(''), { input: 1.25, problem: '' });
+    assert.equal(resolveModelPricing('claude-opus-5-5', normalizePricingOverrides({ 'Claude Opus 5.5': { input: 7, output: 9 } })).input, 7);
+    // A name ending in an effort word is not cut down to the model it extends.
+    const overlap = normalizePricingOverrides({ 'gpt-5.1-codex': { input: 1, output: 1 }, 'gpt-5.1-codex-max-high': { input: 7, output: 9 } });
+    assert.equal(resolveModelPricing('gpt-5.1-codex-high', overlap).input, 1);
+    assert.equal(resolveModelPricing('gpt-5.1-codex-max-high', overlap).input, 7);
+    for (const text of [`{ "hydrogen": ${price}, }`, `{ // mine\n"hydrogen": ${price} }`]) {
+      assert.equal(read(text).input, 1.25);
+      assert.match(read(text).problem, /not valid JSON/);
+    }
+    assert.match(read('[]').problem, /must be a JSON object/);
+    // One bad price does not cost the others.
+    const mixed = read(`{ "hydrogen": ${price}, "opus": { "input": 5 }, "neon": { "input": "$4", "output": "" } }`);
+    assert.equal(mixed.input, 7);
+    assert.match(mixed.problem, /no usable price for "opus" and 1 more/);
+    assert.deepEqual(readPricingFile({ env: { AGY_CTX_PRICING_FILE: join(dir, 'missing.json') } }).problem, '');
+  } finally {
+    clearParserCaches();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a problem in the price file reaches the snapshot, and leaves once it is fixed', () => {
+  clearParserCaches();
+  const dir = mkdtempSync(join(tmpdir(), 'agy-pricing-'));
+  const id = 'aaaaaaaa-1111-4222-8333-444444444444';
+  const logs = join(dir, 'app', 'brain', id, '.system_generated', 'logs');
+  const file = join(dir, 'p.json');
+  const before = process.env.AGY_CTX_PRICING_FILE;
+  process.env.AGY_CTX_PRICING_FILE = file;
+  try {
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, 'transcript.jsonl'), jsonl([planner(1, 0, 20_000)]));
+    writeFileSync(file, '{ oops');
+    const opts = { appDataDirs: [join(dir, 'app')], accountUsage: null };
+    const bad = readContextSnapshot(id, opts);
+    assert.match(bad.cost.pricingProblem, /not valid JSON/);
+    assert.match(readDirectTranscriptSnapshot(join(logs, 'transcript.jsonl'), opts).cost.pricingProblem, /not valid JSON/);
+    writeFileSync(file, '{}');
+    const good = readContextSnapshot(id, { ...opts, etag: bad.etag });
+    assert.equal(good.unchanged, undefined);
+    assert.equal('pricingProblem' in good.cost, false);
+  } finally {
+    if (before === undefined) delete process.env.AGY_CTX_PRICING_FILE;
+    else process.env.AGY_CTX_PRICING_FILE = before;
+    clearParserCaches();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('readContextSnapshot rolls up linked subagent transcripts and refreshes when a child grows', () => {

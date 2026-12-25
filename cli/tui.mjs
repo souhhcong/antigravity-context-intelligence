@@ -1003,6 +1003,7 @@ function renderOverviewRight(state, width, nowMs) {
   const cost = snap.cost || {};
   lines.push('');
   lines.push(sectionTitle('Cost & Output', cost.total > 0 ? fmtUsd(cost.total, cost.estimated) : '', width, c));
+  if (cost.pricingProblem) lines.push(truncateVisible(paint(sanitizeTerminalText(cost.pricingProblem), ANSI.yellow, c), width));
   if (cost.saved > 0) lines.push(kvRow('Cache savings', fmtUsd(cost.saved, cost.estimated), width, c, ANSI.green));
   if (cost.delegation?.saved > 0) {
     lines.push(kvRow('Orchestrator saved', fmtUsd(cost.delegation.saved, cost.estimated), width, c, ANSI.green));

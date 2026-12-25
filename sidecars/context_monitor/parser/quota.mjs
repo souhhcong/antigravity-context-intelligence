@@ -2,12 +2,12 @@
 // Quota and account usage: overrides, agy usage output, per-model balances.
 
 import { execFile } from 'node:child_process';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { hashString, onClearParserCaches } from './state.mjs';
 import { findAgyBinary } from './platform.mjs';
-import { pricingSignature, resolveModelPricing } from './pricing.mjs';
+import { pricingSignature, readPricingFile, resolveModelPricing } from './pricing.mjs';
 
 /** @typedef {import('./types.mjs').TurnUsage} TurnUsage */
 /** @typedef {import('./types.mjs').PricingOverrides} PricingOverrides */
@@ -32,8 +32,6 @@ const USAGE_TTL_MS = 180_000;
 const USAGE_FORCE_MIN_MS = 15_000;
 
 const USAGE_ERROR_BACKOFF_MS = 60_000;
-
-let quotaFileCache = { path: '', sig: '', overrides: {} };
 
 const quotaCalibrationCache = new Map();
 
@@ -106,26 +104,13 @@ export function normalizeQuotaOverrides(raw) {
   return out;
 }
 
-/** Quota overrides from `$AGY_CTX_PRICING_FILE`, else `~/.gemini/context-monitor-pricing.json`. */
-export function loadQuotaOverrides({ env = process.env, home = homedir() } = {}) {
-  const path = env.AGY_CTX_PRICING_FILE || join(home, '.gemini', 'context-monitor-pricing.json');
-  let sig = '';
-  try {
-    const st = statSync(path);
-    sig = `${st.mtimeMs}:${st.size}:${st.ctimeMs}`;
-  } catch {
-    return {};
-  }
-  if (quotaFileCache.path === path && quotaFileCache.sig === sig) return quotaFileCache.overrides;
-  let overrides = {};
-  try {
-    const parsed = JSON.parse(readFileSync(path, 'utf-8'));
-    overrides = parsed?.quota ? normalizeQuotaOverrides(parsed.quota) : {};
-  } catch {
-    overrides = {};
-  }
-  quotaFileCache = { path, sig, overrides };
-  return overrides;
+/**
+ * Quota overrides: the `quota` part of the user's price file.
+ * @param {{ env?: NodeJS.ProcessEnv, home?: string }} [opts]
+ */
+export function loadQuotaOverrides(opts) {
+  const { data } = readPricingFile(opts);
+  return data?.quota ? normalizeQuotaOverrides(data.quota) : {};
 }
 
 /**
@@ -507,7 +492,6 @@ export function computeQuotaSummary({
 }
 
 onClearParserCaches(() => {
-  quotaFileCache = { path: '', sig: '', overrides: {} };
   quotaCalibrationCache.clear();
   accountUsageState = { data: null, fetchedAtMs: 0, sampledAtMs: 0, lastAttemptMs: 0, lastErrorMs: 0, inFlight: null };
 });
