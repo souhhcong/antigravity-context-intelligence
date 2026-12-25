@@ -329,7 +329,7 @@ const TITLE_SETTLED_MS = 1000;
  * @param {TranscriptCandidate} c
  * @returns {string}
  */
-function cachedConversationTitle(c) {
+export function cachedConversationTitle(c) {
   const key = `${c.ino}:${c.size}:${c.mtimeMs}:${c.ctimeMs}`;
   const hit = titleCache.get(c.path);
   if (hit && c.ino !== undefined && hit.key === key && hit.settled) return hit.title;

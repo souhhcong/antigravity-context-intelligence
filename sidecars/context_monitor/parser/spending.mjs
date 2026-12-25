@@ -3,12 +3,13 @@
 
 import { readFileSync } from 'node:fs';
 import { onClearParserCaches } from './state.mjs';
-import { findAppDataDirs, findTranscriptFile } from './platform.mjs';
-import { collectTranscriptCandidates, extractConversationTitle, openingSender } from './sessions.mjs';
+import { findAppDataDirs } from './platform.mjs';
+import { cachedConversationTitle, collectTranscriptCandidates, openingSender } from './sessions.mjs';
 import { computeCostSummary, loadPricingOverrides, normalizePricingOverrides, pricingSignature } from './pricing.mjs';
 import { parseTranscript } from './analyze.mjs';
 
 /** @typedef {import('./types.mjs').Turn} Turn */
+/** @typedef {import('./types.mjs').TranscriptCandidate} TranscriptCandidate */
 /** @typedef {{ cost: number, estimated: boolean, models: Array<{ name: string, cost: number }> }} DayCost */
 
 const SPENDING_DAYS = 14;
@@ -70,11 +71,12 @@ export function readDailySpending({ appDataDirs = findAppDataDirs(), budgetMs = 
   /** @type {Map<string, { cost: number, models: Map<string, number>, sessions: Map<string, number> }>} */
   const days = new Map();
   for (let back = SPENDING_DAYS - 1; back >= 0; back -= 1) days.set(dayKey(dayStart(back)), { cost: 0, models: new Map(), sessions: new Map() });
-  const files = collectTranscriptCandidates(appDataDirs).candidates.filter((c) => c.mtimeMs >= dayStart(SPENDING_DAYS - 1));
+  const all = collectTranscriptCandidates(appDataDirs).candidates;
+  const files = all.filter((c) => c.mtimeMs >= dayStart(SPENDING_DAYS - 1));
   // Not an LRU cap: with more files than the cap, batches would evict each other's work and never finish.
   const listed = new Set(files.map((c) => c.path));
   for (const path of spendingCache.keys()) if (!listed.has(path)) spendingCache.delete(path);
-  /** Listed sessions' parents, to follow a subagent of a subagent up. @type {Map<string, string>} */
+  /** Who started each session read, '' for no one. @type {Map<string, string>} */
   const parents = new Map();
   /** @type {Array<{ d: { sessions: Map<string, number> }, id: string, cost: number }>} */
   const spends = [];
@@ -110,28 +112,32 @@ export function readDailySpending({ appDataDirs = findAppDataDirs(), budgetMs = 
       for (const m of spent.models) d.models.set(m.name, (d.models.get(m.name) || 0) + m.cost);
     }
   }
+  /** @type {Map<string, TranscriptCandidate>} */
+  const byId = new Map(all.map((c) => [c.id, c]));
+  /** @type {Map<string, string>} */
+  const roots = new Map();
+  // The session a subagent's cost counts under: the topmost one still on disk,
+  // even if it was last active before these days.
+  const rootOf = (/** @type {string} */ id) => {
+    let root = roots.get(id);
+    if (root !== undefined) return root;
+    root = id;
+    const seen = new Set();
+    for (let c = byId.get(id); c && !seen.has(c.id); c = byId.get(parents.get(c.id) ?? openingSender(c))) {
+      seen.add(c.id);
+      root = c.id;
+    }
+    roots.set(id, root);
+    return root;
+  };
   /** @type {Map<string, number>} */
   const sessions = new Map();
   for (const { d, id, cost } of spends) {
-    let root = id;
-    const seen = new Set([id]);
-    // A parent last active before these days isn't listed; a deleted one can't be opened.
-    for (let up = parents.get(id); up && !seen.has(up) && (parents.has(up) || findTranscriptFile(up, appDataDirs)); up = parents.get(up)) {
-      seen.add(up);
-      root = up;
-    }
-    for (const costs of [d.sessions, sessions]) costs.set(root, (costs.get(root) || 0) + cost);
+    for (const costs of [d.sessions, sessions]) costs.set(rootOf(id), (costs.get(rootOf(id)) || 0) + cost);
   }
-  /** @type {Map<string, string>} */
-  const titles = new Map();
   const titleOf = (/** @type {string} */ id) => {
-    let title = titles.get(id);
-    if (title === undefined) {
-      const found = findTranscriptFile(id, appDataDirs);
-      title = found ? extractConversationTitle(found.path) : '';
-      titles.set(id, title);
-    }
-    return title;
+    const c = byId.get(id);
+    return c ? cachedConversationTitle(c) : '';
   };
   // Named once everything is read: until then the caller shows no numbers.
   const top = (/** @type {Map<string, number>} */ costs) =>
