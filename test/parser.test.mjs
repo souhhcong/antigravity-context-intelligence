@@ -733,6 +733,28 @@ test('extractConversationTitle and listRecentConversations scan appDataDirs newe
   }
 });
 
+test('extractConversationTitle reads a first prompt longer than 32KB', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ctx-title-'));
+  const file = join(dir, 'transcript.jsonl');
+  const prompt = (text) => JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` });
+  const titleOf = (lines) => {
+    writeFileSync(file, lines.join('\n'));
+    return extractConversationTitle(file);
+  };
+  try {
+    const long = prompt(`Why does this fail?\n${'é log line\n'.repeat(20_000)}`);
+    assert.match(titleOf([long, prompt('second'), '']), /^Why does this fail\? é log line/);
+    assert.match(titleOf([long]), /^Why does this fail/, 'no newline after it yet');
+    assert.equal(titleOf([long.slice(0, 100_000)]), '', 'still being written');
+    // A prompt after an earlier step, cut off by the first read.
+    const system = JSON.stringify({ step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: 'x'.repeat(30_000) });
+    assert.match(titleOf([system, long, '']), /^Why does this fail/);
+    assert.equal(titleOf([prompt('y'.repeat(5_000_000)), '']), '', 'gives up past 4MB');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('extractConversationTitle titles from the user request, not the blocks Antigravity appends', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-ctx-test-'));
   const titleOf = (content) => {
