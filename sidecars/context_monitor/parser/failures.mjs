@@ -88,8 +88,10 @@ const PATTERNS = [
 function runsCommand(command, name) {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // At the start, or after a separator, a quote, a shell keyword or a wrapper such as sudo.
-  const before = '(?:^|[\\n;&|(`"\'])\\s*(?:(?:\\w+=\\S*|-\\S+|!|if|then|do|else|while|sudo|env|exec|command|time|nohup|xargs|timeout\\s+\\S+)\\s+)*';
-  return new RegExp(`${before}${escaped}(?=["']?(?:[\\s;&|)\`]|$))`).test(command);
+  // Never past a line end or into the next command, so long scripts stay fast to check.
+  const word = '[^\\s;&|(`"\']*';
+  const before = `(?:^|[\\n;&|({\`"'])[ \\t]*(?:(?:\\w+=${word}|-${word}|!|if|elif|then|do|else|while|until|sudo|env|exec|command|time|nice|nohup|xargs|timeout[ \\t]+${word})[ \\t]+)*`;
+  return new RegExp(`${before}${escaped}(?=["']?(?:[\\s;&|)<>\`]|$))`).test(command);
 }
 
 /**

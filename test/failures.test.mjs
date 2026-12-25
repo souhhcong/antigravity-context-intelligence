@@ -48,7 +48,7 @@ test('output that only mentions an error is not a failure', () => {
   for (const [command, name] of [['npm run lint', 'eslint'], ['npm run eslint', 'eslint'], ['npm run test:node', 'node'], ['cargo build', 'rg'], ['make target', 'rg'], ['./build.sh', 'sh']]) {
     assert.deepEqual(kinds([calls(run(command)), exited(127, `sh: ${name}: command not found`)]), [], command);
   }
-  for (const command of ['rg', 'cd src && rg -n x', 'ls | xargs -0 rg x', 'LC_ALL=C rg x', 'bash -lc "rg x"', 'for f in a; do rg x $f; done', 'echo $(rg x)', 'timeout 5 rg x']) {
+  for (const command of ['rg', 'cd src && rg -n x', 'ls | xargs -0 rg x', 'LC_ALL=C rg x', 'bash -lc "rg x"', 'for f in a; do rg x $f; done', 'echo $(rg x)', 'timeout 5 rg x', '{ rg x; }', 'nice rg x', 'rg>out', 'FOO="a b" rg x', 'cd src\n\n  rg x']) {
     assert.deepEqual(kinds([calls(run(command)), exited(127, 'zsh:1: command not found: rg')]), ['missing-command:rg'], command);
   }
   assert.deepEqual(kinds([calls(run('curl https://example.com')), exited(6, 'Could not resolve host: example.com')]), []);
@@ -171,4 +171,14 @@ test('Settings says when nothing recurs or the check fails', async () => {
   };
   assert.equal((await open([{ ...FOUND, failures: [] }], { storage })).app.$('failure-status').textContent, 'Nothing recurring in the last 30 days.');
   assert.equal((await open([null], { storage })).app.$('failure-status').textContent, 'Couldn’t check past sessions.');
+});
+
+test('a long script is checked for a missing command without a pause', () => {
+  for (const part of ['\n', ' ', 'a=b\n', 'a=b ', ';a=', '-x ', ';-', ';timeout ', '"']) {
+    const command = part.repeat(Math.ceil(65_536 / part.length));
+    const start = performance.now();
+    assert.deepEqual(kinds([calls(run(command)), exited(127, 'zsh:1: command not found: rg')]), []);
+    const ms = performance.now() - start;
+    assert.ok(ms < 1000, `${JSON.stringify(part)} took ${Math.round(ms)} ms`);
+  }
 });
