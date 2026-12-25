@@ -45,10 +45,10 @@ test('output that only mentions an error is not a failure', () => {
     assert.deepEqual(kinds([calls(run(command)), exited(6, 'Could not resolve host: example.com')]), [], command);
   }
   // A project tool that isn't installed, not a command the agent chose.
-  for (const [command, name] of [['npm run lint', 'eslint'], ['npm run eslint', 'eslint'], ['npm run test:node', 'node'], ['cargo build', 'rg'], ['make target', 'rg'], ['./build.sh', 'sh']]) {
+  for (const [command, name] of [['npm run lint', 'eslint'], ['npm run eslint', 'eslint'], ['npm run test:node', 'node'], ['cargo build', 'rg'], ['make target', 'rg'], ['./build.sh', 'sh'], ['cat > a.mjs <<E\nimport { jest } from "x"\nE\nnpm test', 'jest'], ['git commit -m "Tidy\n\n- eslint cleanup" && npm run lint', 'eslint'], ['npm i "node>=18"', 'rg']]) {
     assert.deepEqual(kinds([calls(run(command)), exited(127, `sh: ${name}: command not found`)]), [], command);
   }
-  for (const command of ['rg', 'cd src && rg -n x', 'ls | xargs -0 rg x', 'LC_ALL=C rg x', 'bash -lc "rg x"', 'for f in a; do rg x $f; done', 'echo $(rg x)', 'timeout 5 rg x', '{ rg x; }', 'nice rg x', 'rg>out', 'FOO="a b" rg x', 'cd src\n\n  rg x']) {
+  for (const command of ['rg', 'cd src && rg -n x', 'ls | xargs -0 rg x', 'LC_ALL=C rg x', 'bash -lc "rg x"', 'for f in a; do rg x $f; done', 'echo $(rg x)', 'timeout 5 rg x', '{ rg x; }', 'if a; then b; elif rg x; then c; fi', 'ls | xargs -n 1 rg', 'rg>out', 'FOO="a b" rg x', 'cd src\n\n  rg x']) {
     assert.deepEqual(kinds([calls(run(command)), exited(127, 'zsh:1: command not found: rg')]), ['missing-command:rg'], command);
   }
   assert.deepEqual(kinds([calls(run('curl https://example.com')), exited(6, 'Could not resolve host: example.com')]), []);
@@ -174,7 +174,7 @@ test('Settings says when nothing recurs or the check fails', async () => {
 });
 
 test('a long script is checked for a missing command without a pause', () => {
-  for (const part of ['\n', ' ', 'a=b\n', 'a=b ', ';a=', '-x ', ';-', ';timeout ', '"']) {
+  for (const part of ['\n', ' ', 'a=b\n', 'a=b ', ';a=', '-x ', ';-', ';timeout ', 'timeout  -x ', 'timeout  a=b ', 'timeout 5 ', 'env\t \t', '"']) {
     const command = part.repeat(Math.ceil(65_536 / part.length));
     const start = performance.now();
     assert.deepEqual(kinds([calls(run(command)), exited(127, 'zsh:1: command not found: rg')]), []);
