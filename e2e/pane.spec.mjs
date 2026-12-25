@@ -152,6 +152,11 @@ test.describe('Settings → Past sessions', () => {
     await page.reload();
     await page.getByRole('tab', { name: 'Settings' }).click();
     await expect(row).toBeVisible();
+    // Keyboard users see the rule before Enter copies it, like the mouse's tooltip.
+    await box.focus();
+    await page.keyboard.press('Tab');
+    await expect(row).toBeFocused();
+    await expect(page.locator('#cm-tip')).toContainText('Do not call it');
     await page.setViewportSize({ width: 300, height: 700 });
     expect((await horizontalOverflow(page)).offenders).toEqual([]);
     expect((await new AxeBuilder({ page }).include('#sec-failures').analyze()).violations).toEqual([]);

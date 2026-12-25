@@ -82,6 +82,15 @@ document.addEventListener('mouseover', (e) => {
 document.addEventListener('mouseout', (e) => {
   if (tipEl && !(e.relatedTarget && tipEl.contains?.(e.relatedTarget))) hideTip();
 });
+// Clicking a recurring failure copies a rule that only its tooltip shows, so
+// keyboard focus shows it too.
+document.addEventListener('focusin', (e) => {
+  const el = e.target?.closest?.('.failure-row');
+  if (!el?.matches(':focus-visible')) return;
+  hideTip();
+  tipEl = el;
+  tipTimer = setTimeout(() => showTip(el), 350);
+});
 for (const type of ['mousedown', 'keydown', 'scroll', 'blur']) {
   window.addEventListener?.(type, hideTip, true);
 }

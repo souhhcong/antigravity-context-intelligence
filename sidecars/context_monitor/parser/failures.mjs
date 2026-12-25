@@ -2,7 +2,7 @@
 // Failures that keep coming back across sessions: which tool calls failed the same way, how often, and a rule that prevents each.
 
 import { readFileSync } from 'node:fs';
-import { onClearParserCaches, setLruCache } from './state.mjs';
+import { onClearParserCaches } from './state.mjs';
 import { parseJsonLines } from './transcript.mjs';
 import { unquoteArg } from './tools.mjs';
 import { findAppDataDirs } from './platform.mjs';
@@ -21,9 +21,6 @@ const FAILURE_WINDOW_DAYS = 30;
 const MIN_COUNT = 3;
 const MIN_SESSIONS = 2;
 
-/** Transcripts whose failures are remembered (a few short entries each). */
-const MAX_CACHED_FILES = 5_000;
-
 /** How Antigravity reports a finished command, on a line of its own before the output. */
 const EXIT_LINE = /^Command exited with code (-?\d+)/m;
 
@@ -38,7 +35,8 @@ const PATTERNS = [
   {
     kind: 'git-sandbox',
     tools: ['run_command'],
-    command: /\b(?:git|gh)\b/,
+    // Run as a command, not part of a path such as ~/git/app.
+    command: /(?:^|[\s;&|(`])(?:\S*\/)?(?:git|gh)(?=\s|$)/,
     result: /\.git\/.{0,160}(?:Operation not permitted|Permission denied)|Could not resolve host|error connecting to|config\/gh\/\S{1,200} operation not permitted/i,
     title: 'Git blocked by the sandbox',
     detail: 'The sandbox has no network and cannot write to .git. The rule lets these commands run outside it.',
@@ -113,7 +111,11 @@ export function findFailures(steps) {
       if (!p.tools.includes(call.name) || (p.command && !p.command.test(command))) continue;
       const m = p.result.exec(text);
       if (!m) continue;
-      out.push({ kind: p.kind, name: m[1] || m[2] || '', atMs: Date.parse(step.created_at || '') });
+      const name = m[1] || m[2] || '';
+      // `npm run lint` failing on a missing eslint is a project without its
+      // packages: a rule against eslint would be wrong.
+      if (name && !command.includes(name)) continue;
+      out.push({ kind: p.kind, name, atMs: Date.parse(step.created_at || '') });
       break;
     }
   }
@@ -137,6 +139,9 @@ export function findRecurringFailures({ appDataDirs = findAppDataDirs(), budgetM
   const files = collectTranscriptCandidates(appDataDirs).candidates.filter((c) => c.mtimeMs >= sinceMs);
   /** @type {Map<string, { kind: string, name: string, count: number, sessions: Set<string>, lastMs: number }>} */
   const groups = new Map();
+  // Not an LRU cap: with more files than the cap, batches would evict each other's work and never finish.
+  const listed = new Set(files.map((c) => c.path));
+  for (const path of failureCache.keys()) if (!listed.has(path)) failureCache.delete(path);
   let pending = 0;
   let read = 0;
   for (const c of files) {
@@ -147,15 +152,16 @@ export function findRecurringFailures({ appDataDirs = findAppDataDirs(), budgetM
         pending += 1;
         continue;
       }
-      read += 1;
       let text = '';
       try {
         text = readFileSync(c.path, 'utf-8');
       } catch {
-        // Deleted since it was listed: nothing to count.
+        // Deleted, or locked for a moment: not remembered, so the next call tries again.
+        continue;
       }
+      read += 1;
       entry = { key, failures: findFailures(parseJsonLines(text)) };
-      setLruCache(failureCache, c.path, entry, MAX_CACHED_FILES);
+      failureCache.set(c.path, entry);
     }
     for (const f of entry.failures) {
       const atMs = Number.isFinite(f.atMs) ? f.atMs : c.mtimeMs;
