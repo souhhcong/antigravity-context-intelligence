@@ -2,12 +2,13 @@
 // five of them, the gated self-inspection CLI, and the side-pane checkboxes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   statSync,
@@ -520,7 +521,10 @@ function preToolUse(root, transcriptPath, readPath, lines = { StartLine: 5, EndL
 const source = (tag) => Array.from({ length: 30 }, (_, i) => `const v${i + 1} = '${tag}';`).join('\n') + '\n';
 
 const analyzeFile = (path) => analyzeTranscriptSteps(readFileSync(path, 'utf8').trim().split('\n').map((l) => JSON.parse(l)));
-const retriesLeft = (root) => Object.keys(loadHookState(CONV, { env: envFor(root) }).retries || {});
+const retriesLeft = (root) => {
+  const dir = join(hookStateDir({ env: envFor(root) }), `${CONV}.reads`);
+  return existsSync(dir) ? readdirSync(dir) : [];
+};
 
 test('duplicate read guard blocks a covered live read once, then lets the retry through', () => {
   const cfg = only('duplicateReadGuard');
@@ -700,6 +704,32 @@ test('PreToolUse end to end: re-reading a live range is denied once, the retry p
   // Other read tools and other events are untouched.
   const env = envFor(root, { duplicateReadGuard: true });
   assert.deepEqual(runHook({ conversationId: CONV, transcriptPath: path, hookEventName: 'PreToolUse', toolCall: { name: 'list_dir', args: {} } }, { env }), PASS_THROUGH);
+});
+
+test('PreToolUse: files read side by side are each blocked once, and every retry goes through', async (t) => {
+  const root = tempRoot(t);
+  const files = ['a', 'b', 'c', 'd'].map((n) => join(root, `${n}.js`));
+  for (const f of files) writeFileSync(f, source(basename(f)));
+  const path = readTranscript(root, files.map((f) => ({ path: f, result: readResult(readFileSync(f, 'utf8'), { end: 50 }) })));
+  const env = envFor(root, { duplicateReadGuard: true });
+  /** All reads at once, as hooks for one batch of tool calls may run. */
+  const batch = () =>
+    Promise.all(
+      files.map(
+        (f) =>
+          new Promise((resolve, reject) => {
+            const input = JSON.stringify({ conversationId: CONV, transcriptPath: path, hookEventName: 'PreToolUse', toolCall: { id: 't1', ...view(f, { StartLine: 5, EndLine: 20 }) } });
+            const child = execFile(process.execPath, [HOOK_SCRIPT, 'PreToolUse'], { env, timeout: 20_000 }, (err, out) => (err ? reject(err) : resolve(JSON.parse(out).decision)));
+            child.stdin?.end(input);
+          }),
+      ),
+    );
+  for (let round = 0; round < 3; round += 1) {
+    assert.deepEqual(await batch(), files.map(() => 'deny'), `round ${round}: first reads`);
+    assert.equal(retriesLeft(root).length, files.length);
+    assert.deepEqual(await batch(), files.map(() => 'allow'), `round ${round}: retries`);
+    assert.deepEqual(retriesLeft(root), []);
+  }
 });
 
 test('PreToolUse: a read is not blocked when the block could not be remembered', (t) => {

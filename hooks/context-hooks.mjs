@@ -5,7 +5,8 @@
 // With none of an event's features on, the hook answers `{}` before reading
 // any transcript, so the plugin costs no injected tokens and next to no time.
 import { spawn } from 'node:child_process';
-import { appendFileSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, closeSync, constants, fstatSync, openSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,8 +47,9 @@ import { startMigration } from '../sidecars/context_monitor/migrate.mjs';
  */
 /**
  * What a hook remembers per conversation: the compaction cycle and the nudges
- * fired in it, retry allowances by read signature, and the step the TUI
- * command last ran at.
+ * fired in it, and the step the TUI command last ran at. `retries` holds the
+ * retry allowances by read signature; the hook keeps those in files of their
+ * own (blockedReadFile).
  * @typedef {{ cycle: number, fired: Record<string, number>, retries: Record<string, number>, lastTuiStep?: number }} HookState
  */
 /** @typedef {{ env?: NodeJS.ProcessEnv }} StateOptions */
@@ -136,6 +138,32 @@ export function saveHookState(conversationId, state, opts = {}) {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Where one blocked read is remembered until its retry. A file per read: agents
+ * read several files at once, and hooks running side by side would overwrite
+ * each other's blocks in a shared one.
+ * @param {string} conversationId
+ * @param {string} sig
+ * @param {StateOptions} opts
+ */
+function blockedReadFile(conversationId, sig, opts) {
+  return join(hookStateDir(opts), `${conversationId}.reads`, `${createHash('sha256').update(sig).digest('hex').slice(0, 32)}.json`);
+}
+
+/**
+ * When this read was last blocked and not yet retried, as evaluatePreToolUse takes it.
+ * @param {string} file
+ * @param {string} sig
+ * @returns {Record<string, number>}
+ */
+function loadBlockedRead(file, sig) {
+  try {
+    return { [sig]: Number(JSON.parse(readFileSync(file, 'utf-8')).at) || 0 };
+  } catch {
+    return {};
   }
 }
 
@@ -649,19 +677,29 @@ function runHookInner(
   const found = resolveTranscript(payload, { env, home });
   if (!found) return {};
   const stateOpts = { env };
-  const state = loadHookState(conv, stateOpts);
 
   if (name === 'PreToolUse') {
+    const args = payload.toolCall.args || {};
+    const sig = readSignature(normalizeFilePath(readPathArg(args)), readLineRange(args));
+    const file = blockedReadFile(conv, sig, stateOpts);
+    const blocked = loadBlockedRead(file, sig);
     const st = statSync(found.path);
     const steps = readTranscriptSteps(found.path, st);
     const snap = analyzeTranscriptSteps(steps, st.size, st.mtimeMs);
+    const state = { ...emptyState(), retries: blocked };
     const { output, state: next } = evaluatePreToolUse({ cfg, toolCall: payload.toolCall, snapshot: snap, steps, state, nowMs });
-    // A block that isn't remembered would also block the retry it promises to let through.
-    if (JSON.stringify(next) !== JSON.stringify(state) && !saveHookState(conv, next, stateOpts)) return {};
+    try {
+      if (next.retries[sig]) atomicWriteJson(file, { at: next.retries[sig] }, { pretty: false });
+      else if (sig in blocked) rmSync(file, { force: true });
+    } catch {
+      // A block that isn't remembered would also block the retry it promises to let through.
+      return {};
+    }
     return output;
   }
 
   // PreInvocation
+  const state = loadHookState(conv, stateOpts);
   let snapshot;
   let accountUsage;
   if (cfg.quotaPressureNudge) {
