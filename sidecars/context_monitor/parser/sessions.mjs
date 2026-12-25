@@ -1,7 +1,7 @@
 // @ts-check
 // Finding sessions on disk: titles, subagent children, paging for the session picker.
 
-import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { PARSER_VERSION, childIdCache, onClearParserCaches, setLruCache, snapshotCache, ttlObsCache } from './state.mjs';
 import { ID_RE, NEWLINE, cleanUserPromptTitle, lineCache, parseJsonLines, readBytes, readTranscriptSteps } from './transcript.mjs';
@@ -15,8 +15,16 @@ import { findAppDataDirs } from './platform.mjs';
 
 export const CROSS_SESSION_LIMIT = 40;
 
+const TITLE_READ_BYTES = 32_768;
+// A first prompt with a pasted log or file can be far longer than that.
+const TITLE_MAX_BYTES = 4_194_304;
+// A prompt step cut off mid-line. Quotes inside a step's text are escaped, so
+// a tool result that quotes a transcript doesn't match.
+const CUT_PROMPT_RE = /"type":\s*"USER_INPUT"|"source":\s*"USER_EXPLICIT"/;
+
 /**
- * Extract a concise title from the first user prompt in a transcript file (reads at most 32KB).
+ * Extract a concise title from the first user prompt in a transcript file. Reads
+ * 32KB, and further only to finish a prompt that is cut off there (at most 4MB).
  * @param {string} filePath
  * @returns {string}
  */
@@ -24,11 +32,19 @@ export function extractConversationTitle(filePath) {
   let fd;
   try {
     fd = openSync(filePath, 'r');
-    const buf = Buffer.allocUnsafe(32768);
-    const bytesRead = readSync(fd, buf, 0, buf.length, 0);
-    if (bytesRead <= 0) return '';
-    const chunk = buf.subarray(0, bytesRead).toString('utf-8');
-    for (const line of chunk.split('\n')) {
+    let buf = readBytes(fd, 0, TITLE_READ_BYTES);
+    const cut = buf.subarray(buf.lastIndexOf(NEWLINE) + 1);
+    if (buf.length === TITLE_READ_BYTES && CUT_PROMPT_RE.test(cut.toString('utf-8'))) {
+      const parts = [buf];
+      for (let pos = buf.length; pos < TITLE_MAX_BYTES; ) {
+        const more = readBytes(fd, pos, TITLE_READ_BYTES);
+        parts.push(more);
+        pos += more.length;
+        if (more.length < TITLE_READ_BYTES || more.includes(NEWLINE)) break;
+      }
+      buf = Buffer.concat(parts);
+    }
+    for (const line of buf.toString('utf-8').split('\n')) {
       const trimmed = line.trim();
       if (!trimmed || !trimmed.startsWith('{') || !trimmed.endsWith('}')) continue;
       try {
