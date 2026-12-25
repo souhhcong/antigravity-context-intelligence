@@ -9,6 +9,7 @@ Context Intelligence [AUTO·CLI] · Orchestrator · Hydrogen · Refactor CLI tel
 │w / u           Expand waste / subagents on Overview              │
 │m               Cycle model filter on History / Cache             │
 │s               Open session switcher (Auto or pin any session)   │
+│c               Cost of all sessions: Left/Right day, Enter to pin│
 │r               Force refresh                                     │
 │q / Ctrl+C      Quit                                              │
 │                                                                  │
@@ -19,6 +20,5 @@ Context Intelligence [AUTO·CLI] · Orchestrator · Hydrogen · Refactor CLI tel
 
 
 
-
 ────────────────────────────────────────────────────────────────────────────────
-1-4 tabs · ↑↓ scroll · w waste · u subagents · s sessions · r refresh · ? help …
+1-4 tabs · ↑↓ scroll · w waste · u subagents · s sessions · c cost · ? help · r…

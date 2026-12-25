@@ -98,6 +98,14 @@ test('tui pty: number keys, Tab and Shift-Tab switch tabs in raw mode', { skip }
   assert.doesNotMatch(screen.text(), /\^\[|\[Z/);
 });
 
+test('tui pty: c reads the cost of all sessions and shows the total', { skip }, async (t) => {
+  const { screen } = await startTui(t);
+  screen.write('c');
+  await screen.waitForText('Last 14 days');
+  screen.write('\x1b');
+  await screen.waitForText('[1 Overview]');
+});
+
 test('tui pty: q quits and restores the screen and cursor', { skip }, async (t) => {
   const { screen } = await startTui(t);
   screen.write('q');

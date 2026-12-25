@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { createInitialState, renderFrame } from '../cli/tui.mjs';
 import { stripAnsi, visibleLen } from '../cli/shared.mjs';
 import { setCachedAccountUsage } from '../sidecars/context_monitor/parser/quota.mjs';
-import { FIXED_NOW_MS, SAMPLE_CONV_C, sampleSessions, sampleSnapshot } from './helpers/tui-samples.mjs';
+import { FIXED_NOW_MS, SAMPLE_CONV_C, sampleSessions, sampleSnapshot, sampleSpending } from './helpers/tui-samples.mjs';
 import { repoDir } from './helpers/zip.mjs';
 
 const GOLDEN_DIR = join(repoDir, 'test', 'golden', 'tui');
@@ -125,6 +125,22 @@ const CASES = [
       s.sessionCursor = 3;
       s.pinnedConvId = SAMPLE_CONV_C;
       s.followSource = 'pinned';
+    },
+  },
+  {
+    name: 'overlay-cost',
+    setup: (s) => {
+      s.overlay = 'cost';
+      s.spending = sampleSpending();
+    },
+  },
+  {
+    name: 'overlay-cost-day',
+    setup: (s) => {
+      s.overlay = 'cost';
+      s.spending = sampleSpending();
+      s.costDay = 13;
+      s.costCursor = 1;
     },
   },
   { name: 'overlay-help', setup: (s) => (s.overlay = 'help') },

@@ -1,0 +1,24 @@
+Context Intelligence [AUTO·CLI] · Orchestrator · Hydrogen · Refactor CLI teleme…
+[1 Overview]  2 History (4)   3 Cache   4 Settings
+────────────────────────────────────────────────────────────────────────────────
+┌─ All-session cost (←→ day, Enter to pin, Esc) ───────────────────┐
+│ ▁ · ▃ · · ▁ ▅ ▂ · · ▄ · █ ▁                                      │
+│                         ▲                                        │
+│ Dec 13: ~$40.00                                                  │
+│     ~$30.00  Fix flaky upload test                               │
+│▸    ~$10.00  dddddddd                                            │
+└──────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+1-4 tabs · ↑↓ scroll · w waste · u subagents · s sessions · c cost · ? help · r…

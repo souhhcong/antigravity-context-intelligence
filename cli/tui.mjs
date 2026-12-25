@@ -15,6 +15,7 @@ import {
   listRecentConversations,
 } from '../sidecars/context_monitor/parser/sessions.mjs';
 import { loadBetaConfig, saveBetaConfig } from '../sidecars/context_monitor/parser/beta.mjs';
+import { readDailySpending } from '../sidecars/context_monitor/parser/spending.mjs';
 import {
   getCachedAccountUsage,
   quotaBalanceForModel,
@@ -76,6 +77,9 @@ const TABS = ['overview', 'history', 'cache', 'settings'];
 const VALID_TABS = new Set(TABS);
 const SIBLING_BUDGET_MS = 25;
 const MODEL_COLORS = [69, 208, 135, 77, 38];
+/** How long one batch of the cost overlay may read transcripts. */
+const COST_BATCH_MS = 60;
+const COST_BARS = '▁▂▃▄▅▆▇█';
 
 /** @param {string[]} [argv] */
 /** @type {import('./shared.mjs').CliFlag[]} */
@@ -160,8 +164,13 @@ export function createInitialState(opts = {}, { cliConfig = null, betaConfig = n
     selectedBinIdx: 0,
     cacheModelIdx: 0,
     settingsCursor: 0,
-    overlay: /** @type {'help' | 'sessions' | null} */ (null),
+    overlay: /** @type {'help' | 'sessions' | 'cost' | null} */ (null),
     sessionCursor: 0,
+    /** All-session cost; null until everything is read. */
+    spending: /** @type {ReturnType<typeof readDailySpending> | null} */ (null),
+    /** The day picked in the cost overlay: 0 for all, else 1 for the oldest day on. */
+    costDay: 0,
+    costCursor: 0,
     cliConfig: cliConfig || { limit: 'auto', compactAt: 'auto', ttl: 'auto' },
     betaConfig: betaConfig || /** @type {Record<string, boolean>} */ ({}),
     color: opts.color !== false,
@@ -527,12 +536,13 @@ function cacheModelList(state) {
  *   onSaveCliConfig?: (patch: { [key: string]: unknown }) => object | void,
  *   onSaveBetaConfig?: (patch: { [key: string]: unknown }) => object | void,
  *   onRefreshSessions?: () => void,
+ *   onReadCost?: () => void,
  * }} [handlers] Each save returns the stored config, or nothing to keep the patch as is.
  */
 export function handleKey(
   state,
   key,
-  { onSaveCliConfig = () => {}, onSaveBetaConfig = () => {}, onRefreshSessions = () => {} } = {},
+  { onSaveCliConfig = () => {}, onSaveBetaConfig = () => {}, onRefreshSessions = () => {}, onReadCost = () => {} } = {},
 ) {
   const res = { quit: false, needsRefresh: false, needsRender: false };
   if (!key) return res;
@@ -583,6 +593,33 @@ export function handleKey(
     return res;
   }
 
+  if (state.overlay === 'cost') {
+    const sessions = costSessions(state);
+    const picked = sessions[state.costCursor];
+    if (key === 'escape' || key === 'c' || key === 'q') {
+      state.overlay = null;
+    } else if ((key === 'down' || key === 'j') && sessions.length) {
+      state.costCursor = (state.costCursor + 1) % sessions.length;
+    } else if ((key === 'up' || key === 'k') && sessions.length) {
+      state.costCursor = (state.costCursor - 1 + sessions.length) % sessions.length;
+    } else if (['left', 'h', 'right', 'l', 'home', 'end'].includes(key) && state.spending) {
+      const last = state.spending.days.length;
+      const step = key === 'left' || key === 'h' ? -1 : 1;
+      state.costDay = key === 'home' ? 0 : key === 'end' ? last : Math.max(0, Math.min(last, state.costDay + step));
+      state.costCursor = 0;
+    } else if ((key === 'enter' || key === ' ') && picked) {
+      state.pinnedConvId = picked.id;
+      state.statusFlash = `Pinned ${sanitizeTerminalText(picked.title) || picked.id.slice(0, 8)}`;
+      state.etag = '';
+      state.overlay = null;
+      res.needsRefresh = true;
+    } else {
+      return res;
+    }
+    res.needsRender = true;
+    return res;
+  }
+
   if (key === 'q') {
     res.quit = true;
     return res;
@@ -597,6 +634,14 @@ export function handleKey(
     state.overlay = 'sessions';
     const pinnedIdx = state.pinnedConvId ? state.sessions.findIndex((s) => s.id === state.pinnedConvId) : -1;
     state.sessionCursor = pinnedIdx >= 0 ? pinnedIdx + 1 : 0;
+    res.needsRender = true;
+    return res;
+  }
+  if (key === 'c') {
+    state.overlay = 'cost';
+    state.costDay = 0;
+    state.costCursor = 0;
+    onReadCost();
     res.needsRender = true;
     return res;
   }
@@ -1360,6 +1405,45 @@ function renderOverlayBox(title, bodyLines, cols, bodyHeight, color, activeIdx =
   return out;
 }
 
+/** The most expensive sessions of the picked day, or of all days. @param {TuiState} state */
+function costSessions(state) {
+  const { spending, costDay } = state;
+  return (costDay > 0 ? spending?.days[costDay - 1]?.sessions : spending?.sessions) || [];
+}
+
+/**
+ * The cost overlay's lines, and which of them holds the cursor.
+ * @param {TuiState} state
+ * @returns {{ items: string[], activeIdx: number }}
+ */
+function renderCostItems(state) {
+  const c = state.color;
+  const { spending, costDay } = state;
+  if (!spending) return { items: ['Reading past sessions…'], activeIdx: 0 };
+  const { days, estimated, total } = spending;
+  const max = Math.max(...days.map((d) => d.cost));
+  if (!(max > 0)) return { items: [`No cost in the last ${days.length} days.`], activeIdx: 0 };
+  const dateOf = (/** @type {string} */ date) => {
+    const [y, m, d] = date.split('-').map(Number);
+    return new Date(y, m - 1, d).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  };
+  const bars = days.map((d, i) => {
+    const bar = d.cost > 0 ? COST_BARS[Math.min(COST_BARS.length - 1, Math.floor((d.cost / max) * COST_BARS.length))] : '·';
+    return paint(bar, i === costDay - 1 ? `${ANSI.bold}${ANSI.cyan}` : ANSI.dim, c);
+  });
+  const day = days[costDay - 1];
+  const picked = day ? `${dateOf(day.date)}: ${fmtUsd(day.cost, estimated)}` : `Last ${days.length} days: ${fmtUsd(total, estimated)}`;
+  const items = [` ${bars.join(' ')}`];
+  if (day) items.push(` ${'  '.repeat(costDay - 1)}${paint('▲', ANSI.bold, c)}`);
+  items.push(` ${paint(picked, ANSI.bold, c)}`);
+  const firstSession = items.length;
+  costSessions(state).forEach((s, i) => {
+    const ptr = state.costCursor === i ? paint('▸', ANSI.bold, c) : ' ';
+    items.push(`${ptr} ${padVisible(fmtUsd(s.cost, estimated), 10, 'right')}  ${sanitizeTerminalText(s.title) || s.id.slice(0, 8)}`);
+  });
+  return { items, activeIdx: firstSession + state.costCursor };
+}
+
 /**
  * @param {TuiState} state
  * @param {number} [cols]
@@ -1445,6 +1529,9 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
       items.push(`${ptr} ${mark} ${subTag}${label}  ${paint(meta, ANSI.dim, c)}`);
     }
     bodyLines = renderOverlayBox('Select Session (Enter to pick, Esc to close)', items, w, bodyHeight, c, state.sessionCursor);
+  } else if (state.overlay === 'cost') {
+    const { items, activeIdx } = renderCostItems(state);
+    bodyLines = renderOverlayBox('All-session cost (←→ day, Enter to pin, Esc)', items, w, bodyHeight, c, activeIdx);
   } else if (state.overlay === 'help') {
     const helpItems = [
       '1-4 / Tab       Switch tabs (Overview, History, Cache, Settings)',
@@ -1454,6 +1541,7 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
       'w / u           Expand waste / subagents on Overview',
       'm               Cycle model filter on History / Cache',
       's               Open session switcher (Auto or pin any session)',
+      'c               Cost of all sessions: Left/Right day, Enter to pin',
       'r               Force refresh',
       'q / Ctrl+C      Quit',
       '',
@@ -1494,7 +1582,7 @@ export function renderFrame(state, cols = 80, rows = 28, { nowMs = Date.now() } 
   const cleanFlash = sanitizeTerminalText(state.statusFlash || '');
   const flash = cleanFlash ? `${paint(cleanFlash, ANSI.green, c)} · ` : '';
   const footer = padVisible(
-    `${flash}${paint(`1-4 tabs · ${tabHint} · s sessions · r refresh · ? help · q quit`, ANSI.dim, c)}`,
+    `${flash}${paint(`1-4 tabs · ${tabHint} · s sessions · c cost · ? help · r refresh · q quit`, ANSI.dim, c)}`,
     w,
   );
 
@@ -1541,6 +1629,22 @@ if (isDirectEntrypoint(import.meta.url)) {
     process.stdout.write(`\x1b[H${frame}`);
   };
 
+  // Reads in batches with a pause between, so keys stay responsive, and stops
+  // once the overlay is closed.
+  /** @type {NodeJS.Timeout | undefined} */
+  let costTimer;
+  const readCost = () => {
+    if (closed || state.overlay !== 'cost') return;
+    const data = readDailySpending({ appDataDirs: resolveAppDataDirs({ appDataDirs: opts.appDataDirs, app: opts.app }), budgetMs: COST_BATCH_MS });
+    if (data.pending > 0) {
+      costTimer = setTimeout(readCost, 10);
+      return;
+    }
+    state.spending = data;
+    state.costCursor = Math.max(0, Math.min(state.costCursor, costSessions(state).length - 1));
+    draw();
+  };
+
   const cleanup = () => {
     if (closed) return;
     closed = true;
@@ -1583,6 +1687,10 @@ if (isDirectEntrypoint(import.meta.url)) {
         onSaveCliConfig: (cfg) => saveCliConfig(cfg),
         onSaveBetaConfig: (patch) => saveBetaConfig(patch),
         onRefreshSessions: () => refreshSessionList(state, { appDataDirs: opts.appDataDirs, app: opts.app }),
+        onReadCost: () => {
+          clearTimeout(costTimer);
+          costTimer = setTimeout(readCost, 0);
+        },
       });
       if (out.quit) {
         cleanup();
