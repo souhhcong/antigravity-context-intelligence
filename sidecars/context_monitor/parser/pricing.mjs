@@ -67,13 +67,16 @@ function priceNumber(v) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
+/** @param {string} name */
+const dashed = (name) => name.trim().replace(/[\s._]+/g, '-');
+
 /**
  * A model id or a name as the pane shows it, in one form: "Gemini 4.5 Pro" and
  * `gemini-4-5-pro-high` are the same model.
  * @param {unknown} name
  */
 function priceKey(name) {
-  return normalizeModelKey(typeof name === 'string' ? name.trim().replace(/[\s._]+/g, '-') : '');
+  return normalizeModelKey(typeof name === 'string' ? dashed(name) : '');
 }
 
 /**
@@ -111,7 +114,7 @@ export function resolveModelPricing(rawModel, overrides = {}) {
   const keys = Object.keys(overrides || {}).sort((a, b) => b.length - a.length);
   const named = priceKey(rawModel);
   for (const k of keys) {
-    if (named && named.includes(priceKey(k) || k)) return { ...overrides[k], source: 'override', estimated: false };
+    if (named && named.includes(dashed(k))) return { ...overrides[k], source: 'override', estimated: false };
   }
   for (const row of DEFAULT_MODEL_PRICING) {
     if (pricingRegex(row.match).test(key)) {
@@ -327,9 +330,14 @@ export function readPricingFile({ env = process.env, home = homedir() } = {}) {
 function unusablePrices(data) {
   if (data == null) return '';
   if (typeof data !== 'object' || Array.isArray(data)) return 'The price file must be a JSON object, so its prices are not used.';
-  // `quota` holds budgets, and text is a note rather than a price.
+  // `quota` holds budgets; a value that isn't an object is a note or a version, not a price.
   const dropped = Object.keys(data).filter(
-    (name) => name !== 'quota' && typeof data[name] !== 'string' && !Object.keys(normalizePricingOverrides({ [name]: data[name] })).length,
+    (name) =>
+      name !== 'quota' &&
+      data[name] !== null &&
+      typeof data[name] === 'object' &&
+      !Array.isArray(data[name]) &&
+      !Object.keys(normalizePricingOverrides({ [name]: data[name] })).length,
   );
   if (!dropped.length) return '';
   const more = dropped.length > 1 ? ` and ${dropped.length - 1} more` : '';

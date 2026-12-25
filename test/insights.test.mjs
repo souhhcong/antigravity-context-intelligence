@@ -559,10 +559,14 @@ test('a hand-edited price file is used where possible, and says what could not b
     for (const name of ['gemini-4-hydrogen', 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen', 'gemini_4_hydrogen', 'Hydrogen']) {
       assert.deepEqual(read(`{ "${name}": ${price} }`), { input: 7, problem: '' }, name);
     }
-    assert.deepEqual(read(`\ufeff{ "hydrogen": ${price}, "quota": { "weekly": 50 }, "note": "mine" }`), { input: 7, problem: '' });
+    assert.deepEqual(read(`\ufeff{ "hydrogen": ${price}, "quota": { "weekly": 50 }, "note": "mine", "version": 1, "_comment": ["a"] }`), { input: 7, problem: '' });
     assert.deepEqual(loadQuotaOverrides({ env }), { '*': { weekly: 50 } });
     assert.deepEqual(read(''), { input: 1.25, problem: '' });
     assert.equal(resolveModelPricing('claude-opus-5-5', normalizePricingOverrides({ 'Claude Opus 5.5': { input: 7, output: 9 } })).input, 7);
+    // A name ending in an effort word is not cut down to the model it extends.
+    const overlap = normalizePricingOverrides({ 'gpt-5.1-codex': { input: 1, output: 1 }, 'gpt-5.1-codex-max-high': { input: 7, output: 9 } });
+    assert.equal(resolveModelPricing('gpt-5.1-codex-high', overlap).input, 1);
+    assert.equal(resolveModelPricing('gpt-5.1-codex-max-high', overlap).input, 7);
     for (const text of [`{ "hydrogen": ${price}, }`, `{ // mine\n"hydrogen": ${price} }`]) {
       assert.equal(read(text).input, 1.25);
       assert.match(read(text).problem, /not valid JSON/);
