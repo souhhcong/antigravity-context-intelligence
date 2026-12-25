@@ -10,6 +10,7 @@ import { findRecurringFailures } from './parser/failures.mjs';
 import { loadBetaConfig, saveBetaConfig } from './parser/beta.mjs';
 import { refreshAccountUsage } from './parser/quota.mjs';
 import { readContextSnapshot } from './parser/snapshot.mjs';
+import { readDailySpending } from './parser/spending.mjs';
 import { checkForUpdate, runUpdate } from './updates.mjs';
 import { startMigration } from './migrate.mjs';
 
@@ -112,6 +113,9 @@ app.api('/api/failures', () => findRecurringFailures({ budgetMs: 150 }), 'GET');
 // Opt-in Beta features: the same file the plugin's hooks and the VS Code extension read.
 app.api('/api/beta-config', () => loadBetaConfig(), 'GET');
 app.api('/api/beta-config', (data) => saveBetaConfig(data), 'POST');
+
+// What all sessions cost per day, a batch of transcripts per request (`pending` counts the rest).
+app.api('/api/spending', () => readDailySpending({ budgetMs: 150 }), 'GET');
 
 // Update check (on by default; the pane stops calling it once "Check for updates" is off).
 // The legacy view only reports the installed version: it never asks GitHub,

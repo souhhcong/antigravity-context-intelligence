@@ -52,6 +52,23 @@ test.describe('a session with model turns', () => {
   });
 });
 
+test('All-session cost adds up every session once its section is opened', async ({ page }) => {
+  await openSession(page, SESSIONS.refactor);
+  await page.getByRole('tab', { name: /History/ }).click();
+  await expect(page.locator('#sec-spending-body')).toBeHidden();
+
+  await page.locator('#spending-toggle').click();
+  await expect(page.locator('#spending-meta')).toHaveText(/^~?\$\d.* · 14d$/);
+  await expect(page.locator('.spend-day')).toHaveCount(14);
+  await expect(page.getByRole('img', { name: /: ~?\$/ }).first()).toBeAttached();
+
+  await page.locator('.spend-col').last().hover();
+  await expect(page.locator('#cm-tip')).toContainText(/\w{3}, \w{3} \d+: /);
+
+  await page.locator('#spending-toggle').click();
+  await expect(page.locator('#sec-spending-body')).toBeHidden();
+});
+
 /** The picker entry whose title line is `title` ("Follow current session" shows it as a subtitle). */
 function sessionOption(page, title) {
   return page

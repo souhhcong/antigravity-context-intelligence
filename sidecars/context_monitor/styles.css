@@ -1837,6 +1837,71 @@ button.waste-row:focus-visible {
   color: var(--c-ttl-warn);
 }
 
+/* All-session cost: one column per day, bars standing on a shared baseline. */
+.spend-status {
+  color: var(--cm-fg-muted);
+  font-size: 12.5px;
+}
+
+.spend-status:empty {
+  display: none;
+}
+
+.spend-max,
+.spend-axis {
+  color: var(--cm-fg-muted);
+  font-size: 11px;
+}
+
+.spend-max {
+  display: block;
+  border-bottom: 1px solid var(--cm-border);
+}
+
+.spend-chart,
+.spend-status {
+  padding-left: 20px;
+}
+
+.spend-days {
+  display: flex;
+  gap: 2px;
+  height: 72px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-bottom: 1px solid var(--cm-border);
+}
+
+.spend-day {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.spend-col {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  height: 100%;
+}
+
+.spend-col:hover {
+  background: var(--cm-hover);
+}
+
+.spend-bar {
+  width: 100%;
+  max-width: 24px;
+  border-radius: 3px 3px 0 0;
+  background: var(--c-files);
+}
+
+.spend-axis {
+  display: flex;
+  justify-content: space-between;
+  padding-top: 3px;
+}
+
 /* In-page hover tooltip: webview hosts don't reliably draw native `title` tooltips. */
 .cm-tip {
   position: fixed;

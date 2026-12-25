@@ -15,6 +15,7 @@
 //   compaction.mjs    When to compact: learned parameters, the cost model and context growth.
 //   pricing.mjs       Model prices, price overrides and the cost summary.
 //   analyze.mjs       analyzeTranscriptSteps: one pass over a transcript that builds the snapshot.
+//   spending.mjs      What every session together cost per day.
 //   learning.mjs      Learning from the other sessions on disk (cache TTLs, compaction parameters).
 //   beta.mjs          Opt-in beta flags, shared with the hooks and the VS Code extension.
 //   quota.mjs         Quota and account usage: overrides, agy usage output, per-model balances.
@@ -43,6 +44,7 @@ export { COMPACTION_ROI_WINDOW } from './parser/trackers.mjs';
 export { BEHAVIORAL_MULTIPLIER, buildCompactionLearning, clampCompactionPlan, classifyTaskMix, computeContextGrowth, computeReadAmplification, cycleCost, estimateTurnsToTarget, learnCompactionParams, planCompaction } from './parser/compaction.mjs';
 export { computeCostSummary, loadPricingOverrides, normalizePricingOverrides, resolveModelPricing } from './parser/pricing.mjs';
 export { analyzeTranscriptSteps, parseTranscript } from './parser/analyze.mjs';
+export { readDailySpending } from './parser/spending.mjs';
 export { selectLearningCandidates } from './parser/learning.mjs';
 export { BETA_FLAGS, BETA_HOOK_FLAGS, betaConfigPath, loadBetaConfig, normalizeBetaConfig, saveBetaConfig } from './parser/beta.mjs';
 export { computeQuotaSummary, getCachedAccountUsage, loadQuotaOverrides, parseAgyUsageOutput, quotaBalanceForModel, quotaGroupForModel, refreshAccountUsage, setCachedAccountUsage } from './parser/quota.mjs';
