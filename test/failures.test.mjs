@@ -35,6 +35,7 @@ test('each known failure is recognized from the text Antigravity records', () =>
 
 test('output that only mentions an error is not a failure', () => {
   assert.deepEqual(kinds([calls(run('grep -rn "not found" log.txt')), result('Command completed.\nzsh:1: command not found: rg')]), []);
+  assert.deepEqual(kinds([calls(run('cat old.log')), exited(0, 'Command exited with code 127.\nzsh:1: command not found: rg')]), []);
   assert.deepEqual(kinds([calls({ name: 'read_file', args: {} }), result('1: throw new Error("file does not exist")')]), []);
   // Git's own failure, not the sandbox's, and the sandbox's text from a command that is not git.
   assert.deepEqual(kinds([calls(run('git merge x')), exited(1, 'CONFLICT (content): Merge conflict in a.js')]), []);

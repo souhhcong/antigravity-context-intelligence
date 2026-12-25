@@ -24,7 +24,8 @@ const MIN_SESSIONS = 2;
 /** Transcripts whose failures are remembered (a few short entries each). */
 const MAX_CACHED_FILES = 5_000;
 
-const FAILED_EXIT = /\b(?:exited with code|failed with exit code|exit code:?) [1-9]\d*/i;
+/** How Antigravity reports a finished command, on a line of its own before the output. */
+const EXIT_LINE = /^Command exited with code (-?\d+)/m;
 
 /**
  * The failures looked for, first match wins. Each is worded so it can be
@@ -38,7 +39,7 @@ const PATTERNS = [
     kind: 'git-sandbox',
     tools: ['run_command'],
     command: /\b(?:git|gh)\b/,
-    result: /\.git\/.{0,160}(?:Operation not permitted|Permission denied)|Could not resolve host|error connecting to|config\/gh\/\S+ operation not permitted/i,
+    result: /\.git\/.{0,160}(?:Operation not permitted|Permission denied)|Could not resolve host|error connecting to|config\/gh\/\S{1,200} operation not permitted/i,
     title: 'Git blocked by the sandbox',
     detail: 'The sandbox has no network and cannot write to .git. The rule lets these commands run outside it.',
     rule: 'Run `gh`, remote `git` commands (`fetch`, `pull`, `push`, `clone`) and `git` commands that write (`add`, `commit`, `checkout`, `merge`, `rebase`, `stash`) outside the sandbox (`BypassSandbox: true`) on the first try.',
@@ -102,9 +103,10 @@ export function findFailures(steps) {
     next += 1;
     if (!call?.name) continue;
     const text = typeof step.content === 'string' ? step.content : '';
-    // A command that ran reports its exit code first; anything after that is
-    // its own output, which may quote an error without having failed.
-    const failed = step.status === 'ERROR' || (call.name === 'run_command' && FAILED_EXIT.test(text.slice(0, 1_500)));
+    // Only the first exit line counts: anything after it is the command's own
+    // output, which may quote an error without having failed.
+    const exit = call.name === 'run_command' ? EXIT_LINE.exec(text)?.[1] : undefined;
+    const failed = step.status === 'ERROR' || (exit !== undefined && Number(exit) !== 0);
     if (!failed) continue;
     const command = String(unquoteArg(call.args?.CommandLine) ?? '');
     for (const p of PATTERNS) {
