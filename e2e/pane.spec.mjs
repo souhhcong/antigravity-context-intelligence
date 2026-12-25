@@ -157,6 +157,7 @@ test.describe('Settings → Past sessions', () => {
     await page.keyboard.press('Tab');
     await expect(row).toBeFocused();
     await expect(page.locator('#cm-tip')).toContainText('Do not call it');
+    await expect(row).toHaveAccessibleDescription(/Do not call it/);
     await page.setViewportSize({ width: 300, height: 700 });
     expect((await horizontalOverflow(page)).offenders).toEqual([]);
     expect((await new AxeBuilder({ page }).include('#sec-failures').analyze()).violations).toEqual([]);

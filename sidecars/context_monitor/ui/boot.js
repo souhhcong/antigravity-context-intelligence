@@ -42,6 +42,8 @@ function showTip(el) {
   if (!text) return;
   tip.textContent = text;
   tip.hidden = false;
+  // The title is gone while the tooltip shows, so screen readers get it from there.
+  el.setAttribute('aria-describedby', 'cm-tip');
   placeTip();
   // Titles that change while hovered (live countdowns) update in place.
   clearInterval(tipWatch);
@@ -57,6 +59,7 @@ function showTip(el) {
 function hideTip() {
   clearTimeout(tipTimer);
   clearInterval(tipWatch);
+  tipEl?.removeAttribute('aria-describedby');
   if (tipEl && !tipEl.getAttribute('title') && tipEl.dataset.tip) {
     tipEl.setAttribute('title', tipEl.dataset.tip);
   }
@@ -91,9 +94,14 @@ document.addEventListener('focusin', (e) => {
   tipEl = el;
   tipTimer = setTimeout(() => showTip(el), 350);
 });
-for (const type of ['mousedown', 'keydown', 'scroll', 'blur']) {
+for (const type of ['mousedown', 'keydown', 'blur']) {
   window.addEventListener?.(type, hideTip, true);
 }
+window.addEventListener?.('scroll', () => {
+  // Focusing a row can scroll it into view: its tooltip is still to come.
+  if (tip.hidden && tipEl && tipEl === document.activeElement) return;
+  hideTip();
+}, true);
 
 // Test-only seam: the node:test harness passes a hooks object in; browsers never do.
 if (window.__agyCtxTestHooks && typeof window.__agyCtxTestHooks === 'object') {

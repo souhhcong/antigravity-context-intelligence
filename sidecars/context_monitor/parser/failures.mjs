@@ -35,8 +35,8 @@ const PATTERNS = [
   {
     kind: 'git-sandbox',
     tools: ['run_command'],
-    // Run as a command, not part of a path such as ~/git/app.
-    command: /(?:^|[\s;&|(`])(?:\S*\/)?(?:git|gh)(?=\s|$)/,
+    // git or gh with something after it, bare, quoted or by path: not a folder of that name.
+    command: /(?:^|[\s;&|(`"'])(?:[^\s;&|(`"']*[/\\])?(?:git|gh)(?:\.exe)?["']?(?=\s+[^\s;&|])/,
     result: /\.git\/.{0,160}(?:Operation not permitted|Permission denied)|Could not resolve host|error connecting to|config\/gh\/\S{1,200} operation not permitted/i,
     title: 'Git blocked by the sandbox',
     detail: 'The sandbox has no network and cannot write to .git. The rule lets these commands run outside it.',
@@ -79,6 +79,20 @@ const PATTERNS = [
 ];
 
 /**
+ * Whether a command line runs `name` itself. `npm run lint` failing on a
+ * missing eslint is a project without its packages: a rule against eslint
+ * would be wrong.
+ * @param {string} command
+ * @param {string} name
+ */
+function runsCommand(command, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // At the start, or after a separator, a quote, a shell keyword or a wrapper such as sudo.
+  const before = '(?:^|[\\n;&|(`"\'])\\s*(?:(?:\\w+=\\S*|-\\S+|!|if|then|do|else|while|sudo|env|exec|command|time|nohup|xargs|timeout\\s+\\S+)\\s+)*';
+  return new RegExp(`${before}${escaped}(?=["']?(?:[\\s;&|)\`]|$))`).test(command);
+}
+
+/**
  * The failures in one transcript. Results pair with calls by position: the
  * n-th result after a response answers its n-th call.
  * @param {TranscriptStep[]} steps
@@ -112,9 +126,7 @@ export function findFailures(steps) {
       const m = p.result.exec(text);
       if (!m) continue;
       const name = m[1] || m[2] || '';
-      // `npm run lint` failing on a missing eslint is a project without its
-      // packages: a rule against eslint would be wrong.
-      if (name && !command.includes(name)) continue;
+      if (name && !runsCommand(command, name)) continue;
       out.push({ kind: p.kind, name, atMs: Date.parse(step.created_at || '') });
       break;
     }
