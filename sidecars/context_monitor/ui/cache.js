@@ -225,7 +225,8 @@ function jumpToTurn(n) {
     state.chartModelFilter = null;
   }
   state.hoverTurnIdx = idx;
-  switchTab('history');
+  // The tab's own click, so whatever opening the tab starts (reading the cost chart) starts here too.
+  $('tabbtn-history').click();
   renderTurnDetail(snap);
 }
 
