@@ -22,7 +22,9 @@ test('each known failure is recognized from the text Antigravity records', () =>
   assert.deepEqual(kinds(NO_RG), ['missing-command:rg']);
   assert.deepEqual(kinds([calls(run('fd x')), exited(127, 'bash: line 1: fd: command not found')]), ['missing-command:fd']);
   assert.deepEqual(kinds([calls(run('fd x')), exited(127, 'zsh: command not found: fd')]), ['missing-command:fd']);
-  assert.deepEqual(kinds([calls(run('git add .')), LOCKED]), ['git-sandbox']);
+  for (const command of ['git add .', 'cd /w && git add .', '/usr/bin/git add .', '(git add .)', 'sudo git -C /w add .', 'bash -c "git add ."', '"git" add .', 'git.exe add .', '"C:\\Program Files\\Git\\cmd\\git.exe" add .']) {
+    assert.deepEqual(kinds([calls(run(command)), LOCKED]), ['git-sandbox'], command);
+  }
   assert.deepEqual(kinds([calls(run('git push')), exited(128, 'fatal: Could not resolve host: github.com')]), ['git-sandbox']);
   assert.deepEqual(
     kinds([calls(run('uv run python -c \'\nprint(f"{a[\\"b\\"]}")\'')), exited(1, 'SyntaxError: unexpected character after line continuation character')]),
@@ -39,6 +41,16 @@ test('output that only mentions an error is not a failure', () => {
   assert.deepEqual(kinds([calls({ name: 'read_file', args: {} }), result('1: throw new Error("file does not exist")')]), []);
   // Git's own failure, not the sandbox's, and the sandbox's text from a command that is not git.
   assert.deepEqual(kinds([calls(run('git merge x')), exited(1, 'CONFLICT (content): Merge conflict in a.js')]), []);
+  for (const command of ['curl -o ~/git/app/x https://example.com', 'cd ~/git && curl https://example.com', 'curl https://example.com/git', 'brew install gh']) {
+    assert.deepEqual(kinds([calls(run(command)), exited(6, 'Could not resolve host: example.com')]), [], command);
+  }
+  // A project tool that isn't installed, not a command the agent chose.
+  for (const [command, name] of [['npm run lint', 'eslint'], ['npm run eslint', 'eslint'], ['npm run test:node', 'node'], ['cargo build', 'rg'], ['make target', 'rg'], ['./build.sh', 'sh']]) {
+    assert.deepEqual(kinds([calls(run(command)), exited(127, `sh: ${name}: command not found`)]), [], command);
+  }
+  for (const command of ['rg', 'cd src && rg -n x', 'ls | xargs -0 rg x', 'LC_ALL=C rg x', 'bash -lc "rg x"', 'for f in a; do rg x $f; done', 'echo $(rg x)', 'timeout 5 rg x']) {
+    assert.deepEqual(kinds([calls(run(command)), exited(127, 'zsh:1: command not found: rg')]), ['missing-command:rg'], command);
+  }
   assert.deepEqual(kinds([calls(run('curl https://example.com')), exited(6, 'Could not resolve host: example.com')]), []);
 });
 
