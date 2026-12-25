@@ -78,18 +78,30 @@ const PATTERNS = [
   },
 ];
 
+/** Words that can stand before the command a line runs. */
+const COMMAND_PREFIXES = new Set(['!', '{', 'if', 'elif', 'then', 'do', 'else', 'while', 'sudo', 'env', 'exec', 'command', 'time', 'nohup', 'xargs', 'timeout']);
+
 /**
  * Whether a command line runs `name` itself. `npm run lint` failing on a
  * missing eslint is a project without its packages: a rule against eslint
- * would be wrong.
+ * would be wrong. Splits into words rather than matching one pattern, whose
+ * time could explode on unusual commands.
  * @param {string} command
  * @param {string} name
  */
 function runsCommand(command, name) {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // At the start, or after a separator, a quote, a shell keyword or a wrapper such as sudo.
-  const before = '(?:^|[\\n;&|(`"\'])\\s*(?:(?:\\w+=\\S*|-\\S+|!|if|then|do|else|while|sudo|env|exec|command|time|nohup|xargs|timeout\\s+\\S+)\\s+)*';
-  return new RegExp(`${before}${escaped}(?=["']?(?:[\\s;&|)\`]|$))`).test(command);
+  // A quote starts a new part too: `bash -c "rg x"`, `"rg" x`.
+  return command.split(/[\n;&|(`"']/).some((part) => {
+    let prefixed = false;
+    for (const word of part.split(/[\s)<>]+/)) {
+      if (!word) continue;
+      if (word === name) return true;
+      if (COMMAND_PREFIXES.has(word)) prefixed = true;
+      // `LC_ALL=C rg`, and the options of a prefix: `xargs -n 1 rg`, `timeout 5s rg`.
+      else if (!/^\w+=/.test(word) && !(prefixed && /^(?:-|\d+[smhd]?$)/.test(word))) return false;
+    }
+    return false;
+  });
 }
 
 /**
