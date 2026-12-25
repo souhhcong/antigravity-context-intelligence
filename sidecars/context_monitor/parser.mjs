@@ -10,6 +10,7 @@
 //   prompt-cache.mjs  Prompt cache: why a request missed, TTL estimates and survival curves.
 //   platform.mjs      Where Antigravity keeps its data: app data dirs (WSL included), transcripts, the agy binary.
 //   sessions.mjs      Finding sessions on disk: titles, subagent children, paging for the session picker.
+//   failures.mjs      Failures that keep coming back across sessions: which tool calls failed the same way, how often, and a rule that prevents each.
 //   trackers.mjs      Per-session trackers: files read but never used (dead weight) and what compaction paid back.
 //   compaction.mjs    When to compact: learned parameters, the cost model and context growth.
 //   pricing.mjs       Model prices, price overrides and the cost summary.
@@ -37,6 +38,7 @@ export { AUTO_COMPACT_SLACK, effectiveContextLimit, extractModelEffort, formatHe
 export { CACHE_DROP_EVENTS, applyManualTtl, attributeCacheBreak, buildSurvivalSummary, classifyCacheMisses, classifyUnattributedMiss, describeSystemMessage, estimateTtlProfile, predictCacheWarmProbability } from './parser/prompt-cache.mjs';
 export { appDataDirFromTranscriptPath, findAgyBinary, findAppDataDirs, findTranscriptFile, isWsl, wslWindowsGeminiRoots } from './parser/platform.mjs';
 export { extractConversationTitle, iterateRecentConversations, listRecentConversations, listSessionChoices, pageSessionChoices } from './parser/sessions.mjs';
+export { findRecurringFailures } from './parser/failures.mjs';
 export { COMPACTION_ROI_WINDOW } from './parser/trackers.mjs';
 export { BEHAVIORAL_MULTIPLIER, buildCompactionLearning, clampCompactionPlan, classifyTaskMix, computeContextGrowth, computeReadAmplification, cycleCost, estimateTurnsToTarget, learnCompactionParams, planCompaction } from './parser/compaction.mjs';
 export { computeCostSummary, loadPricingOverrides, normalizePricingOverrides, resolveModelPricing } from './parser/pricing.mjs';

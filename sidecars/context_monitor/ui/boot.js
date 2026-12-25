@@ -65,9 +65,9 @@ function hideTip() {
 }
 
 document.addEventListener('mouseover', (e) => {
-  // Context limit, Compact alert, TTL window and their menu options.
+  // Context limit, Compact alert, TTL window and their menu options, and the recurring failures.
   const el = e.target?.closest?.('[title], [data-tip]');
-  if (el && !el.closest('.limit-btn, .limit-opt')) {
+  if (el && !el.closest('.limit-btn, .limit-opt, .failure-row')) {
     hideTip();
     return;
   }

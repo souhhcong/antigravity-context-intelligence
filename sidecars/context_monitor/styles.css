@@ -1687,7 +1687,7 @@ button.waste-row:focus-visible {
   color: var(--cm-fg-muted);
 }
 
-/* Settings tab: the Updates and Beta groups (Beta = opt-in agent features). */
+/* Settings tab: the Updates, Past sessions and Beta groups (Beta = opt-in agent features). */
 .beta-list {
   list-style: none;
   margin: 0;
@@ -1959,14 +1959,54 @@ button.waste-row:focus-visible {
   visibility: visible;
 }
 
-#update-status:empty {
+#update-status:empty,
+#failure-status:empty,
+#failure-list:empty {
   display: none;
 }
 
-#update-status {
+#update-status,
+#failure-status {
   padding-left: 8px;
 }
 
+.failure-row {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 6px 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--cm-fg-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.failure-row:hover {
+  background: var(--cm-hover);
+  color: var(--cm-fg);
+}
+
+.failure-row:focus-visible {
+  outline: 1px solid var(--cm-ring);
+  outline-offset: 1px;
+}
+
+.failure-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.failure-meta {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--cm-fg-muted);
+}
+
+#failure-status.is-failed,
 #update-status.is-failed {
   color: var(--c-ttl-bust);
 }

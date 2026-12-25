@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { ID_RE } from './parser/transcript.mjs';
 import { listSessionChoices } from './parser/sessions.mjs';
+import { findRecurringFailures } from './parser/failures.mjs';
 import { loadBetaConfig, saveBetaConfig } from './parser/beta.mjs';
 import { refreshAccountUsage } from './parser/quota.mjs';
 import { readContextSnapshot } from './parser/snapshot.mjs';
@@ -103,6 +104,10 @@ app.api(
   },
   'GET',
 );
+
+// Recurring failures (Settings, off by default): a batch of transcripts per
+// request, so the sidecar keeps answering the pane's polls in between.
+app.api('/api/failures', () => findRecurringFailures({ budgetMs: 150 }), 'GET');
 
 // Opt-in Beta features: the same file the plugin's hooks and the VS Code extension read.
 app.api('/api/beta-config', () => loadBetaConfig(), 'GET');
