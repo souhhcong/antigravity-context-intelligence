@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInitialState, handleKey, renderFrame } from '../cli/tui.mjs';
 import { stripAnsi } from '../cli/shared.mjs';
-import { FIXED_NOW_MS, sampleSnapshot } from './helpers/tui-samples.mjs';
+import { FIXED_NOW_MS, SAMPLE_CONV_C, sampleSnapshot, sampleSpending } from './helpers/tui-samples.mjs';
 
 function withSample(tab = 'overview') {
   const state = createInitialState({ color: false, tab });
@@ -180,4 +180,48 @@ test('Settings keeps the stored values a save returns', () => {
   const state = withSample('settings');
   handleKey(state, 'enter', { onSaveCliConfig: () => ({ limit: '256000' }) });
   assert.equal(state.cliConfig.limit, '256000', 'the saved value wins over the cycled one');
+});
+
+test('c opens the cost of all sessions: arrows pick a day, Enter pins one of its sessions', () => {
+  const state = withSample();
+  let reads = 0;
+  handleKey(state, 'c', { onReadCost: () => (reads += 1) });
+  assert.equal(reads, 1);
+  assert.match(plainFrame(state), /Reading past sessions…/);
+  assert.equal(handleKey(state, 'enter').needsRefresh, false, 'nothing to pin yet');
+
+  state.spending = sampleSpending();
+  assert.match(plainFrame(state), /Last 14 days: ~\$105\.00/);
+  handleKey(state, 'end');
+  handleKey(state, 'right');
+  assert.match(plainFrame(state), /Dec 14: ~\$2\.00/);
+  handleKey(state, 'left');
+  assert.match(plainFrame(state), /Dec 13: ~\$40\.00/);
+  handleKey(state, 'down');
+  handleKey(state, 'down');
+  const res = handleKey(state, 'enter');
+  assert.deepEqual(res, { quit: false, needsRefresh: true, needsRender: true });
+  assert.equal(state.pinnedConvId, SAMPLE_CONV_C);
+  assert.equal(state.overlay, null);
+});
+
+test('the cost overlay closes on Escape, c and q without quitting, and opens on all days again', () => {
+  for (const key of ['escape', 'c', 'q']) {
+    const state = withSample();
+    state.spending = sampleSpending();
+    handleKey(state, 'c');
+    handleKey(state, 'end');
+    assert.equal(handleKey(state, key).quit, false, key);
+    assert.equal(state.overlay, null, key);
+    handleKey(state, 'c');
+    assert.equal(state.costDay, 0, key);
+  }
+});
+
+test('the cost overlay says so when nothing was spent', () => {
+  const state = withSample();
+  handleKey(state, 'c');
+  const { days } = sampleSpending();
+  state.spending = { pending: 0, estimated: false, total: 0, sessions: [], days: days.map((d) => ({ ...d, cost: 0, sessions: [] })) };
+  assert.match(plainFrame(state), /No cost in the last 14 days\./);
 });

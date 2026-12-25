@@ -37,4 +37,4 @@ Beta features (opt-in)                                                          
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-1-4 tabs · ↑↓ select · Space toggle · s sessions · r refresh · ? help · q quit
+1-4 tabs · ↑↓ select · Space toggle · s sessions · c cost · ? help · r refresh · q quit

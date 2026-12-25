@@ -21,4 +21,4 @@ Beta features (opt-in)                                                       0/6
       Unlock the context-intelligence skill local CLI.
 
 ────────────────────────────────────────────────────────────────────────────────
-1-4 tabs · ↑↓ select · Space toggle · s sessions · r refresh · ? help · q quit
+1-4 tabs · ↑↓ select · Space toggle · s sessions · c cost · ? help · r refresh …

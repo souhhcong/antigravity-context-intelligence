@@ -21,4 +21,4 @@ Cache 81% (210K hit / 50K new) · Out 900
 
 
 ⎋[90m────────────────────────────────────────────────────────────────────────────────⎋[0m
-⎋[2m1-4 tabs · ←→ scrub · ↑↓ scroll · m model · s sessions · r refresh · ? help · q…⎋[0m
+⎋[2m1-4 tabs · ←→ scrub · ↑↓ scroll · m model · s sessions · c cost · ? help · r re…⎋[0m

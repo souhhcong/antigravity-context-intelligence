@@ -184,3 +184,19 @@ export function makeSampleHome(prefix = 'agy-tui-home-') {
     },
   };
 }
+
+/** Fourteen days of spending, most of it on two of them. */
+export function sampleSpending() {
+  const costs = [3, 0, 12, 0, 0, 0.004, 24, 6, 0, 0, 18, 0, 40, 2];
+  const sessions = [
+    { id: SAMPLE_CONV_C, title: 'Fix flaky upload test', cost: 30 },
+    { id: 'dddddddd-1111-2222-3333-444444444444', title: '', cost: 10 },
+  ];
+  return {
+    pending: 0,
+    estimated: true,
+    total: costs.reduce((a, b) => a + b, 0),
+    sessions: [{ id: 'eeeeeeee-1111-2222-3333-444444444444', title: 'Port the renderer', cost: 60 }, ...sessions],
+    days: costs.map((cost, i) => ({ date: `2026-12-${String(i + 1).padStart(2, '0')}`, cost, models: [], sessions: i === 12 ? sessions : [] })),
+  };
+}
