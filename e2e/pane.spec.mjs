@@ -60,7 +60,7 @@ test('All-session cost adds up every session once its section is opened', async 
   await page.locator('#spending-toggle').click();
   await expect(page.locator('#spending-meta')).toHaveText(/^~?\$\d.* · 14d$/);
   await expect(page.locator('.spend-day')).toHaveCount(14);
-  await expect(page.getByRole('img', { name: /\d sessions?/ }).first()).toBeAttached();
+  await expect(page.getByRole('img', { name: /: ~?\$/ }).first()).toBeAttached();
 
   await page.locator('.spend-col').last().hover();
   await expect(page.locator('#cm-tip')).toContainText(/\w{3}, \w{3} \d+: /);

@@ -2,7 +2,7 @@
 // What every session together cost per day, for the History tab's All-session cost chart.
 
 import { readFileSync } from 'node:fs';
-import { onClearParserCaches, setLruCache } from './state.mjs';
+import { onClearParserCaches } from './state.mjs';
 import { findAppDataDirs } from './platform.mjs';
 import { collectTranscriptCandidates } from './sessions.mjs';
 import { computeCostSummary, loadPricingOverrides, normalizePricingOverrides, pricingSignature } from './pricing.mjs';
@@ -12,7 +12,6 @@ import { parseTranscript } from './analyze.mjs';
 /** @typedef {{ cost: number, estimated: boolean, models: Array<{ name: string, cost: number }> }} DayCost */
 
 const SPENDING_DAYS = 14;
-const MAX_CACHED_FILES = 2_000;
 
 /** The local calendar day of a time, as YYYY-MM-DD. @param {number} ms */
 function dayKey(ms) {
@@ -52,7 +51,7 @@ const spendingCache = new Map();
 onClearParserCaches(() => spendingCache.clear());
 
 /**
- * Cost of all sessions for each of the last SPENDING_DAYS local days, oldest
+ * Cost of all sessions in `appDataDirs` for each of the last SPENDING_DAYS local days, oldest
  * first. Subagents have transcripts of their own, so they are included once.
  * Reads transcripts for up to `budgetMs` (at least one per call) and remembers
  * them, so a caller repeats the call until `pending` is 0.
@@ -65,10 +64,13 @@ export function readDailySpending({ appDataDirs = findAppDataDirs(), budgetMs = 
   // Calendar days, not multiples of 24 hours: some days have 23 or 25.
   const today = new Date(nowMs);
   const dayStart = (/** @type {number} */ back) => new Date(today.getFullYear(), today.getMonth(), today.getDate() - back).getTime();
-  /** @type {Map<string, { cost: number, sessions: number, models: Map<string, number> }>} */
+  /** @type {Map<string, { cost: number, models: Map<string, number> }>} */
   const days = new Map();
-  for (let back = SPENDING_DAYS - 1; back >= 0; back -= 1) days.set(dayKey(dayStart(back)), { cost: 0, sessions: 0, models: new Map() });
+  for (let back = SPENDING_DAYS - 1; back >= 0; back -= 1) days.set(dayKey(dayStart(back)), { cost: 0, models: new Map() });
   const files = collectTranscriptCandidates(appDataDirs).candidates.filter((c) => c.mtimeMs >= dayStart(SPENDING_DAYS - 1));
+  // Not an LRU cap: with more files than the cap, batches would evict each other's work and never finish.
+  const listed = new Set(files.map((c) => c.path));
+  for (const path of spendingCache.keys()) if (!listed.has(path)) spendingCache.delete(path);
   let estimated = false;
   let pending = 0;
   let read = 0;
@@ -85,16 +87,16 @@ export function readDailySpending({ appDataDirs = findAppDataDirs(), budgetMs = 
       try {
         text = readFileSync(c.path, 'utf-8');
       } catch {
-        // Deleted since it was listed: nothing to count.
+        // Deleted, or locked for a moment: not remembered, so the next call tries again.
+        continue;
       }
       entry = { key, days: costByDay(parseTranscript(text, c.size, c.mtimeMs).turns || [], c.mtimeMs, { overrides }) };
-      setLruCache(spendingCache, c.path, entry, MAX_CACHED_FILES);
+      spendingCache.set(c.path, entry);
     }
     for (const [day, spent] of entry.days) {
       const d = days.get(day);
       if (!d) continue;
       d.cost += spent.cost;
-      d.sessions += 1;
       estimated ||= spent.estimated;
       for (const m of spent.models) d.models.set(m.name, (d.models.get(m.name) || 0) + m.cost);
     }
@@ -106,7 +108,6 @@ export function readDailySpending({ appDataDirs = findAppDataDirs(), budgetMs = 
     days: [...days].map(([date, d]) => ({
       date,
       cost: d.cost,
-      sessions: d.sessions,
       models: [...d.models].sort((a, b) => b[1] - a[1]).map(([name, cost]) => ({ name, cost })),
     })),
   };

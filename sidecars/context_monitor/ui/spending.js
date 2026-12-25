@@ -19,9 +19,8 @@ function spendingDay(date, options) {
 function spendingBar(day, max, approx) {
   const li = document.createElement('li');
   li.className = 'spend-day';
-  const sessions = `${day.sessions} session${day.sessions === 1 ? '' : 's'}`;
   const lines = [
-    `${spendingDay(day.date, { weekday: 'short', month: 'short', day: 'numeric' })}: ${day.cost > 0 ? `${approx}${fmtUsd(day.cost)} · ${sessions}` : 'nothing spent'}`,
+    `${spendingDay(day.date, { weekday: 'short', month: 'short', day: 'numeric' })}: ${day.cost > 0 ? `${approx}${fmtUsd(day.cost)}` : 'nothing spent'}`,
     ...day.models.slice(0, SPENDING_MODELS).map((m) => `${m.name}: ${approx}${fmtUsd(m.cost)}`),
   ];
   const rest = day.models.slice(SPENDING_MODELS).reduce((sum, m) => sum + m.cost, 0);
@@ -59,6 +58,8 @@ async function readSpending() {
   spendingGen += 1;
   if (spendingToggle.getAttribute('aria-expanded') !== 'true') return;
   const gen = spendingGen;
+  // A chart already on screen stays until the new numbers are in.
+  $('spending-status').textContent = $('spending-chart').classList.contains('hidden') ? 'Reading past sessions…' : '';
   const ask = async () => {
     let data = null;
     try {
@@ -67,7 +68,8 @@ async function readSpending() {
     } catch {
       // Reported below, like any other failed reply.
     }
-    if (gen !== spendingGen) return;
+    // Leaving the tab stops the reading; coming back starts it again.
+    if (gen !== spendingGen || state.tab !== 'history') return;
     if (!Array.isArray(data?.days)) $('spending-status').textContent = 'Couldn’t read past sessions.';
     else if (data.pending > 0) spendingTimer = setTimeout(ask, SPENDING_NEXT_MS);
     else renderSpending(data);
