@@ -6,13 +6,17 @@ import { expect, horizontalOverflow, openSession, test, useDarkTheme } from './h
 
 const TABS = ['Overview', 'History', 'Cache', 'Settings'];
 
-for (const width of [300, 380, 560]) {
+for (const width of [240, 281, 300, 361, 380, 560]) {
   for (const theme of ['light', 'dark']) {
     test(`no view scrolls sideways at ${width}px (${theme})`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
       await openSession(page, SESSIONS.refactor);
       if (theme === 'dark') await useDarkTheme(page);
 
+      // Long sessions put four digits in the History badge.
+      await page.locator('#tab-turn-badge').evaluate((badge) => {
+        badge.textContent = '1234';
+      });
       // The tab row fits inside the content box, not just the window: the
       // page-edge check alone missed it until a wider Linux font hit the edge.
       const tabs = await page.locator('.tabs').evaluate((nav) => ({

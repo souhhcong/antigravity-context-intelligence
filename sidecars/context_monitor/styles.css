@@ -1602,11 +1602,11 @@ button.waste-row:focus-visible {
   padding-top: 6px;
 }
 
-/* Narrow sidebars (up to ~340px): the four tabs need less space between them
+/* Narrow sidebars (up to ~360px): the four tabs need less space between them
    to fit, more so with wider fallback fonts (Linux, no Google Sans). */
-@media (max-width: 340px) {
+@media (max-width: 360px) {
   .tabs {
-    gap: 8px;
+    gap: 4px;
   }
 
   .tab {
@@ -1615,6 +1615,13 @@ button.waste-row:focus-visible {
 
   .tab-badge {
     padding: 1px 5px;
+  }
+}
+
+/* No room for the turn count next to four tabs. */
+@media (max-width: 299px) {
+  .tab-badge {
+    display: none;
   }
 }
 
