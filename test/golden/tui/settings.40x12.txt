@@ -9,4 +9,4 @@ Display settings shared with /statusline
 Beta features (opt-in)               0/6
   [ ] Compaction nudge (PreInvocation)
 ────────────────────────────────────────
-1-4 tabs · ↑↓ select · Space toggle · s…
+1-4 tabs · ↑↓ select · ? help · q quit

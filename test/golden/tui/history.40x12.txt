@@ -9,4 +9,4 @@ Turn history              All models [m]
              ××××××××××ccccccccccc     ▲
 ↓ 6 more · j/k or ↑↓ scroll
 ────────────────────────────────────────
-1-4 tabs · ←→ scrub · ↑↓ scroll · m mod…
+1-4 tabs · ←→ scrub · ? help · q quit

@@ -21,4 +21,4 @@ Effort switches                                                     1 (1 missed)
 Top bust causes                                              SKILL.md loaded (1)
 
 ────────────────────────────────────────────────────────────────────────────────
-1-4 tabs · ←→ bin · ↑↓ scroll · m model · s sessions · c cost · ? help · r refr…
+1-4 tabs · ←→ bin · ↑↓ scroll · m model · s sessions · c cost · ? help · q quit

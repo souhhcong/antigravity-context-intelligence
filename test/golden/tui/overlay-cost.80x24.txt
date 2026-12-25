@@ -21,4 +21,4 @@ Context Intelligence [AUTO·CLI] · Orchestrator · Hydrogen · Refactor CLI tel
 
 
 ────────────────────────────────────────────────────────────────────────────────
-1-4 tabs · ↑↓ scroll · w waste · u subagents · s sessions · c cost · ? help · r…
+1-4 tabs · w waste · u subagents · s sessions · c cost · ? help · q quit

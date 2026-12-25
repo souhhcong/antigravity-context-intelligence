@@ -9,4 +9,4 @@ Cache survival          Orchestrator [m]
     4–5m ░░░░░░░░░░░░░░   -  (0)
 ↓ 12 more · j/k or ↑↓ scroll
 ────────────────────────────────────────
-1-4 tabs · ←→ bin · ↑↓ scroll · m model…
+1-4 tabs · ←→ bin · ? help · q quit

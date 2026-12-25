@@ -21,4 +21,4 @@
 ⎋[2mTop bust causes⎋[0m                                              SKILL.md loaded (1)
 
 ⎋[90m────────────────────────────────────────────────────────────────────────────────⎋[0m
-⎋[2m1-4 tabs · ←→ bin · ↑↓ scroll · m model · s sessions · c cost · ? help · r refr…⎋[0m
+⎋[2m1-4 tabs · ←→ bin · ↑↓ scroll · m model · s sessions · c cost · ? help · q quit⎋[0m

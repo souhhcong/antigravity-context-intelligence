@@ -21,4 +21,4 @@ Context Intelligence [PIN] · Orchestrator · Hydrogen · Refactor CLI telemetry
 
 
 ────────────────────────────────────────────────────────────────────────────────
-1-4 tabs · ↑↓ scroll · w waste · u subagents · s sessions · c cost · ? help · r…
+1-4 tabs · w waste · u subagents · s sessions · c cost · ? help · q quit
